@@ -1,0 +1,119 @@
+/* =========================================================
+ * T-BEAT STUDIO — Design Tokens (RGB / Navy Theme)
+ * All colors live strictly in :root; layout & components
+ * consume variables only (zero hardcoded hex in panels).
+ * ========================================================= */
+
+:root {
+  /* nền */
+  --bg-app:        #070d1a;
+  --bg-panel:      #0e1626;
+  --bg-panel-2:    #121c30;
+  --bg-input:      #0a1220;
+  --bg-viewport:   #0b111c;
+  --bg-viewport-glow: rgba(47, 123, 255, 0.08);
+  --bg-overlay:    rgba(14, 22, 38, 0.78);
+  --bg-backdrop:   rgba(4, 8, 16, 0.72);
+  --bg-hover:      rgba(47, 123, 255, 0.1);
+  --bg-subtle:     rgba(255, 255, 255, 0.03);
+
+  /* viền */
+  --border:        #1e2c48;
+  --border-strong: #2a3d63;
+
+  /* chữ */
+  --text:          #e6edf7;
+  --text-muted:    #8da0c0;
+  --text-faint:    #5d708f;
+  --text-on-accent: #ffffff;
+
+  /* nhấn */
+  --accent:        #2f7bff;
+  --accent-hover:  #4b8dff;
+  --accent-soft:   rgba(47, 123, 255, 0.16);
+  --accent-glow:   0 0 14px rgba(47, 123, 255, 0.45);
+  --cyan:          #3dd6ff;
+
+  /* trạng thái */
+  --success:       #35d07f;
+  --success-soft:  rgba(53, 208, 127, 0.14);
+  --warning:       #f5b83d;
+  --warning-soft:  rgba(245, 184, 61, 0.14);
+  --danger:        #ff5470;
+  --danger-soft:   rgba(255, 84, 112, 0.16);
+
+  /* trục gizmo / ô nhập vector */
+  --axis-x:        #ff4d5e;
+  --axis-y:        #4ddc7a;
+  --axis-z:        #4d8dff;
+
+  /* cửa sổ trang trí */
+  --win-min:       #f5b83d;
+  --win-max:       #35d07f;
+  --win-close:     #ff5470;
+
+  /* hình khối & hiệu ứng */
+  --radius-sm:     6px;
+  --radius:        10px;
+  --radius-lg:     14px;
+  --panel-gap:     8px;
+  --shadow-modal:  0 20px 60px rgba(3, 7, 16, 0.75);
+  --shadow-float:  0 8px 24px rgba(3, 7, 16, 0.55);
+  --transition-fast: 140ms ease;
+
+  /* typography */
+  --font-ui:   "Inter", system-ui, "Segoe UI", sans-serif;
+  --font-mono: "JetBrains Mono", Consolas, monospace;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100vh;
+  overflow: hidden;
+  background: var(--bg-app);
+  color: var(--text);
+  font-family: var(--font-ui);
+  font-size: 13px;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Custom thin scrollbars */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: var(--radius-sm);
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--text-faint);
+}
+
+/* Keyboard focus ring */
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+  }
+}

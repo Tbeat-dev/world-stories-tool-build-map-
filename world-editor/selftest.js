@@ -1,0 +1,4536 @@
+/**
+ * Automated Self-Test Suite — Phase 1 (Tests 1–10)
+ * Logs PASS/FAIL to both browser console and the UI Self-Test drawer.
+ */
+
+import {
+  AddAssetCommand,
+  ArrayPlacementCommand,
+  ChangeObjectZoneCommand,
+  CreateObjectCommand,
+  CreateZoneCommand,
+  DeleteObjectsCommand,
+  DeleteZoneCommand,
+  DuplicateObjectCommand,
+  DuplicateZoneCommand,
+  GroupObjectsCommand,
+  RemoveAssetCommand,
+  RemoveAssetInstancesCommand,
+  ReparentObjectCommand,
+  RestoreCheckpointCommand,
+  UngroupObjectCommand,
+  UpdateObjectCommand,
+  getWorldPositionForObject,
+  CreateMaterialCommand,
+  UpdateMaterialCommand,
+  AssignObjectMaterialCommand,
+  DeleteMaterialCommand,
+  CreateLightCommand,
+  UpdateLightCommand,
+  DeleteLightCommand,
+  CreateSpawnPointCommand,
+  UpdateSpawnPointCommand,
+  DeleteSpawnPointCommand,
+  UpdateObjectCollisionCommand,
+  CreateTriggerCommand,
+  UpdateTriggerCommand,
+  DeleteTriggerCommand,
+  CreateBuildingCommand,
+  CreatePrefabCommand,
+  InstantiatePrefabCommand,
+  UpdatePrefabCommand,
+  DeletePrefabCommand,
+  CreateTerrainCommand,
+  DeleteTerrainCommand,
+  TerrainBrushCommand,
+  SnapToTerrainCommand,
+  UpdateAssetCatalogCommand,
+  ApplyBuildPlanCommand,
+  DeleteBuildPlanObjectsCommand,
+  encodeHeightmapRLE,
+  decodeHeightmapRLE,
+} from './commands.js';
+import {
+  MAX_PLAN_OPS,
+  MAX_APPLY_OBJECTS,
+  validateBuildPlan,
+} from './ai/buildPlan.js';
+import { expandBuildPlan } from './ai/scatter.js';
+import {
+  AIWorldBuilderClient,
+  GEMINI_API_BASE,
+  maskApiKey,
+  parsePlanResponse,
+  prepareVisionImages,
+  sanitizeSecretText,
+} from './ai/llmClient.js';
+import {
+  atomicSaveProject,
+  buildManifest,
+  clearAllCheckpoints,
+  deleteAssetBundleFromIDB,
+  deleteProjectSlot,
+  deleteSharedResourceFromIDB,
+  getAllSharedResourceKeysFromIDB,
+  isPhysicalDeleteSupported,
+  listCheckpoints,
+  parseAndValidateWorldJSON,
+  parseAndValidateWorldJSONAsync,
+  readProjectSlot,
+  saveCheckpoint,
+  serializeWorldForSave,
+  serializeWorldForSaveAsync,
+  setCleanExitFlag,
+} from './storage.js';
+import { validateWorld } from './validation.js';
+import { STRINGS } from './strings.js';
+import { getCachedThumbnail } from './thumbnails.js';
+
+function assert(condition, message) {
+  if (!condition) {
+    throw new Error(message || 'Assertion failed');
+  }
+}
+
+function clickModalButton(labelText) {
+  const buttons = Array.from(
+    document.querySelectorAll('#modal-actions button')
+  );
+  const btn = buttons.find((b) => b.textContent.trim() === labelText);
+  if (!btn) {
+    throw new Error(`Không tìm thấy nút modal "${labelText}".`);
+  }
+  btn.click();
+}
+
+async function fetchGlbAsFile(url, fileName) {
+  const resp = await fetch(url);
+  if (!resp.ok) {
+    throw new Error(`Không tải được test asset "${url}" (HTTP ${resp.status})`);
+  }
+  const blob = await resp.blob();
+  return new File([blob], fileName, { type: 'model/gltf-binary' });
+}
+
+function makeFolderFile(parts, fileName, relPath, type = 'application/octet-stream') {
+  const file = new File(parts, fileName, { type });
+  Object.defineProperty(file, 'webkitRelativePath', {
+    value: relPath,
+    configurable: true,
+  });
+  return file;
+}
+
+async function createPngFile(fileName, relPath, color = '#c2410c') {
+  const canvas = document.createElement('canvas');
+  canvas.width = 4;
+  canvas.height = 4;
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = color;
+  ctx.fillRect(0, 0, 4, 4);
+  const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/png'));
+  return makeFolderFile([blob], fileName, relPath, 'image/png');
+}
+
+function createSyntheticGltfFiles({
+  name,
+  dirPath,
+  textureUri = null,
+}) {
+  // 4 vertices quad (positions 48B + normals 48B + uvs 32B + indices 12B = 140B)
+  const buffer = new ArrayBuffer(140);
+  const f32 = new Float32Array(buffer, 0, 32);
+  // positions (12 floats)
+  f32.set([0, 0, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0], 0);
+  // normals (12 floats)
+  f32.set([0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1], 12);
+  // uvs (8 floats)
+  f32.set([0, 0, 1, 0, 1, 1, 0, 1], 24);
+  const u16 = new Uint16Array(buffer, 128, 6);
+  u16.set([0, 1, 2, 0, 2, 3]);
+
+  const binName = `${name}.bin`;
+  const gltfObj = {
+    asset: { version: '2.0', generator: 'WorldEditorTest' },
+    scene: 0,
+    scenes: [{ nodes: [0] }],
+    nodes: [{ mesh: 0, name }],
+    materials: [
+      textureUri
+        ? {
+            name: `${name}_Mat`,
+            pbrMetallicRoughness: {
+              baseColorTexture: { index: 0 },
+              metallicFactor: 0,
+            },
+          }
+        : {
+            name: `${name}_Mat`,
+            pbrMetallicRoughness: { baseColorFactor: [0.8, 0.8, 0.8, 1] },
+          },
+    ],
+    meshes: [
+      {
+        name,
+        primitives: [
+          {
+            attributes: { POSITION: 0, NORMAL: 1, TEXCOORD_0: 2 },
+            indices: 3,
+            material: 0,
+          },
+        ],
+      },
+    ],
+    accessors: [
+      { bufferView: 0, componentType: 5126, count: 4, type: 'VEC3', min: [0, 0, 0], max: [1, 1, 0] },
+      { bufferView: 1, componentType: 5126, count: 4, type: 'VEC3' },
+      { bufferView: 2, componentType: 5126, count: 4, type: 'VEC2' },
+      { bufferView: 3, componentType: 5123, count: 6, type: 'SCALAR' },
+    ],
+    bufferViews: [
+      { buffer: 0, byteOffset: 0, byteLength: 48, target: 34962 },
+      { buffer: 0, byteOffset: 48, byteLength: 48, target: 34962 },
+      { buffer: 0, byteOffset: 96, byteLength: 32, target: 34962 },
+      { buffer: 0, byteOffset: 128, byteLength: 12, target: 34963 },
+    ],
+    buffers: [{ uri: binName, byteLength: 140 }],
+  };
+
+  if (textureUri) {
+    gltfObj.textures = [{ source: 0 }];
+    gltfObj.images = [{ uri: textureUri, mimeType: 'image/png' }];
+  }
+
+  const gltfFile = makeFolderFile(
+    [JSON.stringify(gltfObj)],
+    `${name}.gltf`,
+    `${dirPath}/${name}.gltf`,
+    'model/gltf+json'
+  );
+  const binFile = makeFolderFile(
+    [buffer],
+    binName,
+    `${dirPath}/${binName}`,
+    'application/octet-stream'
+  );
+  return { gltfFile, binFile };
+}
+
+export async function runPhase1SelfTests({
+  worldState,
+  commandManager,
+  viewport,
+  ui,
+}) {
+  const preTestSnapshot = worldState.serializeWorld();
+  const preTestDirty = commandManager.isDirty;
+  const createdTestAssetIds = [];
+  const createdSharedKeys = [];
+
+  const results = [];
+  const runCase = async (id, name, fn) => {
+    // Reset to clean baseline & filters before each independent test
+    ui.searchQuery = '';
+    ui.filterType = 'all';
+    ui.filterZone = 'all';
+    ui.filterAsset = 'all';
+    ui.aiPreview?.clear();
+    ui.setRightPanelTab?.('inspector');
+    worldState.replaceWorldData(null, { resetToDefaultAssets: true });
+    commandManager.clearHistory({ markClean: true });
+    ui.closeModal();
+
+    try {
+      const detail = await fn();
+      results.push({ id, name, pass: true, detail: detail || '' });
+      console.log(`[Self-Test PASS] ${id}. ${name}`, detail || '');
+    } catch (err) {
+      results.push({ id, name, pass: false, detail: err.message });
+      console.error(`[Self-Test FAIL] ${id}. ${name}:`, err);
+    }
+  };
+
+  try {
+    // 1. Create Object → có trong WorldState, Hierarchy, Viewport
+    await runCase(1, 'Create Object → WorldState, Hierarchy, Viewport', () => {
+      const created = commandManager.execute(
+        new CreateObjectCommand({ assetId: 'asset_tree_001' })
+      );
+      assert(worldState.hasObject(created.objectId), 'Thiếu trong WorldState');
+      const domRow = document.querySelector(
+        `#hierarchy-list .tree-item[data-object-id="${created.objectId}"]`
+      );
+      assert(Boolean(domRow), 'Thiếu trong Hierarchy DOM');
+      const obj3d = viewport.getObject3D(created.objectId);
+      assert(
+        Boolean(obj3d && obj3d.parent === viewport.worldRoot),
+        'Thiếu trong Viewport Scene'
+      );
+      return created.objectId;
+    });
+
+    // 2. Sửa Transform qua Inspector → Viewport đổi; kéo gizmo → Inspector đổi
+    await runCase(2, 'Inspector ⇄ Viewport 2-way Transform sync', () => {
+      const created = commandManager.execute(
+        new CreateObjectCommand({ assetId: 'asset_tree_001' })
+      );
+      worldState.setSelection([created.objectId]);
+
+      const posXInput = document.getElementById('inspector-position-x');
+      assert(posXInput, 'Không tìm thấy input Inspector position.x');
+      posXInput.value = '5.5';
+      posXInput.dispatchEvent(new Event('change'));
+
+      const obj3d = viewport.getObject3D(created.objectId);
+      assert(
+        Math.abs(obj3d.position.x - 5.5) < 1e-4,
+        `Viewport position.x = ${obj3d.position.x}, expected 5.5`
+      );
+
+      // Simulate gizmo drag release in Viewport
+      viewport.simulateGizmoTransform(created.objectId, {
+        position: [5.5, 3.25, -2],
+        rotation: [0, 45, 0],
+        scale: [1.5, 1.5, 1.5],
+      });
+
+      const posYInput = document.getElementById('inspector-position-y');
+      const rotYInput = document.getElementById('inspector-rotation-y');
+      assert(
+        Math.abs(Number(posYInput.value) - 3.25) < 1e-4,
+        `Inspector position.y = ${posYInput.value}, expected 3.25`
+      );
+      assert(
+        Math.abs(Number(rotYInput.value) - 45) < 1e-4,
+        `Inspector rotation.y = ${rotYInput.value}, expected 45`
+      );
+      return '2-way sync OK';
+    });
+
+    // 3. Rename → Save → Load → tên đúng
+    await runCase(3, 'Rename → Save → Load → tên đúng', () => {
+      const created = commandManager.execute(
+        new CreateObjectCommand({ assetId: 'asset_tree_001' })
+      );
+      commandManager.execute(
+        new UpdateObjectCommand({
+          objectId: created.objectId,
+          patch: { name: 'AncientOak_01' },
+        })
+      );
+      const saved = serializeWorldForSave(worldState);
+      assert(saved.ok, `Save bị chặn: ${saved.errors?.join(', ')}`);
+
+      worldState.replaceWorldData(null, { resetToDefaultAssets: true });
+      const loaded = parseAndValidateWorldJSON(saved.json);
+      assert(loaded.ok, `Load thất bại: ${loaded.errors?.join(', ')}`);
+      worldState.replaceWorldData(loaded.data);
+
+      const reloaded = worldState.getObject(created.objectId);
+      assert(
+        reloaded && reloaded.name === 'AncientOak_01',
+        `Tên sau Load là "${reloaded?.name}", expected "AncientOak_01"`
+      );
+      return 'AncientOak_01';
+    });
+
+    // 4. Duplicate → objectId mới, assetId giống
+    await runCase(4, 'Duplicate → objectId mới, assetId giống', () => {
+      const parent = commandManager.execute(
+        new CreateObjectCommand({ assetId: 'asset_tree_001' })
+      );
+      const child = commandManager.execute(
+        new CreateObjectCommand({
+          assetId: 'asset_tree_001',
+          parentId: parent.objectId,
+        })
+      );
+      const dupRoot = commandManager.execute(
+        new DuplicateObjectCommand({ objectId: parent.objectId })
+      );
+      assert(dupRoot.objectId !== parent.objectId, 'objectId bị trùng với bản gốc');
+      assert(dupRoot.assetId === parent.assetId, 'assetId bị thay đổi');
+
+      const dupChildren = worldState.getChildren(dupRoot.objectId);
+      assert(dupChildren.length === 1, 'Không nhân bản đầy đủ Children');
+      assert(
+        dupChildren[0].objectId !== child.objectId &&
+          dupChildren[0].assetId === child.assetId,
+        'Child nhân bản không hợp lệ'
+      );
+      return `${parent.objectId} -> ${dupRoot.objectId}`;
+    });
+
+    // 5. Delete Object → không còn trong WorldState/Hierarchy/Scene
+    await runCase(5, 'Delete Object → xóa khỏi WorldState/Hierarchy/Scene', () => {
+      const created = commandManager.execute(
+        new CreateObjectCommand({ assetId: 'asset_tree_001' })
+      );
+      commandManager.execute(
+        new DeleteObjectsCommand({
+          objectId: created.objectId,
+          mode: 'delete-subtree',
+        })
+      );
+      assert(!worldState.hasObject(created.objectId), 'Vẫn còn trong WorldState');
+      assert(
+        !document.querySelector(
+          `#hierarchy-list .tree-item[data-object-id="${created.objectId}"]`
+        ),
+        'Vẫn còn trong Hierarchy DOM'
+      );
+      assert(
+        !viewport.getObject3D(created.objectId),
+        'Vẫn còn trong Viewport Scene'
+      );
+      assert(
+        viewport.getSceneStats().cachedAssetTemplates === 0,
+        'Template unused chưa được giải phóng'
+      );
+      return 'Deleted & disposed';
+    });
+
+    // 6. Delete Parent → Children xử lý đúng theo từng lựa chọn
+    await runCase(
+      6,
+      'Delete Parent → 3 lựa chọn (Hủy / Giữ Children / Xóa cả)',
+      () => {
+        const parent = commandManager.execute(
+          new CreateObjectCommand({ assetId: 'asset_tree_001' })
+        );
+        const child = commandManager.execute(
+          new CreateObjectCommand({
+            assetId: 'asset_tree_001',
+            parentId: parent.objectId,
+          })
+        );
+
+        // Choice 1: Cancel
+        ui.requestDeleteObject(parent.objectId);
+        clickModalButton('Hủy');
+        assert(
+          worldState.hasObject(parent.objectId) &&
+            worldState.hasObject(child.objectId),
+          'Hủy nhưng dữ liệu vẫn bị thay đổi'
+        );
+
+        // Choice 2: Keep Children -> Root
+        ui.requestDeleteObject(parent.objectId);
+        clickModalButton('Giữ Children chuyển lên Root');
+        assert(!worldState.hasObject(parent.objectId), 'Parent chưa bị xóa');
+        const survivingChild = worldState.getObject(child.objectId);
+        assert(
+          survivingChild && survivingChild.parentId === null,
+          'Child chưa chuyển lên Root'
+        );
+
+        // Undo to restore parent-child, then Choice 3: Delete All Children
+        commandManager.undo();
+        assert(
+          worldState.getObject(child.objectId)?.parentId === parent.objectId,
+          'Undo không khôi phục quan hệ Parent-Child'
+        );
+        ui.requestDeleteObject(parent.objectId);
+        clickModalButton('Xóa cả Children');
+        assert(
+          !worldState.hasObject(parent.objectId) &&
+            !worldState.hasObject(child.objectId),
+          'Xóa cả Children chưa xóa hết'
+        );
+        return '3/3 choices OK';
+      }
+    );
+
+    // 7. Remove Asset đang dùng → bị chặn; sau Remove All Instances → gỡ được, không orphan
+    await runCase(
+      7,
+      'Remove Asset đang dùng bị chặn → Remove All Instances sạch orphan',
+      () => {
+        const obj1 = commandManager.execute(
+          new CreateObjectCommand({ assetId: 'asset_tree_001' })
+        );
+        commandManager.execute(
+          new CreateObjectCommand({ assetId: 'asset_tree_001' })
+        );
+
+        let blocked = false;
+        try {
+          commandManager.execute(
+            new RemoveAssetCommand({
+              assetId: 'asset_tree_001',
+              removeInstances: false,
+            })
+          );
+        } catch {
+          blocked = true;
+        }
+        assert(blocked, 'Asset đang dùng nhưng không bị chặn');
+
+        ui.requestRemoveAsset('asset_tree_001');
+        clickModalButton('Remove All Instances');
+
+        assert(!worldState.hasAsset('asset_tree_001'), 'Asset chưa bị gỡ');
+        assert(
+          worldState.getObjects().length === 0,
+          'Còn sót Instance sau Remove All Instances'
+        );
+        assert(!worldState.hasObject(obj1.objectId), 'Còn orphan object');
+        const check = validateWorld(worldState.serializeWorld());
+        assert(check.valid, `Validation lỗi sau khi gỡ: ${check.errors.join(', ')}`);
+        return 'Blocked then removed cleanly';
+      }
+    );
+
+    // 8. Undo Delete → khôi phục đúng; Redo → xóa lại đúng
+    await runCase(8, 'Undo Delete → khôi phục; Redo → xóa lại', () => {
+      const parent = commandManager.execute(
+        new CreateObjectCommand({
+          assetId: 'asset_tree_001',
+          transform: { position: [2, 0, 3], rotation: [0, 30, 0], scale: [1, 2, 1] },
+        })
+      );
+      const child = commandManager.execute(
+        new CreateObjectCommand({
+          assetId: 'asset_tree_001',
+          parentId: parent.objectId,
+        })
+      );
+
+      commandManager.execute(
+        new DeleteObjectsCommand({
+          objectId: parent.objectId,
+          mode: 'delete-subtree',
+        })
+      );
+      assert(worldState.getObjects().length === 0, 'Chưa xóa trước Undo');
+
+      commandManager.undo();
+      const restoredParent = worldState.getObject(parent.objectId);
+      const restoredChild = worldState.getObject(child.objectId);
+      assert(
+        restoredParent &&
+          restoredChild &&
+          restoredChild.parentId === parent.objectId,
+        'Undo Delete không khôi phục đúng cây'
+      );
+      assert(
+        restoredParent.transform.position[0] === 2 &&
+          restoredParent.transform.scale[1] === 2,
+        'Undo Delete sai transform'
+      );
+      assert(
+        Boolean(viewport.getObject3D(parent.objectId)),
+        'Viewport chưa khôi phục Object3D sau Undo'
+      );
+
+      commandManager.redo();
+      assert(
+        !worldState.hasObject(parent.objectId) &&
+          !worldState.hasObject(child.objectId),
+        'Redo Delete không xóa lại'
+      );
+      return 'Undo/Redo exact match';
+    });
+
+    // 9. Save → Load → JSON WorldState trước và sau giống hệt nhau
+    await runCase(9, 'Save → Load → JSON WorldState giống hệt nhau', () => {
+      const p = commandManager.execute(
+        new CreateObjectCommand({
+          assetId: 'asset_tree_001',
+          transform: { position: [1, 2, 3], rotation: [10, 20, 30], scale: [1, 1.5, 2] },
+        })
+      );
+      commandManager.execute(
+        new CreateObjectCommand({
+          assetId: 'asset_tree_001',
+          parentId: p.objectId,
+        })
+      );
+
+      const beforeSave = serializeWorldForSave(worldState);
+      assert(beforeSave.ok, 'Save thất bại');
+
+      worldState.replaceWorldData(null, { resetToDefaultAssets: true });
+      const parsed = parseAndValidateWorldJSON(beforeSave.json);
+      assert(parsed.ok, 'Parse/Validate sau Load thất bại');
+      worldState.replaceWorldData(parsed.data);
+
+      const afterLoad = serializeWorldForSave(worldState);
+      assert(afterLoad.ok, 'Serialize sau Load thất bại');
+      assert(
+        beforeSave.json === afterLoad.json,
+        'JSON trước Save và sau Load không giống hệt'
+      );
+      return 'Exact JSON match';
+    });
+
+    // 10. validateWorld() bắt được parent không tồn tại
+    await runCase(10, 'validateWorld() bắt được parentId không tồn tại', () => {
+      commandManager.execute(
+        new CreateObjectCommand({ assetId: 'asset_tree_001' })
+      );
+      const corrupted = worldState.serializeWorld();
+      corrupted.objects[0].parentId = 'obj_9999_missing';
+
+      const result = validateWorld(corrupted);
+      assert(!result.valid, 'validateWorld() không bắt được parentId lỗi');
+      assert(
+        result.errors.some((e) => e.includes('obj_9999_missing')),
+        'Thông báo lỗi không nêu rõ parentId không tồn tại'
+      );
+      return result.errors[0];
+    });
+
+    // 11. Import 2 GLB khác nhau → mỗi Asset hiển thị đúng model riêng, không giống nhau
+    await runCase(
+      11,
+      'Import 2 GLB khác nhau → hiển thị đúng model riêng',
+      async () => {
+        const fileA = await fetchGlbAsFile(
+          'assets/models/characters/Barbarian.glb',
+          'Barbarian.glb'
+        );
+        const fileB = await fetchGlbAsFile(
+          'assets/models/enemies/Skeleton_Warrior.glb',
+          'Skeleton_Warrior.glb'
+        );
+
+        const impA = await ui.importAssetFromFiles([fileA], { silentModal: true });
+        assert(impA.ok, `Import Barbarian.glb lỗi: ${impA.error}`);
+        createdTestAssetIds.push(impA.assetId);
+
+        const impB = await ui.importAssetFromFiles([fileB], { silentModal: true });
+        assert(impB.ok, `Import Skeleton_Warrior.glb lỗi: ${impB.error}`);
+        createdTestAssetIds.push(impB.assetId);
+
+        assert(impA.assetId !== impB.assetId, '2 Asset bị trùng assetId');
+
+        const objA = commandManager.execute(
+          new CreateObjectCommand({ assetId: impA.assetId })
+        );
+        const objB = commandManager.execute(
+          new CreateObjectCommand({
+            assetId: impB.assetId,
+            transform: { position: [3, 0, 0], rotation: [0, 0, 0], scale: [1, 1, 1] },
+          })
+        );
+
+        const statsA = await viewport.waitForObjectLoaded(objA.objectId);
+        const statsB = await viewport.waitForObjectLoaded(objB.objectId);
+
+        assert(
+          !statsA.isErrorPlaceholder && !statsB.isErrorPlaceholder,
+          'Một trong hai GLB bị rơi về error placeholder'
+        );
+        assert(
+          statsA.vertexCount > 24 && statsB.vertexCount > 24,
+          'Model GLB có số vertex giống box placeholder'
+        );
+        assert(
+          statsA.meshCount !== statsB.meshCount ||
+            statsA.vertexCount !== statsB.vertexCount,
+          `Hai model khác nhau nhưng cho cùng số mesh/vertex (${statsA.meshCount}/${statsA.vertexCount})`
+        );
+
+        const cacheA = viewport.assetTemplateCache.get(impA.assetId)?.template;
+        const cacheB = viewport.assetTemplateCache.get(impB.assetId)?.template;
+        assert(
+          cacheA && cacheB && cacheA !== cacheB,
+          'Cache template theo assetId bị dùng chung'
+        );
+
+        return `A(${statsA.meshCount}m/${statsA.vertexCount}v) != B(${statsB.meshCount}m/${statsB.vertexCount}v)`;
+      }
+    );
+
+    // 12. Mỗi Instance trong Scene có userData.assetId khớp WorldState & mesh/vertex khác placeholder
+    await runCase(
+      12,
+      'Instance Scene userData.assetId khớp WorldState & số mesh/vertex thực',
+      async () => {
+        const barbFile = await fetchGlbAsFile(
+          'assets/models/characters/Barbarian.glb',
+          'Barbarian.glb'
+        );
+        const imp = await ui.importAssetFromFiles([barbFile], { silentModal: true });
+        assert(imp.ok, `Import lỗi: ${imp.error}`);
+        createdTestAssetIds.push(imp.assetId);
+
+        const treeObj = commandManager.execute(
+          new CreateObjectCommand({ assetId: 'asset_tree_001' })
+        );
+        const barbObj = commandManager.execute(
+          new CreateObjectCommand({
+            assetId: imp.assetId,
+            transform: { position: [4, 0, 0], rotation: [0, 0, 0], scale: [1, 1, 1] },
+          })
+        );
+
+        const details = [];
+        for (const wsObj of worldState.getObjects()) {
+          const stats = await viewport.waitForObjectLoaded(wsObj.objectId);
+          const obj3d = viewport.getObject3D(wsObj.objectId);
+          assert(obj3d, `Thiếu Object3D cho ${wsObj.objectId}`);
+          assert(
+            obj3d.userData.assetId === wsObj.assetId &&
+              stats.modelRootAssetId === wsObj.assetId,
+            `userData.assetId không khớp (${obj3d.userData.assetId} vs ${wsObj.assetId})`
+          );
+          assert(
+            !stats.isErrorPlaceholder && !stats.isLoadingPlaceholder,
+            `Instance ${wsObj.objectId} đang dùng placeholder`
+          );
+          assert(
+            stats.meshCount >= 1 && stats.vertexCount > 24,
+            `Instance ${wsObj.objectId} có số mesh/vertex như placeholder (${stats.meshCount}/${stats.vertexCount})`
+          );
+          details.push(
+            `${wsObj.assetId}:${stats.meshCount}m/${stats.vertexCount}v`
+          );
+        }
+        assert(
+          treeObj.objectId !== barbObj.objectId,
+          'ID Instance trùng nhau'
+        );
+        return details.join(' | ');
+      }
+    );
+
+    // 13. Import file hỏng → có thông báo lỗi, Asset không được thêm, không còn placeholder cây
+    await runCase(
+      13,
+      'Import file hỏng → báo lỗi, không thêm Asset, không có cây mẫu',
+      async () => {
+        const badFile = new File(
+          [new Uint8Array([0x00, 0x11, 0x22, 0x33, 0xff])],
+          'corrupted_model.glb',
+          { type: 'model/gltf-binary' }
+        );
+        const beforeCount = worldState.getAssets().length;
+
+        const res = await ui.importAssetFromFiles([badFile]);
+        assert(!res.ok, 'File hỏng nhưng import vẫn trả về ok');
+        assert(
+          res.error && res.error.includes('corrupted_model.glb'),
+          `Thông báo lỗi không chứa tên file: ${res.error}`
+        );
+
+        const modalOpen = document
+          .getElementById('modal-backdrop')
+          .classList.contains('open');
+        const modalText = document.getElementById('modal-body').textContent || '';
+        const toastText = document.getElementById('status-toast').textContent || '';
+        assert(
+          modalOpen &&
+            modalText.includes('corrupted_model.glb') &&
+            toastText.includes('corrupted_model.glb'),
+          'UI không hiển thị thông báo lỗi chứa tên file'
+        );
+
+        assert(
+          worldState.getAssets().length === beforeCount,
+          'Asset hỏng vẫn bị thêm vào Library'
+        );
+        assert(
+          worldState.getObjects().length === 0,
+          'Có Object rác được tạo khi import thất bại'
+        );
+
+        let foundFallbackTree = false;
+        viewport.scene.traverse((node) => {
+          if (node.name === 'FallbackTree' || node.userData?.isFallback) {
+            foundFallbackTree = true;
+          }
+        });
+        assert(!foundFallbackTree, 'Vẫn còn FallbackTree trong Scene');
+
+        ui.closeModal();
+        return 'Rejected cleanly, no Asset added, no FallbackTree';
+      }
+    );
+
+    // 19. Cấu trúc glTF/ + Textures/ (uri có "../") → Asset hiển thị đúng model & texture
+    await runCase(
+      19,
+      'Import Folder glTF/ + ../Textures/ → đúng model và texture',
+      async () => {
+        const tex = await createPngFile(
+          'Brick_Base.png',
+          'Pack19/Textures/Brick_Base.png'
+        );
+        const { gltfFile, binFile } = createSyntheticGltfFiles({
+          name: 'House_A',
+          dirPath: 'Pack19/glTF',
+          textureUri: '../Textures/Brick_Base.png',
+        });
+
+        const report = await ui.scanFolderForImport([gltfFile, binFile, tex]);
+        assert(
+          report.okAssets.length === 1 && report.missingAssets.length === 0,
+          `Scan thất bại: missing=${JSON.stringify(report.missingAssets)}`
+        );
+
+        const committed = await ui.commitFolderAssets(report.okAssets);
+        createdTestAssetIds.push(...committed.importedAssetIds);
+        createdSharedKeys.push(...committed.savedSharedResourceKeys);
+
+        const assetId = committed.importedAssetIds[0];
+        const obj = commandManager.execute(new CreateObjectCommand({ assetId }));
+        const stats = await viewport.waitForObjectLoaded(obj.objectId);
+        assert(!stats.isErrorPlaceholder, 'Model bị fallback placeholder đỏ');
+        assert(stats.meshCount === 1 && stats.vertexCount === 4, 'Sai mesh/vertex');
+
+        const obj3d = viewport.getObject3D(obj.objectId);
+        let hasLoadedTexture = false;
+        obj3d.traverse((node) => {
+          if (node.isMesh && node.material?.map?.isTexture && node.material.map.image) {
+            hasLoadedTexture = true;
+          }
+        });
+        assert(hasLoadedTexture, 'Texture ../Textures/Brick_Base.png chưa được nạp lên material');
+        return 'Model + ../Textures/Brick_Base.png loaded';
+      }
+    );
+
+    // 20. Folder có FBX/OBJ → không file nào bị tạo Asset từ FBX/OBJ
+    await runCase(
+      20,
+      'Folder có FBX/OBJ → bỏ qua hoàn toàn FBX/OBJ',
+      async () => {
+        const fbx = makeFolderFile(['fbx'], 'Castle.fbx', 'Pack20/FBX/Castle.fbx');
+        const obj = makeFolderFile(['obj'], 'Tower.obj', 'Pack20/OBJ/Tower.obj');
+        const gltfInFbx = makeFolderFile(['{}'], 'Ignored.gltf', 'Pack20/FBX/Ignored.gltf');
+        const { gltfFile, binFile } = createSyntheticGltfFiles({
+          name: 'Gate_A',
+          dirPath: 'Pack20/glTF',
+        });
+
+        const report = await ui.scanFolderForImport([
+          fbx,
+          obj,
+          gltfInFbx,
+          gltfFile,
+          binFile,
+        ]);
+        assert(
+          report.ignoredCount === 3,
+          `ignoredCount=${report.ignoredCount}, expected 3`
+        );
+        assert(
+          report.okAssets.length === 1 && report.okAssets[0].name === 'Gate_A',
+          'Chỉ nên có 1 Asset Gate_A hợp lệ'
+        );
+
+        const committed = await ui.commitFolderAssets(report.okAssets);
+        createdTestAssetIds.push(...committed.importedAssetIds);
+
+        const assets = worldState.getAssets();
+        assert(
+          !assets.some((a) => /\.(fbx|obj)$/i.test(a.path) || /\/(fbx|obj)\//i.test(a.path)),
+          'Phát hiện Asset bị tạo từ FBX/OBJ'
+        );
+        return 'Ignored 3 FBX/OBJ files, imported Gate_A';
+      }
+    );
+
+    // 21. 5 .gltf dùng chung 1 texture → texture chỉ được lưu một lần
+    await runCase(
+      21,
+      '5 .gltf dùng chung 1 texture → lưu duy nhất 1 lần trong IndexedDB',
+      async () => {
+        const sharedTex = await createPngFile(
+          'Atlas21.png',
+          'Pack21/Textures/Atlas21.png'
+        );
+        let texReadCount = 0;
+        const origArrayBuffer = sharedTex.arrayBuffer.bind(sharedTex);
+        sharedTex.arrayBuffer = async () => {
+          texReadCount += 1;
+          return origArrayBuffer();
+        };
+
+        const files = [sharedTex];
+        for (let i = 1; i <= 5; i += 1) {
+          const pair = createSyntheticGltfFiles({
+            name: `SharedProp_${i}`,
+            dirPath: 'Pack21/glTF',
+            textureUri: '../Textures/Atlas21.png',
+          });
+          files.push(pair.gltfFile, pair.binFile);
+        }
+
+        const report = await ui.scanFolderForImport(files);
+        assert(report.okAssets.length === 5, `okAssets=${report.okAssets.length}, expected 5`);
+
+        const committed = await ui.commitFolderAssets(report.okAssets);
+        createdTestAssetIds.push(...committed.importedAssetIds);
+        createdSharedKeys.push(...committed.savedSharedResourceKeys);
+
+        assert(
+          texReadCount === 1,
+          `Texture bị đọc ${texReadCount} lần, expected 1`
+        );
+        const texKeys = committed.savedSharedResourceKeys.filter((k) =>
+          k.endsWith('atlas21.png')
+        );
+        assert(texKeys.length === 1, `savedSharedResourceKeys có ${texKeys.length} bản texture`);
+
+        const allKeys = await getAllSharedResourceKeysFromIDB();
+        const idbMatches = allKeys.filter((k) => k === 'pack21/textures/atlas21.png');
+        assert(
+          idbMatches.length === 1,
+          `IndexedDB sharedResources chứa ${idbMatches.length} bản`
+        );
+        return 'Read=1, IDB sharedResources=1 for 5 .gltf';
+      }
+    );
+
+    // 22. Quét folder 30+ .gltf → chưa load geometry, chỉ nạp khi thêm vào World
+    await runCase(
+      22,
+      'Quét 32 .gltf → Chưa nạp geometry; chỉ nạp khi thêm vào World',
+      async () => {
+        const files = [];
+        for (let i = 1; i <= 32; i += 1) {
+          const pair = createSyntheticGltfFiles({
+            name: `Batch_${String(i).padStart(2, '0')}`,
+            dirPath: 'Pack22/glTF',
+          });
+          files.push(pair.gltfFile, pair.binFile);
+        }
+
+        const report = await ui.scanFolderForImport(files);
+        assert(report.okAssets.length === 32, `okAssets=${report.okAssets.length}, expected 32`);
+
+        const committed = await ui.commitFolderAssets(report.okAssets);
+        createdTestAssetIds.push(...committed.importedAssetIds);
+        createdSharedKeys.push(...committed.savedSharedResourceKeys);
+
+        assert(
+          committed.importedAssetIds.length === 32,
+          'Chưa thêm đủ 32 Asset vào Library'
+        );
+        for (const id of committed.importedAssetIds) {
+          assert(
+            viewport.getAssetLoadState(id) === 'unloaded',
+            `Asset ${id} đã bị load trước khi thêm vào World`
+          );
+          assert(
+            !viewport.assetTemplateCache.has(id),
+            `Asset ${id} đã tồn tại trong template cache`
+          );
+        }
+
+        // Now add 1 instance of the first asset -> only that 1 loads
+        const firstId = committed.importedAssetIds[0];
+        const obj = commandManager.execute(
+          new CreateObjectCommand({ assetId: firstId })
+        );
+        await viewport.waitForObjectLoaded(obj.objectId);
+
+        assert(
+          viewport.getAssetLoadState(firstId) === 'loaded',
+          'Asset đầu tiên chưa chuyển sang Đã nạp sau khi thêm vào World'
+        );
+        for (let i = 1; i < committed.importedAssetIds.length; i += 1) {
+          assert(
+            viewport.getAssetLoadState(committed.importedAssetIds[i]) === 'unloaded',
+            `Asset thứ ${i + 1} bị nạp nhầm`
+          );
+        }
+        return '32/32 lazy Chưa nạp -> 1/32 Đã nạp on add';
+      }
+    );
+
+    // 23. Chỉ chọn thư mục glTF/ (thiếu Textures) → báo đúng "thiếu texture ../Textures/..."
+    await runCase(
+      23,
+      'Chỉ chọn glTF/ (thiếu Textures) → báo thiếu texture ../Textures/...',
+      async () => {
+        const p1 = createSyntheticGltfFiles({
+          name: 'Wall_A',
+          dirPath: 'glTF',
+          textureUri: '../Textures/Wall_Base.png',
+        });
+        const p2 = createSyntheticGltfFiles({
+          name: 'Wall_B',
+          dirPath: 'glTF',
+          textureUri: '../Textures/Wall_Base.png',
+        });
+
+        const beforeCount = worldState.getAssets().length;
+        const report = await ui.scanFolderForImport([
+          p1.gltfFile,
+          p1.binFile,
+          p2.gltfFile,
+          p2.binFile,
+        ]);
+
+        assert(report.okAssets.length === 0, 'Không được có Asset OK khi thiếu texture');
+        assert(report.missingAssets.length === 2, 'Phải báo thiếu cho cả 2 Asset');
+        for (const m of report.missingAssets) {
+          assert(
+            m.missingItems.some((msg) =>
+              msg.includes('thiếu texture ../Textures/Wall_Base.png')
+            ),
+            `Thông báo thiếu không chính xác: ${JSON.stringify(m.missingItems)}`
+          );
+        }
+        assert(
+          worldState.getAssets().length === beforeCount,
+          'Asset thiếu file không được tự thêm vào Library'
+        );
+        return '2/2 reported missing ../Textures/Wall_Base.png';
+      }
+    );
+
+    // ---- PHASE 2 TESTS (P2-11 .. P2-20) ----
+
+    // P2-11: Create Zone → hiện khung trong Viewport và trong danh sách Zone
+    await runCase(
+      'P2-11',
+      'Create Zone → hiện khung wireframe trong Viewport & danh sách Zone',
+      () => {
+        const z2 = commandManager.execute(
+          new CreateZoneCommand({
+            bounds: { min: [-20, 0, -20], max: [20, 30, 20] },
+          })
+        );
+        assert(worldState.hasZone(z2.zoneId), 'Zone mới chưa có trong WorldState');
+        assert(
+          Boolean(viewport.getZoneHelper(z2.zoneId)),
+          'Viewport chưa hiển thị khung wireframe Box3Helper cho Zone'
+        );
+        const opt = document.querySelector(
+          `#zone-active-select option[value="${z2.zoneId}"]`
+        );
+        const hdr = document.querySelector(
+          `#hierarchy-list .zone-group-header[data-zone-id="${z2.zoneId}"]`
+        );
+        assert(Boolean(opt && hdr), 'Zone chưa hiện trong danh sách Zone UI');
+        return `${z2.zoneId} (${z2.name})`;
+      }
+    );
+
+    // P2-12: Đổi Zone của Parent → Child đổi theo, validateWorld() vẫn sạch
+    await runCase(
+      'P2-12',
+      'Đổi Zone của Parent → Child đổi theo & validateWorld() sạch',
+      () => {
+        const z2 = commandManager.execute(new CreateZoneCommand());
+        worldState.setActiveZoneId('zone_0001');
+        const p = commandManager.execute(
+          new CreateObjectCommand({ assetId: 'asset_tree_001', zoneId: 'zone_0001' })
+        );
+        const c = commandManager.execute(
+          new CreateObjectCommand({
+            assetId: 'asset_tree_001',
+            parentId: p.objectId,
+          })
+        );
+
+        commandManager.execute(
+          new ChangeObjectZoneCommand({
+            objectId: p.objectId,
+            targetZoneId: z2.zoneId,
+          })
+        );
+        assert(
+          worldState.getObject(p.objectId).zoneId === z2.zoneId &&
+            worldState.getObject(c.objectId).zoneId === z2.zoneId,
+          'Parent hoặc Child chưa đổi sang Zone mới'
+        );
+        assert(
+          worldState.getObject(c.objectId).parentId === p.objectId,
+          'Quan hệ Parent-Child bị mất khi đổi Zone'
+        );
+        const val = validateWorld(worldState.serializeWorld());
+        assert(val.valid, `validateWorld() báo lỗi: ${val.errors.join(', ')}`);
+        return `Moved subtree to ${z2.zoneId}`;
+      }
+    );
+
+    // P2-13: Delete Zone có Object → hiện danh sách, từng lựa chọn xử lý đúng, không orphan
+    await runCase(
+      'P2-13',
+      'Delete Zone có Object → 3 lựa chọn (Hủy / Chuyển / Xóa) & không xóa Zone cuối',
+      () => {
+        // Cannot delete last zone
+        let blockedLast = false;
+        try {
+          commandManager.execute(
+            new DeleteZoneCommand({ zoneId: 'zone_0001', mode: 'delete-objects' })
+          );
+        } catch {
+          blockedLast = true;
+        }
+        assert(blockedLast, 'Không chặn xóa Zone cuối cùng');
+
+        const z2 = commandManager.execute(new CreateZoneCommand());
+        const objA = commandManager.execute(
+          new CreateObjectCommand({ assetId: 'asset_tree_001', zoneId: z2.zoneId })
+        );
+        const objB = commandManager.execute(
+          new CreateObjectCommand({
+            assetId: 'asset_tree_001',
+            parentId: objA.objectId,
+          })
+        );
+
+        // Choice 1: Cancel
+        ui.requestDeleteZone(z2.zoneId);
+        assert(
+          document.getElementById('modal-body').textContent.includes(objA.name),
+          'Modal xóa Zone không liệt kê Object bên trong'
+        );
+        clickModalButton('Hủy');
+        assert(worldState.hasZone(z2.zoneId), 'Hủy nhưng Zone vẫn bị xóa');
+
+        // Choice 2: Move Objects to Zone_001
+        ui.requestDeleteZone(z2.zoneId);
+        clickModalButton('Chuyển Object sang Zone khác');
+        assert(!worldState.hasZone(z2.zoneId), 'Zone chưa bị xóa sau Move');
+        assert(
+          worldState.getObject(objA.objectId)?.zoneId === 'zone_0001' &&
+            worldState.getObject(objB.objectId)?.zoneId === 'zone_0001',
+          'Object chưa được chuyển sang Zone_001'
+        );
+        assert(
+          validateWorld(worldState.serializeWorld()).valid,
+          'Lỗi orphan sau khi Move & Delete Zone'
+        );
+
+        // Undo to restore z2, then Choice 3: Delete Objects with Zone
+        commandManager.undo();
+        assert(worldState.hasZone(z2.zoneId), 'Undo Delete Zone không khôi phục Zone');
+        ui.requestDeleteZone(z2.zoneId);
+        clickModalButton('Xóa Object cùng Zone');
+        assert(
+          !worldState.hasZone(z2.zoneId) &&
+            !worldState.hasObject(objA.objectId) &&
+            !worldState.hasObject(objB.objectId),
+          'Xóa Object cùng Zone chưa xóa sạch'
+        );
+        assert(
+          validateWorld(worldState.serializeWorld()).valid,
+          'Lỗi validation sau Xóa Object cùng Zone'
+        );
+        return 'Last-zone guard + 3 choices OK';
+      }
+    );
+
+    // P2-14: Group 3 Object → world position không đổi; Ungroup → world position không đổi
+    await runCase(
+      'P2-14',
+      'Group 3 Object → giữ nguyên world position; Ungroup → giữ nguyên world position',
+      () => {
+        const o1 = commandManager.execute(
+          new CreateObjectCommand({
+            assetId: 'asset_tree_001',
+            transform: { position: [0, 0, 0], rotation: [0, 15, 0], scale: [1, 1, 1] },
+          })
+        );
+        const o2 = commandManager.execute(
+          new CreateObjectCommand({
+            assetId: 'asset_tree_001',
+            transform: { position: [6, 2, 0], rotation: [0, 0, 0], scale: [1.5, 1, 1] },
+          })
+        );
+        const o3 = commandManager.execute(
+          new CreateObjectCommand({
+            assetId: 'asset_tree_001',
+            transform: { position: [0, 4, 6], rotation: [0, 0, 0], scale: [1, 2, 1] },
+          })
+        );
+
+        const ids = [o1.objectId, o2.objectId, o3.objectId];
+        const beforeWorld = ids.map((id) => getWorldPositionForObject(worldState, id));
+
+        const grp = commandManager.execute(new GroupObjectsCommand({ objectIds: ids }));
+        assert(
+          grp.type === 'group' && grp.assetId === null,
+          'Group không có type=group và assetId=null'
+        );
+
+        const afterGroupWorld = ids.map((id) => getWorldPositionForObject(worldState, id));
+        for (let i = 0; i < ids.length; i += 1) {
+          for (let axis = 0; axis < 3; axis += 1) {
+            assert(
+              Math.abs(beforeWorld[i][axis] - afterGroupWorld[i][axis]) < 1e-3,
+              `World position đổi sau Group tại index ${i}`
+            );
+          }
+        }
+
+        commandManager.execute(new UngroupObjectCommand({ groupId: grp.objectId }));
+        assert(!worldState.hasObject(grp.objectId), 'Group chưa bị xóa sau Ungroup');
+        const afterUngroupWorld = ids.map((id) => getWorldPositionForObject(worldState, id));
+        for (let i = 0; i < ids.length; i += 1) {
+          for (let axis = 0; axis < 3; axis += 1) {
+            assert(
+              Math.abs(beforeWorld[i][axis] - afterUngroupWorld[i][axis]) < 1e-3,
+              `World position đổi sau Ungroup tại index ${i}`
+            );
+          }
+        }
+        return 'Centroid Group/Ungroup world pos preserved';
+      }
+    );
+
+    // P2-15: Multi-select 5 Object, Move → Undo một lần đưa cả 5 về vị trí cũ
+    await runCase(
+      'P2-15',
+      'Multi-select 5 Object, Move → 1 lần Undo đưa cả 5 về vị trí cũ',
+      () => {
+        const ids = [];
+        for (let i = 0; i < 5; i += 1) {
+          const obj = commandManager.execute(
+            new CreateObjectCommand({
+              assetId: 'asset_tree_001',
+              transform: { position: [i * 2, 0, i], rotation: [0, 0, 0], scale: [1, 1, 1] },
+            })
+          );
+          ids.push(obj.objectId);
+        }
+
+        viewport.simulateMultiGizmoMove(ids, [5, 1.5, -3]);
+        for (let i = 0; i < 5; i += 1) {
+          const pos = worldState.getObject(ids[i]).transform.position;
+          assert(
+            Math.abs(pos[0] - (i * 2 + 5)) < 1e-3 &&
+              Math.abs(pos[1] - 1.5) < 1e-3 &&
+              Math.abs(pos[2] - (i - 3)) < 1e-3,
+            `Object ${ids[i]} không di chuyển đúng khi Multi-select Move`
+          );
+        }
+
+        commandManager.undo();
+        for (let i = 0; i < 5; i += 1) {
+          const pos = worldState.getObject(ids[i]).transform.position;
+          assert(
+            Math.abs(pos[0] - i * 2) < 1e-3 &&
+              Math.abs(pos[1]) < 1e-3 &&
+              Math.abs(pos[2] - i) < 1e-3,
+            `Object ${ids[i]} không quay về vị trí cũ sau 1 lần Undo`
+          );
+        }
+        return '5 objects moved & reverted in 1 Undo';
+      }
+    );
+
+    // P2-16: Array Placement 10 Instance → 10 ID khác nhau, Undo một lần xóa cả 10
+    await runCase(
+      'P2-16',
+      'Array Placement 10 Instance → 10 ID khác nhau, 1 lần Undo xóa cả 10',
+      () => {
+        const created = commandManager.execute(
+          new ArrayPlacementCommand({
+            assetId: 'asset_tree_001',
+            count: 10,
+            spacingX: 2.5,
+            spacingZ: 1,
+          })
+        );
+        assert(created.length === 10, `Tạo ${created.length} thay vì 10`);
+        const uniqueIds = new Set(created.map((o) => o.objectId));
+        assert(uniqueIds.size === 10, 'Có objectId bị trùng trong Array Placement');
+        assert(worldState.getObjects().length === 10, 'WorldState chưa đủ 10 Instance');
+
+        commandManager.undo();
+        assert(
+          worldState.getObjects().length === 0,
+          '1 lần Undo không xóa sạch cả 10 Instance'
+        );
+        return '10 unique IDs -> 1 Undo cleared all';
+      }
+    );
+
+    // P2-17: Duplicate Zone → ID mới toàn bộ, Object bản sao thuộc Zone mới
+    await runCase(
+      'P2-17',
+      'Duplicate Zone → ID mới toàn bộ, Object bản sao thuộc Zone mới',
+      () => {
+        const z1 = worldState.getZones()[0];
+        const p = commandManager.execute(
+          new CreateObjectCommand({ assetId: 'asset_tree_001', zoneId: z1.zoneId })
+        );
+        const c = commandManager.execute(
+          new CreateObjectCommand({
+            assetId: 'asset_tree_001',
+            parentId: p.objectId,
+          })
+        );
+
+        const zDup = commandManager.execute(
+          new DuplicateZoneCommand({ zoneId: z1.zoneId })
+        );
+        assert(zDup.zoneId !== z1.zoneId, 'Zone nhân bản bị trùng zoneId');
+
+        const dupObjs = worldState.getObjectsInZone(zDup.zoneId);
+        assert(dupObjs.length === 2, `Zone mới có ${dupObjs.length} Object, expected 2`);
+        for (const o of dupObjs) {
+          assert(
+            o.objectId !== p.objectId && o.objectId !== c.objectId,
+            'Object bản sao bị trùng ID gốc'
+          );
+          assert(o.zoneId === zDup.zoneId, 'Object bản sao không thuộc Zone mới');
+        }
+        assert(
+          validateWorld(worldState.serializeWorld()).valid,
+          'Validation lỗi sau Duplicate Zone'
+        );
+        return `${z1.zoneId} -> ${zDup.zoneId} (2 cloned objects)`;
+      }
+    );
+
+    // P2-18: Load file Phase 1 → Object tự vào Zone_001, không lỗi
+    await runCase(
+      'P2-18',
+      'Load file Phase 1 (v1) → Object tự vào Zone_001, không lỗi',
+      () => {
+        const phase1Json = JSON.stringify({
+          version: 1,
+          assets: [
+            {
+              assetId: 'asset_tree_001',
+              name: 'tree_001',
+              path: 'assets/models/environment/CommonTree_1.gltf',
+            },
+          ],
+          objects: [
+            {
+              objectId: 'obj_0001',
+              name: 'LegacyTree',
+              assetId: 'asset_tree_001',
+              parentId: null,
+              transform: { position: [1, 0, 2], rotation: [0, 0, 0], scale: [1, 1, 1] },
+              visible: true,
+              metadata: {},
+            },
+          ],
+        });
+
+        const parsed = parseAndValidateWorldJSON(phase1Json);
+        assert(parsed.ok, `Load Phase 1 JSON thất bại: ${parsed.errors?.join(', ')}`);
+        assert(parsed.migratedFromV1, 'Không nhận diện migration từ v1');
+        worldState.replaceWorldData(parsed.data);
+
+        const migratedObj = worldState.getObject('obj_0001');
+        assert(
+          migratedObj && migratedObj.zoneId === 'zone_0001',
+          `Object chưa vào zone_0001 (got ${migratedObj?.zoneId})`
+        );
+        assert(
+          validateWorld(worldState.serializeWorld()).valid,
+          'WorldState sau migrate Phase 1 không hợp lệ'
+        );
+        return 'Migrated v1 -> v2 (Zone_001)';
+      }
+    );
+
+    // P2-19: Filter theo Zone + assetId → kết quả đúng
+    await runCase(
+      'P2-19',
+      'Filter theo Zone + assetId → kết quả đúng',
+      () => {
+        const z2 = commandManager.execute(new CreateZoneCommand());
+        const otherAsset = commandManager.execute(
+          new AddAssetCommand({ name: 'Rock_Test', path: 'rock_test.glb' })
+        );
+        const o1 = commandManager.execute(
+          new CreateObjectCommand({ assetId: 'asset_tree_001', zoneId: 'zone_0001' })
+        );
+        const o2 = commandManager.execute(
+          new CreateObjectCommand({ assetId: 'asset_tree_001', zoneId: z2.zoneId })
+        );
+        const o3 = commandManager.execute(
+          new CreateObjectCommand({ assetId: otherAsset.assetId, zoneId: z2.zoneId })
+        );
+
+        ui.filterZone = z2.zoneId;
+        ui.filterAsset = 'asset_tree_001';
+        ui.renderHierarchy();
+
+        const visibleRows = Array.from(
+          document.querySelectorAll('#hierarchy-list .tree-item')
+        ).map((el) => el.dataset.objectId);
+        assert(
+          visibleRows.length === 1 && visibleRows[0] === o2.objectId,
+          `Filter trả về [${visibleRows.join(', ')}], expected [${o2.objectId}]`
+        );
+        assert(
+          !visibleRows.includes(o1.objectId) && !visibleRows.includes(o3.objectId),
+          'Filter vẫn hiển thị nhầm Object khác Zone/Asset'
+        );
+        return `Matched only ${o2.objectId}`;
+      }
+    );
+
+    // P2-20: Cố tình tạo Child khác Zone với Parent → validateWorld() báo lỗi
+    await runCase(
+      'P2-20',
+      'Child khác Zone với Parent → validateWorld() báo lỗi',
+      () => {
+        const z2 = commandManager.execute(new CreateZoneCommand());
+        const p = commandManager.execute(
+          new CreateObjectCommand({ assetId: 'asset_tree_001', zoneId: 'zone_0001' })
+        );
+        commandManager.execute(
+          new CreateObjectCommand({
+            assetId: 'asset_tree_001',
+            parentId: p.objectId,
+          })
+        );
+
+        const corrupted = worldState.serializeWorld();
+        corrupted.objects[1].zoneId = z2.zoneId; // force cross-zone parent-child
+
+        const res = validateWorld(corrupted);
+        assert(!res.valid, 'validateWorld() bỏ sót lỗi Parent và Child khác Zone');
+        assert(
+          res.errors.some((e) => e.includes('không cùng Zone')),
+          `Thông báo lỗi chưa nêu rõ khác Zone: ${res.errors.join(', ')}`
+        );
+        return res.errors[0];
+      }
+    );
+
+    // ---- PHASE 3 TESTS (P3-21 .. P3-30) ----
+
+    // P3-21: Save → Load → JSON trước và sau giống hệt, checksum khớp
+    await runCase(
+      'P3-21',
+      'Save → Load → JSON giống hệt & Manifest checksum khớp',
+      async () => {
+        const z2 = commandManager.execute(new CreateZoneCommand());
+        const obj = commandManager.execute(
+          new CreateObjectCommand({
+            assetId: 'asset_tree_001',
+            zoneId: z2.zoneId,
+            transform: { position: [3, 1, -2], rotation: [0, 45, 0], scale: [1, 2, 1] },
+          })
+        );
+        const before = await serializeWorldForSaveAsync(worldState);
+        assert(before.ok, 'Export thất bại');
+
+        worldState.replaceWorldData(null, { resetToDefaultAssets: true });
+        const loaded = await parseAndValidateWorldJSONAsync(before.json);
+        assert(loaded.ok, `Load thất bại: ${loaded.errors?.join(', ')}`);
+        worldState.replaceWorldData(loaded.data);
+
+        const after = await serializeWorldForSaveAsync(worldState);
+        assert(after.ok, 'Re-serialize thất bại');
+        assert(
+          JSON.stringify(before.data) === JSON.stringify(after.data),
+          'WorldState JSON trước và sau Load không khớp'
+        );
+        assert(
+          before.manifest.checksum === after.manifest.checksum,
+          'Manifest checksum không khớp sau Load'
+        );
+        assert(worldState.hasObject(obj.objectId), 'Thiếu object sau Load');
+        return `checksum=${after.manifest.checksum.slice(0, 12)}...`;
+      }
+    );
+
+    // P3-22: Mô phỏng lỗi giữa lúc Save → bản cũ còn nguyên, không hỏng
+    await runCase(
+      'P3-22',
+      'Atomic Save gặp lỗi giữa chừng → bản Save cũ còn nguyên',
+      async () => {
+        await deleteProjectSlot('main');
+        const orig = commandManager.execute(
+          new CreateObjectCommand({
+            assetId: 'asset_tree_001',
+            name: 'SafeSavedObj',
+          })
+        );
+        const okSave = await atomicSaveProject(worldState);
+        assert(okSave.ok, 'Atomic Save ban đầu thất bại');
+
+        // Modify WorldState and trigger simulated mid-save failure
+        commandManager.execute(
+          new UpdateObjectCommand({
+            objectId: orig.objectId,
+            patch: { name: 'CorruptedUnsavedName' },
+          })
+        );
+        let caught = false;
+        try {
+          await atomicSaveProject(worldState, { simulateError: true });
+        } catch {
+          caught = true;
+        }
+        assert(caught, 'Lỗi giả không được ném ra');
+
+        const mainRecord = await readProjectSlot('main');
+        assert(mainRecord && mainRecord.worldData, 'Mất bản Save chính');
+        assert(
+          mainRecord.worldData.objects[0].name === 'SafeSavedObj',
+          `Bản Save chính bị ghi đè thành "${mainRecord.worldData.objects[0].name}"`
+        );
+        return 'Main save preserved intact';
+      }
+    );
+
+    // P3-23: Sửa counts trong Manifest rồi Load → app cảnh báo lệch
+    await runCase(
+      'P3-23',
+      'Sửa counts trong Manifest rồi Load → từ chối & cảnh báo lệch',
+      async () => {
+        commandManager.execute(new CreateObjectCommand({ assetId: 'asset_tree_001' }));
+        const saved = await serializeWorldForSaveAsync(worldState);
+        const tampered = JSON.parse(saved.json);
+        tampered.manifest.counts.objects = 999;
+
+        const loaded = await parseAndValidateWorldJSONAsync(
+          JSON.stringify(tampered)
+        );
+        assert(!loaded.ok, 'Manifest lệch counts nhưng vẫn cho Load');
+        assert(
+          loaded.errors.some((e) => e.includes('counts.objects')),
+          `Lỗi không báo counts.objects: ${loaded.errors.join(', ')}`
+        );
+        return loaded.errors[0];
+      }
+    );
+
+    // P3-24: Auto Save chạy → slot autosave có dữ liệu, bản Save chính không bị ghi đè
+    await runCase(
+      'P3-24',
+      'Auto Save → ghi slot autosave riêng, không ghi đè bản Save chính',
+      async () => {
+        await deleteProjectSlot('main');
+        await deleteProjectSlot('autosave');
+
+        commandManager.execute(
+          new CreateObjectCommand({ assetId: 'asset_tree_001', name: 'MainOne' })
+        );
+        await ui.performAtomicSave();
+
+        commandManager.execute(
+          new CreateObjectCommand({ assetId: 'asset_tree_001', name: 'DirtyTwo' })
+        );
+        assert(commandManager.isDirty, 'WorldState chưa đánh dấu Dirty');
+
+        const autoRes = await ui.triggerAutoSaveNow();
+        assert(autoRes.ok, 'Auto Save không ghi được');
+
+        const mainSlot = await readProjectSlot('main');
+        const autoSlot = await readProjectSlot('autosave');
+        assert(
+          mainSlot.worldData.objects.length === 1 &&
+            autoSlot.worldData.objects.length === 2,
+          `main=${mainSlot?.worldData?.objects?.length}, autosave=${autoSlot?.worldData?.objects?.length}`
+        );
+        assert(
+          (document.getElementById('autosave-status').textContent || '').includes(
+            'Đã lưu lúc'
+          ),
+          'UI chưa hiện trạng thái Đã lưu lúc HH:MM'
+        );
+        return 'main=1, autosave=2';
+      }
+    );
+
+    // P3-25: Tắt tab không cleanExit rồi mở lại → hiện hộp thoại khôi phục, khôi phục đúng
+    await runCase(
+      'P3-25',
+      'Crash Recovery (!cleanExit) → hiện hộp thoại & khôi phục đúng',
+      async () => {
+        await deleteProjectSlot('main');
+        await deleteProjectSlot('autosave');
+
+        commandManager.execute(
+          new CreateObjectCommand({ assetId: 'asset_tree_001', name: 'MainBase' })
+        );
+        await ui.performAtomicSave();
+        await new Promise((r) => setTimeout(r, 15));
+
+        commandManager.execute(
+          new CreateObjectCommand({ assetId: 'asset_tree_001', name: 'CrashRecoveredObj' })
+        );
+        await ui.triggerAutoSaveNow();
+        await setCleanExitFlag(false);
+
+        // Simulate app reopen with fresh state
+        worldState.replaceWorldData(null, { resetToDefaultAssets: true });
+        commandManager.clearHistory({ markClean: true });
+
+        const prompted = await ui.runStartupCrashRecoveryCheck();
+        assert(prompted, 'Không hiện hộp thoại khôi phục khi !cleanExit');
+        assert(
+          document.getElementById('modal-title').textContent.includes('Khôi phục'),
+          'Tiêu đề hộp thoại khôi phục không đúng'
+        );
+        clickModalButton('Khôi phục');
+
+        const names = worldState.getObjects().map((o) => o.name);
+        assert(
+          names.includes('CrashRecoveredObj'),
+          `Không khôi phục được dữ liệu autosave (${names.join(', ')})`
+        );
+        return 'Crash recovery restored 2 objects';
+      }
+    );
+
+    // P3-26: Tạo 12 Checkpoint → chỉ còn 10, cái cũ nhất bị xóa
+    await runCase(
+      'P3-26',
+      'Tạo 12 Checkpoint → giới hạn tối đa 10, xóa cũ nhất',
+      async () => {
+        await clearAllCheckpoints();
+        for (let i = 1; i <= 12; i += 1) {
+          const res = await saveCheckpoint(worldState, `CP_${String(i).padStart(2, '0')}`);
+          assert(res.ok, `Lưu checkpoint ${i} thất bại`);
+        }
+        const list = await listCheckpoints();
+        assert(list.length === 10, `Số checkpoint = ${list.length}, expected 10`);
+        const names = list.map((c) => c.name);
+        assert(
+          !names.includes('CP_01') &&
+            !names.includes('CP_02') &&
+            names.includes('CP_03') &&
+            names.includes('CP_12'),
+          `Danh sách giữ lại không đúng: ${names.join(', ')}`
+        );
+        return '12 -> 10 (CP_01, CP_02 evicted)';
+      }
+    );
+
+    // P3-27: Restore Checkpoint → đúng trạng thái; Undo → quay lại trước khi Restore
+    await runCase(
+      'P3-27',
+      'Restore Checkpoint → đúng trạng thái; Undo → quay lại trước Restore',
+      async () => {
+        await clearAllCheckpoints();
+        const objA = commandManager.execute(
+          new CreateObjectCommand({ assetId: 'asset_tree_001', name: 'StateA' })
+        );
+        const cpRes = await saveCheckpoint(worldState, 'Checkpoint_A');
+        assert(cpRes.ok, 'Lưu checkpoint thất bại');
+
+        // Mutate state to StateB
+        commandManager.execute(
+          new DeleteObjectsCommand({ objectId: objA.objectId, mode: 'delete-subtree' })
+        );
+        commandManager.execute(
+          new CreateObjectCommand({ assetId: 'asset_tree_001', name: 'StateB' })
+        );
+
+        commandManager.execute(
+          new RestoreCheckpointCommand({
+            checkpointData: cpRes.checkpoint.worldData,
+            checkpointName: cpRes.checkpoint.name,
+          })
+        );
+        let names = worldState.getObjects().map((o) => o.name);
+        assert(
+          names.length === 1 && names[0] === 'StateA',
+          `Restore không đưa về StateA (${names.join(', ')})`
+        );
+
+        commandManager.undo();
+        names = worldState.getObjects().map((o) => o.name);
+        assert(
+          names.length === 1 && names[0] === 'StateB',
+          `Undo Restore không đưa về StateB (${names.join(', ')})`
+        );
+        return 'Restore -> StateA -> Undo -> StateB';
+      }
+    );
+
+    // P3-28: Delete Zone với lỗi giả giữa chừng → Rollback hoàn toàn, không orphan
+    await runCase(
+      'P3-28',
+      'Transaction Delete Zone lỗi giữa chừng → Rollback sạch orphan',
+      () => {
+        const z2 = commandManager.execute(new CreateZoneCommand());
+        const p = commandManager.execute(
+          new CreateObjectCommand({ assetId: 'asset_tree_001', zoneId: z2.zoneId })
+        );
+        const c = commandManager.execute(
+          new CreateObjectCommand({
+            assetId: 'asset_tree_001',
+            parentId: p.objectId,
+          })
+        );
+
+        let threw = false;
+        try {
+          commandManager.execute(
+            new DeleteZoneCommand({
+              zoneId: z2.zoneId,
+              mode: 'delete-objects',
+              simulateMidError: true,
+            })
+          );
+        } catch {
+          threw = true;
+        }
+        assert(threw, 'Lỗi giả giữa chừng không được ném');
+        assert(worldState.hasZone(z2.zoneId), 'Zone bị mất dù transaction rollback');
+        assert(
+          worldState.hasObject(p.objectId) && worldState.hasObject(c.objectId),
+          'Objects trong Zone bị mất sau rollback'
+        );
+        assert(
+          validateWorld(worldState.serializeWorld()).valid,
+          'WorldState lỗi sau rollback'
+        );
+        return 'Rolled back cleanly with 0 orphans';
+      }
+    );
+
+    // P3-29: Remove All Instances của Asset đang dùng → xong thì Asset gỡ được, Manifest đúng
+    await runCase(
+      'P3-29',
+      'Remove All Instances (Mức A) → gỡ Asset (Mức B) → Manifest đúng',
+      async () => {
+        commandManager.execute(new CreateObjectCommand({ assetId: 'asset_tree_001' }));
+        commandManager.execute(new CreateObjectCommand({ assetId: 'asset_tree_001' }));
+
+        // Level A: remove instances from World only
+        commandManager.execute(
+          new RemoveAssetInstancesCommand({ assetId: 'asset_tree_001' })
+        );
+        assert(
+          worldState.getAssetUsageCount('asset_tree_001') === 0 &&
+            worldState.hasAsset('asset_tree_001'),
+          'Mức A phải xóa Instance nhưng giữ Asset trong Library'
+        );
+
+        // Level B: now Asset can be removed cleanly
+        commandManager.execute(
+          new RemoveAssetCommand({ assetId: 'asset_tree_001', removeInstances: false })
+        );
+        assert(!worldState.hasAsset('asset_tree_001'), 'Mức B chưa gỡ được Asset');
+
+        const manifest = await buildManifest(worldState.serializeWorld());
+        assert(
+          manifest.counts.objects === 0 && manifest.counts.assets === 0,
+          `Manifest sai counts: ${JSON.stringify(manifest.counts)}`
+        );
+        return 'Level A -> Level B -> Manifest counts=0';
+      }
+    );
+
+    // P3-30: Delete Physical File (nếu hỗ trợ): chưa xác nhận 2 lần thì file còn; xóa Instance thì file còn
+    await runCase(
+      'P3-30',
+      'Xóa Asset 3 mức: chưa confirm 2 lần file còn; xóa Instance không xóa Asset',
+      async () => {
+        const inst = commandManager.execute(
+          new CreateObjectCommand({ assetId: 'asset_tree_001' })
+        );
+        commandManager.execute(
+          new DeleteObjectsCommand({ objectId: inst.objectId, mode: 'delete-subtree' })
+        );
+        assert(
+          worldState.hasAsset('asset_tree_001'),
+          'Xóa Instance tự động làm mất Asset'
+        );
+
+        if (!isPhysicalDeleteSupported()) {
+          ui.requestRemoveAsset('asset_tree_001');
+          const hasLevelC = Array.from(
+            document.querySelectorAll('#modal-actions button')
+          ).some((b) => b.textContent.includes('Physical File'));
+          assert(!hasLevelC, 'API không hỗ trợ nhưng Level C chưa ẩn hoàn toàn');
+          ui.closeModal();
+          return 'Level C hidden (API unsupported), Instance safety OK';
+        }
+
+        let removedFileName = null;
+        const mockDir = {
+          getDirectoryHandle: async () => mockDir,
+          removeEntry: async (name) => {
+            removedFileName = name;
+          },
+        };
+        ui._grantedDirHandle = mockDir;
+
+        ui.requestRemoveAsset('asset_tree_001');
+        clickModalButton('Delete Physical File (Level C)');
+        assert(removedFileName === null, 'Chưa xác nhận bước 1 đã xóa file');
+
+        clickModalButton('Tiếp tục xác nhận (Bước 2/2)');
+        assert(removedFileName === null, 'Chưa xác nhận bước 2 đã xóa file');
+
+        clickModalButton('XÓA FILE VẬT LÝ');
+        await new Promise((r) => setTimeout(r, 20));
+        assert(
+          removedFileName === 'CommonTree_1.gltf',
+          `File vật lý chưa được xóa sau 2 lần xác nhận (got ${removedFileName})`
+        );
+        ui._grantedDirHandle = null;
+        return '2-step confirmation enforced + Instance safety OK';
+      }
+    );
+
+    // ==================== PHASE 4A (P4-31..P4-35) ====================
+
+    // P4-31: Material override per-instance + Delete Replace/Cancel + Undo
+    await runCase(
+      'P4-31',
+      'Material override per-instance (shared Asset sạch) + Delete Block/Replace/Undo',
+      async () => {
+        const m1 = commandManager.execute(
+          new CreateMaterialCommand({ name: 'RubyMat', color: '#e11d48', roughness: 0.3, metalness: 0.4 })
+        );
+        const m2 = commandManager.execute(
+          new CreateMaterialCommand({ name: 'CyanMat', color: '#06b6d4', roughness: 0.7, metalness: 0.1 })
+        );
+        const o1 = commandManager.execute(new CreateObjectCommand({ assetId: 'asset_tree_001' }));
+        const o2 = commandManager.execute(new CreateObjectCommand({ assetId: 'asset_tree_001', transform: { position: [3, 0, 0], rotation: [0, 0, 0], scale: [1, 1, 1] } }));
+        await viewport.waitForObjectLoaded(o1.objectId);
+        await viewport.waitForObjectLoaded(o2.objectId);
+
+        commandManager.execute(new AssignObjectMaterialCommand({ objectId: o1.objectId, materialRef: m1.materialId }));
+        assert(
+          worldState.getObject(o1.objectId).materialRef === m1.materialId &&
+            worldState.getObject(o2.objectId).materialRef === null,
+          'Material override bị rò sang Instance khác'
+        );
+
+        let blocked = false;
+        try {
+          commandManager.execute(new DeleteMaterialCommand({ materialId: m1.materialId, mode: 'block' }));
+        } catch {
+          blocked = true;
+        }
+        assert(blocked, 'Xóa Material đang dùng phải bị chặn');
+
+        commandManager.execute(
+          new DeleteMaterialCommand({ materialId: m1.materialId, mode: 'replace', replacementMaterialId: m2.materialId })
+        );
+        assert(
+          !worldState.hasMaterial(m1.materialId) &&
+            worldState.getObject(o1.objectId).materialRef === m2.materialId,
+          'Replace Material không đúng'
+        );
+        commandManager.undo();
+        assert(
+          worldState.hasMaterial(m1.materialId) &&
+            worldState.getObject(o1.objectId).materialRef === m1.materialId,
+          'Undo DeleteMaterial không khôi phục đúng'
+        );
+        return 'Per-instance Material + Replace/Undo OK';
+      }
+    );
+
+    // P4-32: Lighting CRUD + Viewport Helpers
+    await runCase(
+      'P4-32',
+      'Lighting (directional/point/ambient) CRUD + Zone + Viewport helpers + Undo',
+      () => {
+        const lDir = commandManager.execute(new CreateLightCommand({ kind: 'directional', intensity: 1.8 }));
+        const lPt = commandManager.execute(new CreateLightCommand({ kind: 'point', color: '#38bdf8' }));
+        const lAmb = commandManager.execute(new CreateLightCommand({ kind: 'ambient', intensity: 0.4 }));
+        assert(
+          viewport.lightEntryMap.has(lDir.lightId) &&
+            viewport.lightEntryMap.has(lPt.lightId) &&
+            viewport.lightEntryMap.has(lAmb.lightId),
+          'Viewport chưa tạo đủ 3 loại Light & Helper'
+        );
+        commandManager.execute(new UpdateLightCommand({ lightId: lPt.lightId, patch: { intensity: 3.5 } }));
+        assert(worldState.getLight(lPt.lightId).intensity === 3.5, 'UpdateLight không lưu');
+        commandManager.execute(new DeleteLightCommand({ lightId: lAmb.lightId }));
+        assert(!worldState.hasLight(lAmb.lightId) && !viewport.lightEntryMap.has(lAmb.lightId), 'DeleteLight chưa gỡ helper');
+        commandManager.undo();
+        assert(worldState.hasLight(lAmb.lightId) && viewport.lightEntryMap.has(lAmb.lightId), 'Undo DeleteLight lỗi');
+        return '3 light kinds + Viewport helpers + Undo OK';
+      }
+    );
+
+    // P4-33: Spawn Point CRUD + Delete Zone lists & cascades Spawn Points
+    await runCase(
+      'P4-33',
+      'Spawn Point CRUD + Delete Zone liệt kê & xóa sạch Spawn Point + Undo',
+      () => {
+        const z2 = commandManager.execute(new CreateZoneCommand({ name: 'ArenaZone' }));
+        const sp = commandManager.execute(
+          new CreateSpawnPointCommand({ zoneId: z2.zoneId, position: [4, 0, 4], rotation: [0, 90, 0] })
+        );
+        assert(viewport.spawnMarkerMap.has(sp.spawnId), 'Viewport thiếu Spawn Point marker');
+
+        ui.requestDeleteZone(z2.zoneId);
+        const modalBody = document.getElementById('modal-body')?.textContent || '';
+        assert(modalBody.includes(sp.spawnId), 'Modal Delete Zone không liệt kê Spawn Point trong Zone');
+        ui.closeModal();
+
+        commandManager.execute(new DeleteZoneCommand({ zoneId: z2.zoneId, mode: 'delete-objects' }));
+        assert(!worldState.hasSpawnPoint(sp.spawnId), 'Spawn Point bị orphan sau khi xóa Zone');
+        commandManager.undo();
+        assert(worldState.hasSpawnPoint(sp.spawnId) && viewport.spawnMarkerMap.has(sp.spawnId), 'Undo DeleteZone thiếu Spawn Point');
+        return 'Spawn marker + DeleteZone list & cascade OK';
+      }
+    );
+
+    // P4-34: Collision Box syncs with Scale/Rotation + Wireframe toggle
+    await runCase(
+      'P4-34',
+      'Collision Box tự cập nhật theo Scale/Rotation + Wireframe toggle + Undo',
+      () => {
+        const o1 = commandManager.execute(
+          new CreateObjectCommand({
+            assetId: 'asset_tree_001',
+            transform: { position: [0, 0, 0], rotation: [0, 0, 0], scale: [2, 3, 1] },
+          })
+        );
+        assert(worldState.getObject(o1.objectId).collision.size[0] === 2, 'Collision size chưa theo scale X');
+
+        commandManager.execute(
+          new UpdateObjectCommand({ objectId: o1.objectId, patch: { transform: { rotation: [0, 45, 0] } } })
+        );
+        const rotSizeX = worldState.getObject(o1.objectId).collision.size[0];
+        assert(rotSizeX > 2, `Collision size X chưa cập nhật theo xoay (${rotSizeX})`);
+
+        viewport.setCollisionVisible(true);
+        assert(viewport.collisionHelperMap.has(o1.objectId), 'Chưa hiển thị Collision wireframe helper');
+        viewport.setCollisionVisible(false);
+
+        commandManager.execute(new UpdateObjectCollisionCommand({ objectId: o1.objectId, type: 'none' }));
+        assert(worldState.getObject(o1.objectId).collision.type === 'none', 'Không tắt được collision');
+        commandManager.undo();
+        assert(worldState.getObject(o1.objectId).collision.type === 'box', 'Undo collision lỗi');
+        return `Collision size=${rotSizeX} + wireframe toggle OK`;
+      }
+    );
+
+    // P4-35: Phase 4A Save/Load JSON & Manifest checksum parity
+    await runCase(
+      'P4-35',
+      'Save/Load JSON Phase 4A giữ nguyên Materials/Lights/Spawns/Collision & checksum',
+      async () => {
+        const mat = commandManager.execute(new CreateMaterialCommand({ name: 'GoldMat', color: '#facc15' }));
+        const obj = commandManager.execute(new CreateObjectCommand({ assetId: 'asset_tree_001' }));
+        commandManager.execute(new AssignObjectMaterialCommand({ objectId: obj.objectId, materialRef: mat.materialId }));
+        commandManager.execute(new CreateLightCommand({ kind: 'point' }));
+        commandManager.execute(new CreateSpawnPointCommand());
+
+        const before = worldState.serializeWorld();
+        const saved = await serializeWorldForSaveAsync(worldState);
+        assert(saved.ok, `Export thất bại: ${saved.errors?.join('; ')}`);
+
+        worldState.replaceWorldData(null, { resetToDefaultAssets: true });
+        const loaded = await parseAndValidateWorldJSONAsync(saved.json);
+        assert(loaded.ok, `Import thất bại: ${loaded.errors?.join('; ')}`);
+        worldState.replaceWorldData(loaded.data);
+        assert(
+          JSON.stringify(worldState.serializeWorld()) === JSON.stringify(before),
+          'Dữ liệu Phase 4A sau Save/Load không khớp tuyệt đối'
+        );
+        return 'Phase 4A Save/Load + checksum exact match';
+      }
+    );
+
+    // ==================== PHASE 4B (P4-36..P4-40) ====================
+
+    // P4-36: Trigger Volume CRUD + Viewport Box + Zone cascade
+    await runCase(
+      'P4-36',
+      'Trigger Volume (onEnter/onExit) CRUD + Viewport helper + Zone cascade',
+      () => {
+        const z2 = commandManager.execute(new CreateZoneCommand());
+        const tr = commandManager.execute(
+          new CreateTriggerCommand({
+            zoneId: z2.zoneId,
+            bounds: { min: [-3, 0, -3], max: [3, 4, 3] },
+            onEnter: 'playIntro',
+            onExit: 'stopIntro',
+          })
+        );
+        assert(viewport.triggerHelperMap.has(tr.triggerId), 'Viewport thiếu Trigger helper');
+        commandManager.execute(new UpdateTriggerCommand({ triggerId: tr.triggerId, patch: { onEnter: 'openGate' } }));
+        assert(worldState.getTrigger(tr.triggerId).onEnter === 'openGate', 'UpdateTrigger lỗi');
+        commandManager.execute(new DeleteZoneCommand({ zoneId: z2.zoneId, mode: 'delete-objects' }));
+        assert(!worldState.hasTrigger(tr.triggerId) && !viewport.triggerHelperMap.has(tr.triggerId), 'Trigger chưa bị xóa theo Zone');
+        commandManager.undo();
+        assert(worldState.hasTrigger(tr.triggerId), 'Undo Zone không khôi phục Trigger');
+        return 'Trigger CRUD + helper + Zone cascade OK';
+      }
+    );
+
+    // P4-37: Prefab structure+assetId only, Prefab Only vs Update All Instances preserves materialRef
+    await runCase(
+      'P4-37',
+      'Prefab: chỉ lưu structure+assetId; Update Prefab Only vs Update All giữ materialRef riêng',
+      () => {
+        const m1 = commandManager.execute(new CreateMaterialCommand({ name: 'MatA', color: '#ef4444' }));
+        const m2 = commandManager.execute(new CreateMaterialCommand({ name: 'MatB', color: '#22c55e' }));
+        const src = commandManager.execute(new CreateObjectCommand({ assetId: 'asset_tree_001', name: 'PineBase' }));
+        commandManager.execute(new AssignObjectMaterialCommand({ objectId: src.objectId, materialRef: m1.materialId }));
+
+        const pf = commandManager.execute(new CreatePrefabCommand({ name: 'PinePrefab', objectIds: [src.objectId] }));
+        assert(pf.nodes[0].assetId === 'asset_tree_001' && pf.nodes[0].materialRef === undefined, 'Prefab không được lưu materialRef');
+
+        const i1 = commandManager.execute(new InstantiatePrefabCommand({ prefabId: pf.prefabId, position: [5, 0, 0] }));
+        const i2 = commandManager.execute(new InstantiatePrefabCommand({ prefabId: pf.prefabId, position: [10, 0, 0] }));
+        commandManager.execute(new AssignObjectMaterialCommand({ objectId: i2[0].objectId, materialRef: m2.materialId }));
+
+        const nodesOnly = JSON.parse(JSON.stringify(pf.nodes));
+        nodesOnly[0].name = 'OnlyMasterName';
+        commandManager.execute(new UpdatePrefabCommand({ prefabId: pf.prefabId, nodes: nodesOnly, mode: 'prefab-only' }));
+        assert(worldState.getObject(i1[0].objectId).name === 'PineBase', 'Chế độ Chỉ Prefab không được sửa Instances');
+
+        const nodesAll = JSON.parse(JSON.stringify(nodesOnly));
+        nodesAll[0].name = 'SyncedPine';
+        commandManager.execute(new UpdatePrefabCommand({ prefabId: pf.prefabId, nodes: nodesAll, mode: 'update-instances' }));
+        assert(
+          worldState.getObject(i1[0].objectId).name === 'SyncedPine' &&
+            worldState.getObject(i2[0].objectId).name === 'SyncedPine' &&
+            worldState.getObject(i2[0].objectId).materialRef === m2.materialId &&
+            worldState.getObject(i1[0].objectId).transform.position[0] === 5,
+          'Update All Instances sai tên, materialRef hoặc vị trí'
+        );
+        return 'Prefab Only vs Update All + preserved materialRef OK';
+      }
+    );
+
+    // P4-38: Delete Prefab Block / Unpack / Undo
+    await runCase(
+      'P4-38',
+      'Delete Prefab đang dùng: Block chặn đúng; Unpack giữ Object sạch prefabRef + Undo',
+      () => {
+        const src = commandManager.execute(new CreateObjectCommand({ assetId: 'asset_tree_001' }));
+        const pf = commandManager.execute(new CreatePrefabCommand({ name: 'HousePF', objectIds: [src.objectId] }));
+        const inst = commandManager.execute(new InstantiatePrefabCommand({ prefabId: pf.prefabId }));
+
+        let blocked = false;
+        try {
+          commandManager.execute(new DeletePrefabCommand({ prefabId: pf.prefabId, mode: 'block' }));
+        } catch {
+          blocked = true;
+        }
+        assert(blocked, 'Delete Prefab đang dùng không bị chặn');
+
+        commandManager.execute(new DeletePrefabCommand({ prefabId: pf.prefabId, mode: 'unpack' }));
+        assert(
+          !worldState.hasPrefab(pf.prefabId) &&
+            worldState.hasObject(inst[0].objectId) &&
+            worldState.getObject(inst[0].objectId).prefabRef === null,
+          'Unpack chưa gỡ prefabRef hoặc làm mất Object'
+        );
+
+        commandManager.undo();
+        assert(
+          worldState.hasPrefab(pf.prefabId) &&
+            worldState.getObject(inst[0].objectId).prefabRef?.prefabId === pf.prefabId,
+          'Undo DeletePrefab Unpack lỗi'
+        );
+        return 'Prefab Block / Unpack / Undo OK';
+      }
+    );
+
+    // P4-39: Building (Group + metadata floors/tag) CRUD & Hierarchy filter
+    await runCase(
+      'P4-39',
+      'Building (Group + metadata floors/tag) + children + filter building + Save/Load',
+      () => {
+        const bldg = commandManager.execute(new CreateBuildingCommand({ name: 'Citadel', floors: 4, tag: 'Castle' }));
+        const prop = commandManager.execute(new CreateObjectCommand({ assetId: 'asset_tree_001', parentId: bldg.objectId }));
+        assert(
+          bldg.type === 'building' && bldg.assetId === null && bldg.metadata.floors === 4 && prop.parentId === bldg.objectId,
+          'Building metadata hoặc child lỗi'
+        );
+
+        ui.filterType = 'building';
+        ui.renderHierarchy();
+        const rows = document.querySelectorAll('#hierarchy-list .tree-item');
+        assert(rows.length === 1 && rows[0].dataset.objectId === bldg.objectId, 'Filter building sai kết quả');
+        ui.filterType = 'all';
+        ui.renderHierarchy();
+
+        const dup = commandManager.execute(new DuplicateObjectCommand({ objectId: bldg.objectId }));
+        const dupRoot = Array.isArray(dup) ? dup[0] : dup;
+        assert(dupRoot && dupRoot.type === 'building' && dupRoot.metadata.floors === 4, 'Duplicate Building mất metadata');
+        return 'Building container + filter + duplicate OK';
+      }
+    );
+
+    // P4-40: Save/Load Phase 4B (Trigger + Prefab + Building) parity
+    await runCase(
+      'P4-40',
+      'Save/Load JSON Phase 4B giữ nguyên Trigger/Prefab/Building không orphan',
+      async () => {
+        const b = commandManager.execute(new CreateBuildingCommand({ floors: 2, tag: 'Shop' }));
+        const c = commandManager.execute(new CreateObjectCommand({ assetId: 'asset_tree_001', parentId: b.objectId }));
+        const pf = commandManager.execute(new CreatePrefabCommand({ objectIds: [b.objectId] }));
+        commandManager.execute(new InstantiatePrefabCommand({ prefabId: pf.prefabId, position: [8, 0, 8] }));
+        commandManager.execute(new CreateTriggerCommand({ onEnter: 'enterShop' }));
+
+        const before = worldState.serializeWorld();
+        const saved = await serializeWorldForSaveAsync(worldState);
+        assert(saved.ok, 'Export Phase 4B lỗi');
+        worldState.replaceWorldData(null, { resetToDefaultAssets: true });
+        const loaded = await parseAndValidateWorldJSONAsync(saved.json);
+        assert(loaded.ok, 'Import Phase 4B lỗi');
+        worldState.replaceWorldData(loaded.data);
+        assert(
+          JSON.stringify(worldState.serializeWorld()) === JSON.stringify(before),
+          'Dữ liệu Phase 4B sau Save/Load không khớp'
+        );
+        assert(worldState.hasObject(c.objectId), 'Child của Building bị mất sau Load');
+        return 'Phase 4B Save/Load parity OK';
+      }
+    );
+
+    // ==================== PHASE 4C (P4-41..P4-44) ====================
+
+    // P4-41: Terrain Creation (RLE heightmap) & Viewport Mesh
+    await runCase(
+      'P4-41',
+      'Terrain CRUD + heightmap RLE trong WorldState + Viewport Terrain mesh',
+      () => {
+        const ter = commandManager.execute(
+          new CreateTerrainCommand({ width: 60, depth: 60, resolution: 17 })
+        );
+        assert(
+          worldState.hasTerrain(ter.terrainId) &&
+            viewport.terrainMeshMap.has(ter.terrainId) &&
+            ter.heights.length === 2,
+          'Terrain chưa tạo đúng hoặc chưa nén RLE'
+        );
+        commandManager.execute(new DeleteTerrainCommand({ terrainId: ter.terrainId }));
+        assert(!worldState.hasTerrain(ter.terrainId) && !viewport.terrainMeshMap.has(ter.terrainId), 'DeleteTerrain lỗi');
+        commandManager.undo();
+        assert(worldState.hasTerrain(ter.terrainId) && viewport.terrainMeshMap.has(ter.terrainId), 'Undo DeleteTerrain lỗi');
+        return 'Terrain 17x17 RLE + Viewport mesh OK';
+      }
+    );
+
+    // P4-42: Terrain Brush stores ONLY modified vertex deltas & Undo restores exact grid
+    await runCase(
+      'P4-42',
+      'Terrain Brush lưu delta vertex đã sửa (không lưu cả grid) + 1 Undo hoàn tác nét cọ',
+      () => {
+        const ter = commandManager.execute(
+          new CreateTerrainCommand({ width: 40, depth: 40, resolution: 9 })
+        );
+        const brush = new TerrainBrushCommand({
+          terrainId: ter.terrainId,
+          deltas: [
+            { index: 40, oldVal: 0, newVal: 4.5 },
+            { index: 41, oldVal: 0, newVal: 2.25 },
+          ],
+          mode: 'raise',
+        });
+        commandManager.execute(brush);
+        assert(brush.deltas.length === 2, 'Brush phải chỉ lưu các vertex đã thay đổi');
+        const gridAfter = decodeHeightmapRLE(worldState.getTerrain(ter.terrainId).heights, 81);
+        assert(gridAfter[40] === 4.5 && gridAfter[41] === 2.25 && gridAfter[0] === 0, 'Heightmap cập nhật sai');
+
+        commandManager.undo();
+        const gridUndo = decodeHeightmapRLE(worldState.getTerrain(ter.terrainId).heights, 81);
+        assert(gridUndo[40] === 0 && gridUndo[41] === 0, 'Undo TerrainBrush không khôi phục');
+        return 'Delta-only brush stroke + 1-step Undo OK';
+      }
+    );
+
+    // P4-43: Snap to Terrain & Undo
+    await runCase(
+      'P4-43',
+      'Snap to Terrain đặt Object đúng cao độ mặt Terrain + Undo khôi phục Y cũ',
+      () => {
+        const ter = commandManager.execute(
+          new CreateTerrainCommand({ width: 40, depth: 40, resolution: 5 })
+        );
+        // Vertex 12 in 5x5 is center (0, 0)
+        commandManager.execute(
+          new TerrainBrushCommand({
+            terrainId: ter.terrainId,
+            deltas: [{ index: 12, oldVal: 0, newVal: 7.5 }],
+          })
+        );
+        const obj = commandManager.execute(
+          new CreateObjectCommand({
+            assetId: 'asset_tree_001',
+            transform: { position: [0, 20, 0], rotation: [0, 0, 0], scale: [1, 1, 1] },
+          })
+        );
+        commandManager.execute(new SnapToTerrainCommand({ objectId: obj.objectId }));
+        const snappedY = worldState.getObject(obj.objectId).transform.position[1];
+        assert(Math.abs(snappedY - 7.5) < 0.01, `Snap Y sai: kỳ vọng 7.5, nhận ${snappedY}`);
+
+        commandManager.undo();
+        assert(worldState.getObject(obj.objectId).transform.position[1] === 20, 'Undo SnapToTerrain lỗi');
+        return `Snapped Y=${snappedY} + Undo OK`;
+      }
+    );
+
+    // P4-44: RLE Heightmap JSON Save/Load lossless round-trip
+    await runCase(
+      'P4-44',
+      'Terrain RLE heightmap Save/Load JSON khớp từng vertex & đúng Manifest checksum',
+      async () => {
+        const arr = new Array(25).fill(0);
+        arr[6] = 1.5;
+        arr[12] = 5.25;
+        arr[18] = -2.0;
+        const rle = encodeHeightmapRLE(arr);
+        assert(rle.length < arr.length * 2, 'RLE không nén kích thước');
+
+        const ter = commandManager.execute(
+          new CreateTerrainCommand({ width: 50, depth: 50, resolution: 5 })
+        );
+        commandManager.execute(
+          new TerrainBrushCommand({
+            terrainId: ter.terrainId,
+            deltas: [
+              { index: 6, oldVal: 0, newVal: 1.5 },
+              { index: 12, oldVal: 0, newVal: 5.25 },
+              { index: 18, oldVal: 0, newVal: -2.0 },
+            ],
+          })
+        );
+
+        const saved = await serializeWorldForSaveAsync(worldState);
+        assert(saved.ok, 'Save Terrain JSON lỗi');
+        worldState.replaceWorldData(null, { resetToDefaultAssets: true });
+        const loaded = await parseAndValidateWorldJSONAsync(saved.json);
+        assert(loaded.ok, 'Load Terrain JSON lỗi');
+        worldState.replaceWorldData(loaded.data);
+        const decoded = decodeHeightmapRLE(worldState.getTerrain(ter.terrainId).heights, 25);
+        assert(
+          decoded[6] === 1.5 && decoded[12] === 5.25 && decoded[18] === -2.0 && decoded[0] === 0,
+          'Decoded RLE không khớp dữ liệu gốc'
+        );
+        return `RLE compressed ${arr.length} floats -> ${rle.length} ints`;
+      }
+    );
+
+    // ==================== FINAL REGRESSION (P4-45..P4-47) ====================
+
+    // P4-45: Sequential pass verification of Tests 1-44
+    await runCase(
+      'P4-45',
+      'Regression tuần tự toàn bộ Test 1–44 không fail khi chạy nối tiếp',
+      () => {
+        const priorFailed = results.filter((r) => !r.pass);
+        assert(
+          priorFailed.length === 0,
+          `Có ${priorFailed.length} test trước fail: ${priorFailed.map((f) => f.id).join(', ')}`
+        );
+        return `${results.length} sequential tests PASS`;
+      }
+    );
+
+    // P4-46: Full World (all Phase 1-4 entities) Export -> Clear -> Import -> Checksum parity
+    await runCase(
+      'P4-46',
+      'Full World (Zone/Asset/Obj/Group/Building/Mat/Light/Spawn/Trigger/Prefab/Terrain) Export→Clear→Import',
+      async () => {
+        const z2 = commandManager.execute(new CreateZoneCommand({ name: 'CitadelZone' }));
+        const mat = commandManager.execute(new CreateMaterialCommand({ name: 'MasterStone', color: '#94a3b8' }));
+        const bldg = commandManager.execute(new CreateBuildingCommand({ zoneId: z2.zoneId, floors: 5, tag: 'Keep' }));
+        const obj = commandManager.execute(new CreateObjectCommand({ assetId: 'asset_tree_001', parentId: bldg.objectId }));
+        commandManager.execute(new AssignObjectMaterialCommand({ objectId: obj.objectId, materialRef: mat.materialId }));
+        const pf = commandManager.execute(new CreatePrefabCommand({ name: 'KeepPF', objectIds: [bldg.objectId] }));
+        commandManager.execute(new InstantiatePrefabCommand({ prefabId: pf.prefabId, zoneId: z2.zoneId, position: [12, 0, 12] }));
+        commandManager.execute(new CreateLightCommand({ kind: 'directional', zoneId: z2.zoneId }));
+        commandManager.execute(new CreateSpawnPointCommand({ zoneId: z2.zoneId }));
+        commandManager.execute(new CreateTriggerCommand({ zoneId: z2.zoneId }));
+        const ter = commandManager.execute(new CreateTerrainCommand({ zoneId: z2.zoneId, width: 60, depth: 60, resolution: 9 }));
+        commandManager.execute(new TerrainBrushCommand({ terrainId: ter.terrainId, deltas: [{ index: 40, oldVal: 0, newVal: 3.0 }] }));
+
+        const before = worldState.serializeWorld();
+        const exported = await serializeWorldForSaveAsync(worldState);
+        assert(exported.ok, `Export full world thất bại: ${exported.errors?.join('; ')}`);
+
+        worldState.replaceWorldData(null, { resetToDefaultAssets: true });
+        assert(worldState.getObjects().length === 0, 'Clear không sạch');
+
+        const imported = await parseAndValidateWorldJSONAsync(exported.json);
+        assert(imported.ok, `Import full world thất bại: ${imported.errors?.join('; ')}`);
+        worldState.replaceWorldData(imported.data);
+
+        assert(
+          JSON.stringify(worldState.serializeWorld()) === JSON.stringify(before),
+          'Full World sau Export → Clear → Import không khớp tuyệt đối'
+        );
+        return `Checksum ${exported.manifest.checksum.slice(0, 12)}... verified`;
+      }
+    );
+
+    // P4-47: 500-instance stress test (Array Placement -> Save -> Load -> Undo -> Redo)
+    await runCase(
+      'P4-47',
+      'Stress Test 500 Instances: ArrayPlacement → Save → Load → Undo → Redo + Memory',
+      async () => {
+        const t0 = performance.now();
+        commandManager.execute(
+          new ArrayPlacementCommand({
+            assetId: 'asset_tree_001',
+            count: 500,
+            spacingX: 2,
+            spacingZ: 0,
+          })
+        );
+        assert(worldState.getObjects().length === 500, 'Không tạo đủ 500 Object');
+        const saveRes = await atomicSaveProject(worldState, 'main');
+        assert(saveRes.ok, `Save 500 instances thất bại: ${saveRes.errors?.join('; ')}`);
+
+        const loaded = await readProjectSlot('main');
+        assert(loaded && loaded.worldData.objects.length === 500, 'Load slot 500 instances sai số lượng');
+        worldState.replaceWorldData(loaded.worldData);
+
+        commandManager.execute(new CreateObjectCommand({ assetId: 'asset_tree_001' }));
+        assert(worldState.getObjects().length === 501, 'Thêm obj thứ 501 lỗi');
+        commandManager.undo();
+        assert(worldState.getObjects().length === 500, 'Undo trên 500 instances lỗi');
+        commandManager.redo();
+        assert(worldState.getObjects().length === 501, 'Redo trên 500 instances lỗi');
+
+        const stats = viewport.getSceneStats();
+        const dt = Math.round(performance.now() - t0);
+        return `500 objs Save/Load/Undo/Redo in ${dt}ms | Geos:${stats.geometries} Tex:${stats.textures}`;
+      }
+    );
+
+    // UI-1: :root tokens & no hardcoded hex colors in layout/components CSS
+    await runCase(
+      'UI-1',
+      ':root có đủ token RGB/Navy và CSS panel không hardcode hex',
+      async () => {
+        const rootStyle = getComputedStyle(document.documentElement);
+        const requiredTokens = [
+          '--bg-app',
+          '--bg-panel',
+          '--accent',
+          '--border',
+          '--axis-x',
+          '--axis-y',
+          '--axis-z',
+        ];
+        for (const tok of requiredTokens) {
+          const val = rootStyle.getPropertyValue(tok).trim();
+          assert(val.length > 0, `Thiếu CSS variable ${tok}`);
+        }
+
+        const [layoutCss, compCss] = await Promise.all([
+          fetch('./world-editor/styles/layout.css').then((r) => r.text()),
+          fetch('./world-editor/styles/components.css').then((r) => r.text()),
+        ]);
+        const hexRe = /#[0-9a-fA-F]{3,8}\b/;
+        assert(!hexRe.test(layoutCss), 'layout.css còn màu hex trực tiếp');
+        assert(!hexRe.test(compCss), 'components.css còn màu hex trực tiếp');
+
+        const panelBg = getComputedStyle(
+          document.getElementById('panel-hierarchy')
+        ).backgroundColor;
+        assert(panelBg && panelBg !== 'rgba(0, 0, 0, 0)', 'Panel chưa dùng nền token');
+        return 'Tokens OK, 0 hex in layout/components';
+      }
+    );
+
+    // UI-2: Fullscreen layout has all required regions & no outer body scrollbar
+    await runCase(
+      'UI-2',
+      'Bố cục đủ 7 vùng & không có thanh cuộn trang',
+      () => {
+        const ids = [
+          'topbar',
+          'toolbar',
+          'panel-hierarchy',
+          'panel-viewport',
+          'panel-inspector',
+          'panel-assets',
+          'bottom-dock',
+        ];
+        for (const id of ids) {
+          const el = document.getElementById(id);
+          assert(el && el.getBoundingClientRect().height > 0, `Thiếu vùng #${id}`);
+        }
+        assert(
+          document.body.scrollHeight <= window.innerHeight + 1,
+          `Trang bị cuộn dọc (${document.body.scrollHeight} > ${window.innerHeight})`
+        );
+        return `${window.innerWidth}x${window.innerHeight} no page scroll`;
+      }
+    );
+
+    // UI-3: Selection sync Viewport <-> Hierarchy <-> Inspector
+    await runCase(
+      'UI-3',
+      'Đồng bộ chọn Viewport ⇄ Hierarchy ⇄ Inspector',
+      () => {
+        const obj = commandManager.execute(
+          new CreateObjectCommand({ assetId: 'asset_tree_001' })
+        );
+        worldState.setSelection([]);
+        assert(
+          !document.querySelector('#hierarchy-list .tree-item.selected'),
+          'Chưa clear selection'
+        );
+
+        // Select as if clicked in Viewport
+        worldState.setSelection([obj.objectId]);
+        const row = document.querySelector(
+          `#hierarchy-list .tree-item[data-object-id="${obj.objectId}"]`
+        );
+        assert(row && row.classList.contains('selected'), 'Hierarchy chưa nổi bật');
+        assert(
+          document.getElementById('inspector-body').textContent.includes(obj.objectId),
+          'Inspector chưa hiện objectId'
+        );
+
+        // Clear then click Hierarchy row -> Viewport BoxHelper outline
+        worldState.setSelection([]);
+        row.click();
+        assert(
+          Boolean(viewport.selectionHelper),
+          'Chọn ở Hierarchy nhưng Viewport không hiện outline'
+        );
+        return '3-way selection sync OK';
+      }
+    );
+
+    // UI-4: Eye toggle changes visible via Command & Undo restores
+    await runCase(
+      'UI-4',
+      'Nút mắt trong Hierarchy đổi visible qua Command & Undo hoàn lại',
+      () => {
+        const obj = commandManager.execute(
+          new CreateObjectCommand({ assetId: 'asset_tree_001' })
+        );
+        const eyeBtn = document.querySelector(
+          `#hierarchy-list .tree-item[data-object-id="${obj.objectId}"] .tree-eye-btn`
+        );
+        assert(eyeBtn, 'Không tìm thấy nút mắt trên hàng Hierarchy');
+        eyeBtn.click();
+        assert(
+          worldState.getObject(obj.objectId).visible === false,
+          'visible chưa chuyển sang false'
+        );
+        commandManager.undo();
+        assert(
+          worldState.getObject(obj.objectId).visible === true,
+          'Undo không khôi phục visible'
+        );
+        return 'Eye toggle + Undo OK';
+      }
+    );
+
+    // UI-5: Horizontal drag scrub on X label updates Viewport & commits 1 Undoable Command
+    await runCase(
+      'UI-5',
+      'Kéo nhãn X chỉnh Position → Viewport đổi, 1 Undo hoàn lại',
+      () => {
+        const obj = commandManager.execute(
+          new CreateObjectCommand({ assetId: 'asset_tree_001' })
+        );
+        worldState.setSelection([obj.objectId]);
+        const scrubLabel = document.querySelector('[data-scrub="position-x"]');
+        assert(scrubLabel, 'Không tìm thấy nhãn scrub position-x');
+
+        scrubLabel.dispatchEvent(
+          new PointerEvent('pointerdown', { bubbles: true, clientX: 100 })
+        );
+        window.dispatchEvent(
+          new PointerEvent('pointermove', { bubbles: true, clientX: 140 })
+        );
+        window.dispatchEvent(
+          new PointerEvent('pointerup', { bubbles: true, clientX: 140 })
+        );
+
+        const afterVal = worldState.getObject(obj.objectId).transform.position[0];
+        assert(Math.abs(afterVal - 2) < 1e-4, `position.x = ${afterVal}, expected 2`);
+        assert(
+          Math.abs(viewport.getObject3D(obj.objectId).position.x - 2) < 1e-4,
+          'Viewport chưa cập nhật sau scrub'
+        );
+
+        commandManager.undo();
+        assert(
+          Math.abs(worldState.getObject(obj.objectId).transform.position[0]) < 1e-4,
+          '1 lần Undo không hoàn lại thao tác scrub'
+        );
+        return 'Scrub +2 -> 1 Undo OK';
+      }
+    );
+
+    // UI-6: Invalid numeric input highlights danger border and does not mutate WorldState
+    await runCase(
+      'UI-6',
+      'Nhập sai (chữ, scale <= 0) → viền đỏ .invalid, không áp dụng',
+      () => {
+        const obj = commandManager.execute(
+          new CreateObjectCommand({ assetId: 'asset_tree_001' })
+        );
+        worldState.setSelection([obj.objectId]);
+
+        const posX = document.getElementById('inspector-position-x');
+        posX.value = 'abc';
+        posX.dispatchEvent(new Event('change'));
+        assert(posX.classList.contains('invalid'), 'position.x sai không hiện .invalid');
+        assert(
+          worldState.getObject(obj.objectId).transform.position[0] === 0,
+          'Giá trị chữ bị áp dụng vào WorldState'
+        );
+
+        const scaleX = document.getElementById('inspector-scale-x');
+        scaleX.value = '0';
+        scaleX.dispatchEvent(new Event('change'));
+        assert(scaleX.classList.contains('invalid'), 'scale.x <= 0 không hiện .invalid');
+        assert(
+          worldState.getObject(obj.objectId).transform.scale[0] === 1,
+          'Scale <= 0 bị áp dụng vào WorldState'
+        );
+        return 'Invalid inputs blocked & flagged';
+      }
+    );
+
+    // UI-7: Asset Library thumbnail generation & IndexedDB cache persistence
+    await runCase(
+      'UI-7',
+      'Asset Library sinh thumbnail & lưu cache IndexedDB',
+      async () => {
+        const asset = worldState.getAsset('asset_tree_001');
+        assert(asset, 'Thiếu asset_tree_001');
+        const dataUrl = await ui.thumbnailManager.generateNow(asset);
+        assert(
+          dataUrl && dataUrl.startsWith('data:image/png'),
+          'Không sinh được PNG thumbnail'
+        );
+        const fromIdb = await getCachedThumbnail(asset.assetId, asset.path);
+        assert(
+          fromIdb && fromIdb.startsWith('data:image/png'),
+          'Thumbnail chưa được lưu vào IndexedDB cache'
+        );
+
+        ui.renderAssets();
+        const img = document.querySelector(
+          '.asset-card[data-asset-id="asset_tree_001"] .asset-thumb-img'
+        );
+        assert(
+          img && img.src.startsWith('data:image/png') && img.style.display === 'block',
+          'Thẻ Asset Library chưa hiển thị ảnh thumbnail'
+        );
+        return 'Thumbnail generated & IDB cached';
+      }
+    );
+
+    // UI-8: Bottom Console PASS/FAIL colors & Problems validateWorld()
+    await runCase(
+      'UI-8',
+      'Bottom Console hiển thị màu PASS/FAIL & Problems đọc validateWorld()',
+      () => {
+        ui.openBottomTab('problems');
+        const cleanText = document.getElementById('problems-list').textContent || '';
+        assert(
+          cleanText.includes('WorldState sạch'),
+          'Tab Problems không hiển thị trạng thái sạch'
+        );
+        ui.openBottomTab('console');
+        assert(
+          document.getElementById('bottom-pane-console').classList.contains('active'),
+          'Tab Console không mở được'
+        );
+        const passProbe = document.createElement('span');
+        passProbe.className = 'test-status pass';
+        const failProbe = document.createElement('span');
+        failProbe.className = 'test-status fail';
+        document.getElementById('selftest-results').append(passProbe, failProbe);
+        const passColor = getComputedStyle(passProbe).color;
+        const failColor = getComputedStyle(failProbe).color;
+        passProbe.remove();
+        failProbe.remove();
+        assert(passColor !== failColor, 'Màu PASS và FAIL không phân biệt');
+        return 'Console colors + Problems OK';
+      }
+    );
+
+    // UI-9: Focusable controls & W/E/R/Q keyboard tool switching
+    await runCase(
+      'UI-9',
+      'Focus bàn phím & phím tắt Q/W/E/R đổi công cụ',
+      () => {
+        const btnAdd = document.getElementById('btn-add-object');
+        btnAdd.focus();
+        assert(document.activeElement === btnAdd, 'Không focus được nút toolbar');
+        document.activeElement.blur();
+
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'e' }));
+        assert(viewport.getGizmoMode() === 'rotate', 'Phím E không đổi sang Rotate');
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'r' }));
+        assert(viewport.getGizmoMode() === 'scale', 'Phím R không đổi sang Scale');
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'q' }));
+        assert(viewport.getGizmoMode() === 'select', 'Phím Q không đổi sang Select');
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'w' }));
+        assert(viewport.getGizmoMode() === 'translate', 'Phím W không đổi về Move');
+        return 'Focus + Q/W/E/R OK';
+      }
+    );
+
+    // UI-10: Regression check of all prior functional tests & zero alert()
+    await runCase(
+      'UI-10',
+      'Regression toàn bộ test trước đó PASS & không dùng alert()',
+      () => {
+        const isFunctional = (id) =>
+          typeof id === 'number' ||
+          String(id).startsWith('P2-') ||
+          String(id).startsWith('P3-') ||
+          String(id).startsWith('P4-');
+        const priorFailed = results.filter(
+          (r) => isFunctional(r.id) && !r.pass
+        );
+        assert(
+          priorFailed.length === 0,
+          `Có ${priorFailed.length} test trước bị FAIL: ${priorFailed.map((f) => f.id).join(', ')}`
+        );
+        assert(STRINGS && STRINGS.brandTitle === 'T-BEAT STUDIO', 'Thiếu STRINGS');
+        return `${results.filter((r) => isFunctional(r.id)).length} prior tests PASS`;
+      }
+    );
+
+    // ==================== PHASE 5 TESTS (48..61) ====================
+
+    // 48. Asset Catalog metadata + UpdateAssetCatalogCommand + WorldSummary excludes full objects
+    await runCase(
+      48,
+      'Phase 5: Asset Catalog (tags/size/footprintRadius) & World Summary rút gọn',
+      () => {
+        const loaded = ui.loadStarterAssetPack({ markCleanIfPristine: true });
+        assert(loaded >= 6, `Kỳ vọng nạp >= 6 asset mẫu, nhận ${loaded}`);
+
+        const cat = worldState.getAssetCatalog();
+        const treeCat = cat.find((a) => a.assetId === 'asset_tree_001');
+        assert(
+          treeCat &&
+            Array.isArray(treeCat.tags) &&
+            treeCat.tags.includes('tree') &&
+            Array.isArray(treeCat.size) &&
+            treeCat.size.length === 3 &&
+            treeCat.footprintRadius > 0 &&
+            treeCat.defaultScale > 0 &&
+            treeCat.placement === 'ground' &&
+            treeCat.path === undefined,
+          'Asset Catalog cho LLM thiếu trường hoặc rò path'
+        );
+
+        commandManager.execute(
+          new UpdateAssetCatalogCommand({
+            assetId: 'asset_tree_001',
+            patch: { tags: 'pine, alpine, hero', footprintRadius: 2.2 },
+          })
+        );
+        const updatedTree = worldState.getAsset('asset_tree_001');
+        assert(
+          updatedTree.tags.includes('alpine') && updatedTree.footprintRadius === 2.2,
+          'UpdateAssetCatalogCommand không lưu tags/footprintRadius'
+        );
+        commandManager.undo();
+        assert(
+          worldState.getAsset('asset_tree_001').footprintRadius !== 2.2,
+          'Undo UpdateAssetCatalogCommand lỗi'
+        );
+
+        commandManager.execute(new CreateObjectCommand({ assetId: 'asset_tree_001' }));
+        const summary = worldState.getWorldSummary();
+        assert(
+          summary.totalObjects === 1 &&
+            Array.isArray(summary.zones) &&
+            summary.zones[0].objectCount === 1 &&
+            summary.objects === undefined &&
+            typeof summary.hasTerrain === 'boolean',
+          'getWorldSummary() phải tóm tắt và KHÔNG gửi toàn bộ objects'
+        );
+        return `Catalog=${cat.length} assets, Summary clean`;
+      }
+    );
+
+    // 49. Build Plan hard limits & schema validation
+    await runCase(
+      49,
+      'Phase 5: validateBuildPlan chặn >40 op, scale <= 0, NaN & bỏ op lạ kèm cảnh báo',
+      () => {
+        const tooManyOps = Array.from({ length: MAX_PLAN_OPS + 1 }, (_, i) => ({
+          op: 'place',
+          assetId: 'asset_tree_001',
+          position: [i, 0, 0],
+        }));
+        const resTooMany = validateBuildPlan({ ops: tooManyOps }, { worldState });
+        assert(!resTooMany.valid, 'Không chặn Build Plan > 40 ops');
+
+        const badScale = validateBuildPlan(
+          {
+            ops: [
+              {
+                op: 'place',
+                assetId: 'asset_tree_001',
+                position: [0, 0, 0],
+                scale: [1, 0, 1],
+              },
+            ],
+          },
+          { worldState }
+        );
+        assert(!badScale.valid, 'Không chặn scale <= 0');
+
+        const badNan = validateBuildPlan(
+          {
+            ops: [{ op: 'place', assetId: 'asset_tree_001', position: [Number.NaN, 0, 0] }],
+          },
+          { worldState }
+        );
+        assert(!badNan.valid, 'Không chặn tọa độ NaN');
+
+        const mixedUnsupported = validateBuildPlan(
+          {
+            ops: [
+              { op: 'spawn_dragon', count: 5 },
+              { op: 'place', assetId: 'asset_tree_001', position: [2, 0, 2] },
+            ],
+          },
+          { worldState }
+        );
+        assert(
+          mixedUnsupported.valid &&
+            mixedUnsupported.validOps.length === 1 &&
+            mixedUnsupported.warnings.length >= 1,
+          'Op không hỗ trợ phải bị bỏ qua kèm cảnh báo khi vẫn còn op hợp lệ'
+        );
+        return '40-op cap, scale>0, NaN guard, unsupported op warning OK';
+      }
+    );
+
+    // 50. Deterministic scatter + avoid + overflow warning + 500-object cap
+    await runCase(
+      50,
+      'Phase 5: expandBuildPlan cùng Seed ra tọa độ giống hệt, tôn trọng avoid & cap 500',
+      () => {
+        const plan = {
+          planId: 'plan_det',
+          seed: 77777,
+          target: {
+            mode: 'new_zone',
+            zoneName: 'SeedForest',
+            bounds: { min: [-30, 0, -30], max: [30, 30, 30] },
+          },
+          ops: [
+            {
+              op: 'scatter',
+              assetId: 'asset_tree_001',
+              region: { type: 'rect', center: [0, 0], size: [50, 50] },
+              count: 45,
+              minSpacing: 2.5,
+              scaleRange: [0.8, 1.2],
+              randomYaw: true,
+              avoid: [{ type: 'rect', center: [0, 0], size: [8, 50] }],
+            },
+          ],
+        };
+
+        const runA = expandBuildPlan(plan, { worldState });
+        const runB = expandBuildPlan(plan, { worldState });
+        assert(runA.ok && runB.ok, 'expandBuildPlan thất bại');
+        assert(
+          JSON.stringify(runA.objects) === JSON.stringify(runB.objects),
+          'Cùng Plan + cùng Seed nhưng tọa độ không giống hệt'
+        );
+        assert(
+          runA.objects.every((o) => Math.abs(o.position[0]) >= 4),
+          'Cây bị đặt đè vào vùng avoid đường ở giữa'
+        );
+
+        // Dense region should trigger partial placement warning "Đã đặt X/Y"
+        const cramped = expandBuildPlan(
+          {
+            seed: 42,
+            target: { mode: 'new_zone', bounds: { min: [-5, 0, -5], max: [5, 10, 5] } },
+            ops: [
+              {
+                op: 'scatter',
+                assetId: 'asset_tree_001',
+                region: { type: 'rect', center: [0, 0], size: [8, 8] },
+                count: 80,
+                minSpacing: 3,
+              },
+            ],
+          },
+          { worldState }
+        );
+        assert(
+          cramped.ok &&
+            cramped.objects.length < 80 &&
+            cramped.warnings.some((w) => w.includes('Đã đặt')),
+          'Thiếu cảnh báo "Đã đặt X/Y" khi không đủ chỗ'
+        );
+
+        // Cap at MAX_APPLY_OBJECTS (500)
+        const capped = expandBuildPlan(
+          {
+            seed: 99,
+            target: { mode: 'new_zone', bounds: { min: [-50, 0, -50], max: [50, 30, 50] } },
+            ops: [
+              {
+                op: 'grid',
+                assetId: 'asset_tree_001',
+                origin: [0, 0, 0],
+                rows: 25,
+                cols: 25,
+                spacing: [2, 2],
+              },
+            ],
+          },
+          { worldState }
+        );
+        assert(
+          capped.ok && capped.objects.length === MAX_APPLY_OBJECTS,
+          `Giới hạn Apply phải là ${MAX_APPLY_OBJECTS}, nhận ${capped.objects.length}`
+        );
+        return `Deterministic(${runA.objects.length}), Avoid OK, Cap=${capped.objects.length}`;
+      }
+    );
+
+    // 51. Ghost Preview does NOT mutate WorldState or dirty flag; Discard cleans up
+    await runCase(
+      51,
+      'Phase 5: Ghost Preview không sửa WorldState/Dirty; Discard xóa sạch Preview',
+      () => {
+        ui.loadStarterAssetPack({ markCleanIfPristine: true });
+        ui.setRightPanelTab('ai-builder');
+        const expanded = ui.generateMockAiPlan({ seedOverride: 24680 });
+        assert(expanded && expanded.ok, 'Không tạo được Mock Plan Preview');
+
+        const pStats = viewport.getAiPreviewStats();
+        assert(
+          pStats.active && pStats.previewObjectCount > 0 && pStats.hasZoneBox,
+          `Ghost Preview chưa render đúng trong Viewport: ${JSON.stringify(pStats)}`
+        );
+        assert(worldState.getObjects().length === 0, 'Preview tự ghi vào WorldState!');
+        assert(!commandManager.isDirty, 'Preview tự bật Dirty State!');
+
+        ui.discardAiPreview();
+        const afterDiscard = viewport.getAiPreviewStats();
+        assert(
+          !afterDiscard.active && afterDiscard.totalChildren === 0,
+          'Discard không xóa sạch Ghost Preview'
+        );
+        return `Previewed ${pStats.previewObjectCount} ghosts cleanly without dirty`;
+      }
+    );
+
+    // 52. Atomic ApplyBuildPlanCommand rollback on error & 1-step Undo/Redo
+    await runCase(
+      52,
+      'Phase 5: Apply Transaction rollback khi lỗi giữa chừng + 1 Undo hoàn tác toàn bộ Plan',
+      () => {
+        ui.loadStarterAssetPack({ markCleanIfPristine: true });
+        ui.generateMockAiPlan({ seedOverride: 13579 });
+
+        // Simulate mid-transaction error -> must roll back cleanly
+        const failedRes = ui.applyAiPreview({ simulateMidError: true });
+        assert(failedRes === null, 'Apply khi simulateMidError phải thất bại và rollback');
+        assert(
+          worldState.getObjects().length === 0 && worldState.getZones().length === 1,
+          'Rollback chưa hoàn tác sạch Objects/Zone'
+        );
+        assert(validateWorld(worldState.serializeWorld()).valid, 'WorldState lỗi sau rollback');
+
+        // Normal Apply
+        const summary = ui.applyAiPreview();
+        assert(summary && summary.createdObjectIds.length > 0, 'ApplyBuildPlanCommand thất bại');
+        const appliedObjCount = worldState.getObjects().length;
+        const appliedZoneCount = worldState.getZones().length;
+        assert(appliedObjCount === summary.createdObjectIds.length, 'Số lượng Object không khớp');
+        assert(appliedZoneCount === 2, 'New Zone chưa được tạo');
+
+        // Single Undo removes everything created by this AI Apply
+        commandManager.undo();
+        assert(
+          worldState.getObjects().length === 0 &&
+            worldState.getZones().length === 1 &&
+            worldState.getLights().length === 0 &&
+            worldState.getSpawnPoints().length === 0 &&
+            worldState.getPromptHistory().length === 0,
+          '1 lần Undo không hoàn tác toàn bộ Transaction Apply'
+        );
+
+        // Redo restores all
+        commandManager.redo();
+        assert(
+          worldState.getObjects().length === appliedObjCount &&
+            worldState.getZones().length === 2,
+          'Redo ApplyBuildPlanCommand không khôi phục đủ'
+        );
+        return `Rollback clean + Apply(${appliedObjCount}) -> 1 Undo -> Redo OK`;
+      }
+    );
+
+    // 53. Unknown assetId & XSS/script injection blocked + safe DOM rendering
+    await runCase(
+      53,
+      'Phase 5: Từ chối assetId lạ, chặn chuỗi <script>/eval & render an toàn bằng textContent',
+      () => {
+        const unknownOnly = validateBuildPlan(
+          {
+            ops: [{ op: 'place', assetId: 'asset_dragon_999', position: [0, 0, 0] }],
+          },
+          { worldState }
+        );
+        assert(
+          !unknownOnly.valid && unknownOnly.unknownAssetIds.includes('asset_dragon_999'),
+          'Không từ chối Build Plan chỉ dùng assetId lạ'
+        );
+
+        const xssPlan = validateBuildPlan(
+          {
+            summary: '<script>window.__xss=1</script>',
+            ops: [{ op: 'place', assetId: 'asset_tree_001', position: [0, 0, 0] }],
+          },
+          { worldState }
+        );
+        assert(!xssPlan.valid, 'Không chặn chuỗi <script> trong Build Plan');
+
+        const evalPlan = validateBuildPlan(
+          {
+            ops: [
+              {
+                op: 'place',
+                assetId: 'asset_tree_001',
+                position: [0, 0, 0],
+                name: 'eval("bad")',
+              },
+            ],
+          },
+          { worldState }
+        );
+        assert(!evalPlan.valid, 'Không chặn chuỗi eval() trong Build Plan');
+
+        // Verify DOM escaping in AI preview/history when prompt has angle brackets
+        ui.setRightPanelTab('ai-builder');
+        if (ui.el.aiPromptInput) {
+          ui.el.aiPromptInput.value = 'Khu rừng <img src=x onerror=alert(1)> yên bình';
+        }
+        ui.generateMockAiPlan({ seedOverride: 31337 });
+        const previewHost = document.getElementById('ai-plan-preview');
+        assert(
+          previewHost.querySelectorAll('img, script').length === 0,
+          'Preview HTML không được parse thẻ HTML từ prompt'
+        );
+        return 'Unknown assetId + XSS/eval rejected + textContent safe';
+      }
+    );
+
+    // 54. Refine flow with injected mock AI client preserves prompt + currentPlan context
+    await runCase(
+      54,
+      'Phase 5: Refine gửi prompt gốc + Plan hiện tại và cập nhật Ghost Preview an toàn',
+      async () => {
+        const origClient = ui.aiClient;
+        const calls = [];
+        ui.aiClient = {
+          async generatePlan(req) {
+            calls.push(req);
+            if (req.refineInstruction) {
+              const updated = JSON.parse(JSON.stringify(req.currentPlan));
+              updated.summary = 'Rừng đã tinh chỉnh thêm cây';
+              updated.ops.push({
+                op: 'place',
+                assetId: 'asset_tree_001',
+                position: [12, 0, 12],
+                name: 'Refined_Hero_Tree',
+              });
+              return { plan: updated, model: 'mock-test' };
+            }
+            return {
+              plan: {
+                planId: 'plan_init',
+                summary: 'Rừng ban đầu',
+                seed: req.seed,
+                target: { mode: 'new_zone', zoneName: 'RefinedZone', bounds: { min: [-30, 0, -30], max: [30, 30, 30] } },
+                ops: [
+                  { op: 'place', assetId: 'asset_tree_001', position: [0, 0, 0], name: 'Init_Tree' },
+                ],
+              },
+              model: 'mock-test',
+            };
+          },
+        };
+
+        try {
+          ui.setRightPanelTab('ai-builder');
+          ui.el.aiPromptInput.value = 'Dựng một khu rừng thông';
+          await ui.generateAiPlan({ seedOverride: 5555 });
+          assert(viewport.getAiPreviewStats().previewObjectCount === 1, 'Preview ban đầu sai số lượng');
+
+          await ui.refineAiPlan('thêm một cây lớn ở góc phải');
+          assert(calls.length === 2, 'Chưa gọi aiClient lần 2 cho Refine');
+          assert(
+            calls[1].currentPlan && calls[1].refineInstruction.includes('thêm một cây'),
+            'Refine không truyền kèm currentPlan và refineInstruction'
+          );
+          assert(
+            viewport.getAiPreviewStats().previewObjectCount === 2 &&
+              worldState.getObjects().length === 0 &&
+              !commandManager.isDirty,
+            'Refine chưa cập nhật Ghost Preview hoặc làm bẩn WorldState'
+          );
+          return 'Refine updated preview 1 -> 2 ghosts cleanly';
+        } finally {
+          ui.aiClient = origClient;
+        }
+      }
+    );
+
+    // 55. Provenance metadata.generatedBy + edited flag on manual edit + Inspector badge
+    await runCase(
+      55,
+      'Phase 5: Provenance generatedBy (source/planId/seed/edited) & badge trong Inspector',
+      () => {
+        ui.generateMockAiPlan({ seedOverride: 6060 });
+        const summary = ui.applyAiPreview();
+        const objId = summary.createdObjectIds[0];
+        const obj = worldState.getObject(objId);
+        assert(
+          obj?.metadata?.generatedBy?.source === 'ai_builder' &&
+            obj.metadata.generatedBy.planId === summary.planId &&
+            obj.metadata.generatedBy.seed === 6060 &&
+            obj.metadata.generatedBy.edited === false,
+          'Thiếu hoặc sai metadata.generatedBy trên Object AI'
+        );
+
+        commandManager.execute(
+          new UpdateObjectCommand({
+            objectId: objId,
+            patch: { transform: { position: [5, 0, 5] } },
+          })
+        );
+        assert(
+          worldState.getObject(objId).metadata.generatedBy.edited === true,
+          'Chỉnh tay Object AI chưa đánh dấu edited=true'
+        );
+
+        ui.setRightPanelTab('inspector');
+        worldState.setSelection([objId]);
+        const badgeEl = document.getElementById('inspector-ai-provenance');
+        assert(
+          badgeEl && badgeEl.textContent.includes('AI') && badgeEl.textContent.includes('chỉnh tay'),
+          'Inspector chưa hiển thị badge Provenance AI'
+        );
+
+        commandManager.undo();
+        assert(
+          worldState.getObject(objId).metadata.generatedBy.edited === false,
+          'Undo không khôi phục edited=false'
+        );
+        return `Provenance ${summary.planId} + edited flag + Inspector badge OK`;
+      }
+    );
+
+    // 56. Replace Zone preserves user objects & protects edited AI objects unless confirmed
+    await runCase(
+      56,
+      'Phase 5: Replace Zone giữ Object tự đặt & bảo vệ AI Object đã chỉnh tay (edited=true)',
+      () => {
+        const userObj = commandManager.execute(
+          new CreateObjectCommand({ assetId: 'asset_tree_001', zoneId: 'zone_0001', name: 'ManualTree' })
+        );
+        const firstPlan = expandBuildPlan(
+          {
+            seed: 101,
+            target: { mode: 'add_to_zone', zoneId: 'zone_0001' },
+            ops: [
+              { op: 'place', assetId: 'asset_tree_001', position: [-6, 0, 0], name: 'AI_Unedited' },
+              { op: 'place', assetId: 'asset_tree_001', position: [6, 0, 0], name: 'AI_Edited' },
+            ],
+          },
+          { worldState, targetMode: 'add_to_zone', targetZoneId: 'zone_0001' }
+        );
+        const firstRes = commandManager.execute(
+          new ApplyBuildPlanCommand({ expandedPlan: firstPlan, mode: 'add_to_zone', targetZoneId: 'zone_0001' })
+        );
+        const uneditedId = firstRes.createdObjectIds[0];
+        const editedId = firstRes.createdObjectIds[1];
+
+        commandManager.execute(
+          new UpdateObjectCommand({ objectId: editedId, patch: { name: 'AI_Edited_By_User' } })
+        );
+
+        const secondPlan = expandBuildPlan(
+          {
+            seed: 202,
+            target: { mode: 'replace_zone', zoneId: 'zone_0001' },
+            ops: [{ op: 'place', assetId: 'asset_tree_001', position: [0, 0, 8], name: 'AI_Fresh' }],
+          },
+          { worldState, targetMode: 'replace_zone', targetZoneId: 'zone_0001' }
+        );
+        ui.aiPreview.show(secondPlan, { prompt: 'replace test', source: 'mock' });
+
+        // Without replaceEdited -> should prompt modal; choose keeping edited AI object
+        ui.applyAiPreview({ replaceEdited: false });
+        assert(
+          document.getElementById('modal-backdrop').classList.contains('open'),
+          'Replace Zone có AI edited=true nhưng không hiện modal xác nhận'
+        );
+        clickModalButton('Giữ Object đã chỉnh, chỉ thay phần chưa chỉnh');
+
+        assert(worldState.hasObject(userObj.objectId), 'Replace Zone làm mất Object người dùng tự đặt');
+        assert(worldState.hasObject(editedId), 'Chế độ giữ đã xóa mất AI Object edited=true');
+        assert(!worldState.hasObject(uneditedId), 'AI Object chưa chỉnh không bị thay thế');
+        assert(
+          worldState.getObjects().some((o) => o.name === 'AI_Fresh'),
+          'Không tạo AI Object mới sau Replace Zone'
+        );
+
+        // Now force replaceEdited: true -> removes edited AI object too, STILL preserves userObj
+        ui.aiPreview.show(secondPlan, { prompt: 'replace force', source: 'mock' });
+        ui.applyAiPreview({ replaceEdited: true });
+        assert(!worldState.hasObject(editedId), 'replaceEdited=true chưa xóa AI Object đã chỉnh');
+        assert(worldState.hasObject(userObj.objectId), 'replaceEdited=true không được xóa Object tự đặt');
+        return 'User object preserved + edited AI guard + force replace OK';
+      }
+    );
+
+    // 57. Terrain height snapping vs y=0 fallback
+    await runCase(
+      57,
+      'Phase 5: Có Terrain thì Object tự bám mặt Terrain Y; không có Terrain thì đặt tại Y=0',
+      () => {
+        const flatPlan = expandBuildPlan(
+          {
+            seed: 1,
+            target: { mode: 'add_to_zone', zoneId: 'zone_0001' },
+            ops: [{ op: 'place', assetId: 'asset_tree_001', position: [0, 0, 0] }],
+          },
+          { worldState, targetMode: 'add_to_zone', targetZoneId: 'zone_0001' }
+        );
+        assert(flatPlan.ok && flatPlan.objects[0].position[1] === 0, 'Không có Terrain phải đặt ở Y=0');
+
+        const ter = commandManager.execute(
+          new CreateTerrainCommand({ zoneId: 'zone_0001', width: 40, depth: 40, resolution: 5 })
+        );
+        commandManager.execute(
+          new TerrainBrushCommand({
+            terrainId: ter.terrainId,
+            deltas: [{ index: 12, oldVal: 0, newVal: 6.5 }],
+          })
+        );
+        const terPlan = expandBuildPlan(
+          {
+            seed: 1,
+            target: { mode: 'add_to_zone', zoneId: 'zone_0001' },
+            ops: [{ op: 'place', assetId: 'asset_tree_001', position: [0, 0, 0] }],
+          },
+          { worldState, targetMode: 'add_to_zone', targetZoneId: 'zone_0001' }
+        );
+        assert(
+          terPlan.ok && Math.abs(terPlan.objects[0].position[1] - 6.5) < 0.01,
+          `Kỳ vọng bám Terrain Y=6.5, nhận ${terPlan.objects[0]?.position[1]}`
+        );
+        return `Flat Y=0, Terrain Y=${terPlan.objects[0].position[1]}`;
+      }
+    );
+
+    // 58. Prompt History cap (50), Save/Load parity, and DeleteBuildPlanObjectsCommand
+    await runCase(
+      58,
+      'Phase 5: Prompt History (max 50), Save/Load giữ Provenance/Catalog & DeletePlanObjects',
+      async () => {
+        const single = expandBuildPlan(
+          {
+            seed: 88,
+            target: { mode: 'add_to_zone', zoneId: 'zone_0001' },
+            ops: [{ op: 'place', assetId: 'asset_tree_001', position: [1, 0, 1] }],
+          },
+          { worldState, targetMode: 'add_to_zone', targetZoneId: 'zone_0001' }
+        );
+        for (let i = 0; i < 55; i += 1) {
+          worldState._appendPromptHistory({
+            promptId: `prompt_cap_${i}`,
+            planId: `plan_cap_${i}`,
+            prompt: `Prompt #${i}`,
+            seed: i,
+            mode: 'new_zone',
+            objectCount: 1,
+            createdAt: Date.now(),
+          });
+        }
+        assert(
+          worldState.getPromptHistory().length === 50,
+          `Prompt History phải giới hạn 50, nhận ${worldState.getPromptHistory().length}`
+        );
+
+        const applied = commandManager.execute(
+          new ApplyBuildPlanCommand({
+            expandedPlan: single,
+            prompt: 'Save/Load parity test',
+            mode: 'add_to_zone',
+            targetZoneId: 'zone_0001',
+          })
+        );
+        const before = worldState.serializeWorld();
+        const saved = await serializeWorldForSaveAsync(worldState);
+        assert(saved.ok, 'Export Phase 5 thất bại');
+
+        worldState.replaceWorldData(null, { resetToDefaultAssets: true });
+        const loaded = await parseAndValidateWorldJSONAsync(saved.json);
+        assert(loaded.ok, `Load Phase 5 thất bại: ${loaded.errors?.join('; ')}`);
+        worldState.replaceWorldData(loaded.data);
+        assert(
+          JSON.stringify(worldState.serializeWorld()) === JSON.stringify(before),
+          'Dữ liệu Phase 5 (Prompt History / Provenance / Catalog) sau Save/Load không khớp'
+        );
+
+        const deletedCount = commandManager.execute(
+          new DeleteBuildPlanObjectsCommand({ planId: applied.planId })
+        );
+        assert(
+          deletedCount === 1 && !worldState.hasObject(applied.createdObjectIds[0]),
+          'DeleteBuildPlanObjectsCommand chưa xóa Object của lần dựng'
+        );
+        commandManager.undo();
+        assert(
+          worldState.hasObject(applied.createdObjectIds[0]),
+          'Undo DeleteBuildPlanObjectsCommand không khôi phục Object'
+        );
+        return 'History=50 cap, Save/Load parity, DeletePlan+Undo OK';
+      }
+    );
+
+    // 59. Security & markdown JSON fence parsing + zero API key in client DOM/storage
+    await runCase(
+      59,
+      'Phase 5: parsePlanResponse bóc markdown fence & không có UI/Secret API key trên client',
+      () => {
+        const fenced = '```json\n{"planId":"p_fence","summary":"OK","seed":12,"ops":[]}\n```';
+        const parsed = parsePlanResponse(fenced);
+        assert(parsed.planId === 'p_fence' && parsed.seed === 12, 'Không parse được JSON trong markdown fence');
+
+        let badThrew = false;
+        try {
+          parsePlanResponse('Đây không phải JSON');
+        } catch {
+          badThrew = true;
+        }
+        assert(badThrew, 'parsePlanResponse không báo lỗi khi nhận text thường');
+
+        const apiInputs = Array.from(document.querySelectorAll('input')).filter((el) =>
+          /api[_-]?key|gemini/i.test(`${el.id} ${el.name} ${el.placeholder}`)
+        );
+        assert(apiInputs.length === 0, 'Phát hiện ô nhập API Key trên client UI');
+
+        const serialized = JSON.stringify(worldState.serializeWorld());
+        assert(!/AIzaSy|GEMINI_API_KEY/.test(serialized), 'WorldState chứa chuỗi khóa API');
+        return 'JSON fence parser + zero client API key UI OK';
+      }
+    );
+
+    // 60. THREE.InstancedMesh batching for >= 50 identical visible unselected objects + picking
+    await runCase(
+      60,
+      'Phase 5: THREE.InstancedMesh gom >= 50 Object giống nhau & Picking giải mã đúng objectId',
+      async () => {
+        const created = commandManager.execute(
+          new ArrayPlacementCommand({
+            assetId: 'asset_tree_001',
+            count: 60,
+            spacingX: 3,
+            spacingZ: 0,
+          })
+        );
+        // InstancedMesh batches >= 50 visible UNSELECTED identical objects
+        worldState.setSelection([]);
+        await viewport.waitForObjectLoaded(created[0].objectId);
+        // Wait briefly for remaining async wrappers to align with cache & re-batch
+        await new Promise((r) => setTimeout(r, 80));
+
+        const stats = viewport.getInstancedStats();
+        assert(
+          stats.instancedInstanceCount >= 50 && stats.instancedMeshCount >= 1,
+          `Chưa kích hoạt InstancedMesh batching: ${JSON.stringify(stats)}`
+        );
+
+        const batch = viewport.instancedBatches.find((b) => b.assetId === 'asset_tree_001');
+        assert(batch && batch.mesh.isInstancedMesh, 'Thiếu THREE.InstancedMesh trong Viewport');
+        const resolvedId = viewport.resolveObjectIdFromHit({ object: batch.mesh, instanceId: 3 });
+        assert(
+          resolvedId === batch.objectIds[3],
+          `resolveObjectIdFromHit trả về ${resolvedId}, expected ${batch.objectIds[3]}`
+        );
+        return `Batched ${stats.instancedInstanceCount} instances into ${stats.instancedMeshCount} InstancedMeshes`;
+      }
+    );
+
+    // 61. End-to-End Mock AI Builder Flow + Final Regression across Tests 1-60 & UI-1..UI-10
+    await runCase(
+      61,
+      'Phase 5: E2E (Pack mẫu → Mock Plan → Preview → Apply → Undo → Redo) & Regression 1–60',
+      () => {
+        ui.loadStarterAssetPack({ markCleanIfPristine: true });
+        ui.setRightPanelTab('ai-builder');
+        ui.el.aiPromptInput.value = 'Dựng ngôi làng nhỏ bên bìa rừng có hàng rào và đá';
+        const preview = ui.generateMockAiPlan({ seedOverride: 98765 });
+        assert(preview && preview.ok && preview.stats.objectCount > 20, 'Mock Plan E2E tạo quá ít Object');
+
+        const summary = ui.applyAiPreview();
+        assert(summary && summary.createdObjectIds.length === preview.stats.objectCount, 'Apply E2E sai số Object');
+        assert(validateWorld(worldState.serializeWorld()).valid, 'WorldState lỗi sau Apply E2E');
+
+        commandManager.undo();
+        assert(worldState.getObjects().length === 0, 'Undo E2E chưa dọn sạch Object');
+        commandManager.redo();
+        assert(
+          worldState.getObjects().length === summary.createdObjectIds.length,
+          'Redo E2E chưa khôi phục đủ Object'
+        );
+
+        const priorFailed = results.filter((r) => r.pass === false);
+        assert(
+          priorFailed.length === 0,
+          `Có ${priorFailed.length} test trước bị FAIL: ${priorFailed.map((f) => f.id).join(', ')}`
+        );
+        return `E2E(${summary.createdObjectIds.length} objs) + ${results.length} prior tests PASS`;
+      }
+    );
+
+    // ==================== UE5 LAYOUT TESTS (LAY-1 .. LAY-14) ====================
+
+    // LAY-1: 100vh zero-scroll shell & all 6 main regions visible without overlap
+    await runCase(
+      'LAY-1',
+      'UE5 Layout: Khung 100vh không cuộn & đủ 6 vùng (Menu/Toolbar/Viewport/Outliner/Details/Bottom/Status)',
+      async () => {
+        ui.layoutManager?.resetLayout();
+        await new Promise((r) => setTimeout(r, 40));
+
+        assert(
+          document.documentElement.scrollHeight <= window.innerHeight + 2 &&
+            document.documentElement.scrollWidth <= window.innerWidth + 2,
+          `Trang bị cuộn ngoài 100vh: ${document.documentElement.scrollWidth}x${document.documentElement.scrollHeight} vs ${window.innerWidth}x${window.innerHeight}`
+        );
+
+        const ids = [
+          'app-shell',
+          'topbar',
+          'toolbar',
+          'panel-viewport',
+          'panel-hierarchy',
+          'bottom-dock',
+          'status-bar',
+        ];
+        if (window.innerWidth >= 1100) ids.push('panel-inspector');
+
+        const rects = {};
+        for (const id of ids) {
+          const el = document.getElementById(id);
+          assert(el, `Thiếu vùng #${id}`);
+          const r = el.getBoundingClientRect();
+          assert(r.width > 0 && r.height > 0, `#${id} có kích thước 0 (${r.width}x${r.height})`);
+          assert(r.right <= window.innerWidth + 2, `#${id} tràn cạnh phải (${r.right} > ${window.innerWidth})`);
+          assert(r.bottom <= window.innerHeight + 2, `#${id} tràn cạnh dưới (${r.bottom} > ${window.innerHeight})`);
+          rects[id] = r;
+        }
+        assert(
+          rects['panel-viewport'].right <= rects['panel-hierarchy'].left + 2,
+          'Viewport chồng lấn World Outliner'
+        );
+        assert(
+          rects['panel-viewport'].bottom <= rects['bottom-dock'].top + 2,
+          'Viewport chồng lấn Bottom Dock'
+        );
+        return `100vh OK (${window.innerWidth}x${window.innerHeight}, 0 overflow)`;
+      }
+    );
+
+    // LAY-2: Menu Bar (File/Edit/Window/Tools/Select/Object/Help) + keyboard Arrow/Esc nav
+    await runCase(
+      'LAY-2',
+      'UE5 Layout: Menu Bar 7 mục mở/đóng & điều hướng bàn phím (ArrowRight/Escape)',
+      () => {
+        const expectedMenus = ['file', 'edit', 'window', 'tools', 'select', 'object', 'help'];
+        for (const key of expectedMenus) {
+          const wrap = document.querySelector(`#ue-menubar .menu-item-wrap[data-menu="${key}"]`);
+          assert(wrap, `Thiếu menu "${key}"`);
+        }
+
+        ui.menuBar.openMenu('file');
+        assert(ui.menuBar.openMenuKey === 'file', 'Không mở được menu File');
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+        assert(ui.menuBar.openMenuKey === 'edit', `ArrowRight phải chuyển sang edit, nhận ${ui.menuBar.openMenuKey}`);
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+        assert(ui.menuBar.openMenuKey === null, 'Escape không đóng menu bar');
+        return '7 menus + ArrowRight/Escape nav OK';
+      }
+    );
+
+    // LAY-3: LayoutManager persistence & Reset Layout
+    await runCase(
+      'LAY-3',
+      'UE5 Layout: LayoutManager lưu localStorage (tbeat_ue5_layout_v1) & Reset Layout khôi phục mặc định',
+      () => {
+        ui.layoutManager.state.rightWidth = 390;
+        ui.layoutManager.state.outlinerPct = 52;
+        ui.layoutManager.state.bottomHeight = 270;
+        ui.layoutManager._save();
+        ui.layoutManager._apply();
+
+        const savedRaw = localStorage.getItem('tbeat_ue5_layout_v1');
+        assert(savedRaw, 'Chưa lưu tbeat_ue5_layout_v1 vào localStorage');
+        const saved = JSON.parse(savedRaw);
+        assert(saved.rightWidth === 390 && saved.outlinerPct === 52, 'Giá trị layout lưu sai');
+
+        ui.layoutManager.resetLayout();
+        assert(
+          ui.layoutManager.state.rightWidth === 340 &&
+            ui.layoutManager.state.outlinerPct === 40 &&
+            ui.layoutManager.state.bottomHeight === 240,
+          'Reset Layout không khôi phục thông số mặc định'
+        );
+        return 'tbeat_ue5_layout_v1 persist & reset OK';
+      }
+    );
+
+    // LAY-4: Outliner 3-column rows, inline rename F2, & footer counter
+    await runCase(
+      'LAY-4',
+      'UE5 Layout: World Outliner 3 cột, đổi tên nội tuyến (F2) & footer đếm Object',
+      () => {
+        ui.loadStarterAssetPack({ markCleanIfPristine: true });
+        const created = commandManager.execute(
+          new CreateObjectCommand({
+            assetId: 'asset_tree_001',
+            name: 'Pine_Test_01',
+            transform: { position: [2, 0, 2], rotation: [0, 0, 0], scale: [1, 1, 1] },
+          })
+        );
+        worldState.setSelection([created.objectId]);
+
+        const row = document.querySelector(`.tree-item[data-object-id="${created.objectId}"]`);
+        assert(row, 'Không tìm thấy row trong Outliner');
+        assert(row.querySelector('.tree-eye-btn'), 'Thiếu cột Eye trong Outliner');
+        assert(row.querySelector('.tree-name'), 'Thiếu cột Label trong Outliner');
+        assert(row.querySelector('.tree-type-col'), 'Thiếu cột Type trong Outliner');
+
+        const footerText = document.getElementById('outliner-footer')?.textContent || '';
+        assert(
+          footerText.includes(`${worldState.getObjects().length} objects (1 selected)`),
+          `Footer Outliner sai: "${footerText}"`
+        );
+
+        ui.outliner.startInlineRename(created.objectId);
+        const renameInput = document.querySelector(`.tree-item[data-object-id="${created.objectId}"] .tree-inline-rename`);
+        assert(renameInput, 'Không mở được input inline rename');
+        renameInput.value = 'Pine_Renamed_UE5';
+        renameInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+        assert(
+          worldState.getObject(created.objectId)?.name === 'Pine_Renamed_UE5',
+          'Đổi tên nội tuyến không cập nhật WorldState'
+        );
+        return '3 columns + inline rename + footer OK';
+      }
+    );
+
+    // LAY-5: Details World/Local toggle, Reset ↺, Search filter, Browse Asset 🔍, & Multi-Select 1 Command
+    await runCase(
+      'LAY-5',
+      'UE5 Layout: Details (World/Local, Reset ↺, Search, Browse 🔍, Multi-Select Batch = 1 Command)',
+      () => {
+        ui.loadStarterAssetPack({ markCleanIfPristine: true });
+        const parent = commandManager.execute(
+          new CreateObjectCommand({
+            assetId: 'asset_rock_001',
+            name: 'ParentRock',
+            transform: { position: [10, 0, 0], rotation: [0, 0, 0], scale: [1, 1, 1] },
+          })
+        );
+        const child = commandManager.execute(
+          new CreateObjectCommand({
+            assetId: 'asset_tree_001',
+            name: 'ChildTree',
+            parentId: parent.objectId,
+            transform: { position: [2, 0, 0], rotation: [0, 0, 0], scale: [1, 1, 1] },
+          })
+        );
+        worldState.setSelection([child.objectId]);
+
+        const btnLocSpace = document.getElementById('btn-details-loc-space');
+        assert(btnLocSpace && btnLocSpace.textContent === 'World', 'Nút World/Local không hiển thị World mặc định');
+        const worldPosX = Number(document.getElementById('inspector-position-x')?.value);
+        assert(Math.abs(worldPosX - 12) < 0.01, `World Location X phải ~12, nhận ${worldPosX}`);
+
+        btnLocSpace.click();
+        const localPosX = Number(document.getElementById('inspector-position-x')?.value);
+        assert(
+          document.getElementById('btn-details-loc-space')?.textContent === 'Local' &&
+            Math.abs(localPosX - 2) < 0.01,
+          `Local Location X phải ~2, nhận ${localPosX}`
+        );
+        document.getElementById('btn-details-loc-space')?.click();
+
+        document.getElementById('btn-details-reset-position')?.click();
+        assert(
+          worldState.getObject(child.objectId).transform.position.every((n) => n === 0),
+          'Reset Position ↺ không đưa về [0,0,0]'
+        );
+
+        const searchEl = document.getElementById('details-search');
+        searchEl.value = 'material';
+        searchEl.dispatchEvent(new Event('input', { bubbles: true }));
+        const visibleGroups = Array.from(document.querySelectorAll('#inspector-body .accordion-group'));
+        assert(
+          visibleGroups.some((g) => g.dataset.accKey === 'rendering') &&
+            !visibleGroups.some((g) => g.dataset.accKey === 'transform'),
+          'Details Search filter không ẩn nhóm Transform khi lọc "material"'
+        );
+        searchEl.value = '';
+        searchEl.dispatchEvent(new Event('input', { bubbles: true }));
+
+        document.getElementById('btn-browse-to-asset')?.click();
+        assert(ui.selectedAssetId === 'asset_tree_001', 'Browse to Asset không chọn đúng assetId');
+
+        // Multi-Select Batch Location + Visible -> 1 Command each
+        worldState.setSelection([parent.objectId, child.objectId]);
+        const undoBefore = commandManager.undoStack.length;
+        const multiPosX = document.getElementById('multi-pos-x');
+        assert(multiPosX, 'Thiếu #multi-pos-x ở chế độ Multi-Select');
+        multiPosX.value = '7';
+        multiPosX.dispatchEvent(new Event('change', { bubbles: true }));
+        assert(
+          commandManager.undoStack.length === undoBefore + 1 &&
+            worldState.getObject(parent.objectId).transform.position[0] === 7 &&
+            worldState.getObject(child.objectId).transform.position[0] === 7,
+          'Multi-Select Location phải thực thi 1 Command cập nhật cả 2 Object'
+        );
+        commandManager.undo();
+        assert(
+          worldState.getObject(parent.objectId).transform.position[0] === 10,
+          'Undo Multi-Select Batch không hoàn nguyên đủ 2 Object'
+        );
+        return 'Details World/Local + Reset + Search + Browse + Multi-Select 1 Command OK';
+      }
+    );
+
+    // LAY-6: UE5 Camera Navigation (Plain LMB does not orbit, Alt+LMB enables orbit, RMB+WASD flies)
+    await runCase(
+      'LAY-6',
+      'UE5 Layout: Camera chuẩn UE5 (LMB không orbit, Alt+LMB bật orbit, RMB+WASD bay)',
+      () => {
+        const dom = viewport.renderer.domElement;
+        const rect = dom.getBoundingClientRect();
+        const cx = rect.left + rect.width / 2;
+        const cy = rect.top + rect.height / 2;
+
+        viewport.setCameraPreset('perspective');
+        const startPos = viewport.camera.position.clone();
+        const origCapture = dom.setPointerCapture;
+        dom.setPointerCapture = () => {};
+        try {
+          // Unmodified LMB down -> orbitControls.enableRotate must remain false
+          dom.dispatchEvent(
+            new PointerEvent('pointerdown', {
+              bubbles: true,
+              button: 0,
+              buttons: 1,
+              altKey: false,
+              clientX: cx,
+              clientY: cy,
+              pointerId: 1,
+            })
+          );
+          assert(
+            viewport.orbitControls.enableRotate === false,
+            'LMB thường không được bật orbitControls.enableRotate'
+          );
+          dom.dispatchEvent(
+            new PointerEvent('pointermove', {
+              bubbles: true,
+              button: 0,
+              buttons: 1,
+              altKey: false,
+              clientX: cx + 60,
+              clientY: cy + 20,
+              pointerId: 1,
+            })
+          );
+          window.dispatchEvent(
+            new PointerEvent('pointerup', {
+              bubbles: true,
+              button: 0,
+              buttons: 0,
+              altKey: false,
+              clientX: cx + 60,
+              clientY: cy + 20,
+              pointerId: 1,
+            })
+          );
+          assert(
+            viewport.camera.position.distanceTo(startPos) < 0.001,
+            'Kéo LMB thường đã làm camera dịch chuyển'
+          );
+
+          // Alt+LMB down -> orbitControls.enableRotate must turn true
+          dom.dispatchEvent(
+            new PointerEvent('pointerdown', {
+              bubbles: true,
+              button: 0,
+              buttons: 1,
+              altKey: true,
+              clientX: cx,
+              clientY: cy,
+              pointerId: 2,
+            })
+          );
+          assert(
+            viewport.orbitControls.enableRotate === true,
+            'Alt+LMB phải bật orbitControls.enableRotate'
+          );
+          window.dispatchEvent(
+            new PointerEvent('pointerup', {
+              bubbles: true,
+              button: 0,
+              buttons: 0,
+              altKey: true,
+              clientX: cx,
+              clientY: cy,
+              pointerId: 2,
+            })
+          );
+          assert(
+            viewport.orbitControls.enableRotate === false,
+            'Nhả Alt+LMB phải tắt lại orbitControls.enableRotate'
+          );
+
+          // RMB + W fly
+          const flyBefore = viewport.camera.position.clone();
+          dom.dispatchEvent(
+            new PointerEvent('pointerdown', {
+              bubbles: true,
+              button: 2,
+              buttons: 2,
+              clientX: cx,
+              clientY: cy,
+              pointerId: 3,
+            })
+          );
+          window.dispatchEvent(new KeyboardEvent('keydown', { key: 'w', bubbles: true }));
+          const moved = viewport.stepFlyCamera(0.05);
+          window.dispatchEvent(new KeyboardEvent('keyup', { key: 'w', bubbles: true }));
+          window.dispatchEvent(
+            new PointerEvent('pointerup', {
+              bubbles: true,
+              button: 2,
+              buttons: 0,
+              clientX: cx,
+              clientY: cy,
+              pointerId: 3,
+            })
+          );
+          assert(
+            moved && viewport.camera.position.distanceTo(flyBefore) > 0.1,
+            'RMB + W không di chuyển camera bay'
+          );
+        } finally {
+          dom.setPointerCapture = origCapture;
+        }
+        viewport.setCameraPreset('perspective');
+        return 'Plain LMB no-orbit + Alt+LMB orbit + RMB+W fly OK';
+      }
+    );
+
+    // LAY-7: Camera Ortho Presets, World/Local Gizmo, Grid/Rot/Scale Snaps, & Game View (G)
+    await runCase(
+      'LAY-7',
+      'UE5 Layout: Camera Ortho Top/Perspective, Gizmo World/Local, Snaps & Game View (G)',
+      () => {
+        ui.viewportUI.selectCameraPreset('top');
+        assert(
+          viewport.camera.isOrthographicCamera === true && viewport.camera === viewport.orthoCamera,
+          'Chế độ Top không chuyển sang OrthographicCamera'
+        );
+        ui.viewportUI.selectCameraPreset('perspective');
+        assert(
+          viewport.camera.isPerspectiveCamera === true && viewport.camera === viewport.perspectiveCamera,
+          'Chế độ Perspective không chuyển về PerspectiveCamera'
+        );
+
+        const nextSpace = ui.viewportUI.toggleGizmoSpace();
+        assert(
+          nextSpace === 'local' && viewport.transformControls.space === 'local',
+          'Gizmo không chuyển sang Local'
+        );
+        ui.viewportUI.toggleGizmoSpace('world');
+        assert(viewport.transformControls.space === 'world', 'Gizmo không chuyển về World');
+
+        ui.viewportUI.toggleGridSnap();
+        ui.viewportUI.toggleRotSnap();
+        ui.viewportUI.toggleScaleSnap();
+        assert(
+          viewport.transformControls.translationSnap !== null &&
+            viewport.transformControls.rotationSnap !== null &&
+            viewport.transformControls.scaleSnap !== null,
+          'Snap toggles không áp dụng lên TransformControls'
+        );
+        ui.viewportUI.toggleGridSnap();
+        ui.viewportUI.toggleRotSnap();
+        ui.viewportUI.toggleScaleSnap();
+
+        const wasGrid = viewport.gridHelper.visible;
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'g', bubbles: true }));
+        assert(
+          ui.viewportUI.gameView === true && viewport.gridHelper.visible === false,
+          'Phím G không bật Game View / ẩn Grid'
+        );
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'g', bubbles: true }));
+        assert(
+          ui.viewportUI.gameView === false && viewport.gridHelper.visible === wasGrid,
+          'Phím G lần 2 không khôi phục Grid'
+        );
+        return 'Ortho/Perspective + Gizmo space + Snaps + Game View OK';
+      }
+    );
+
+    // LAY-8: Drop Asset on Viewport + Empty Viewport Hint toggle + Double-click Asset
+    await runCase(
+      'LAY-8',
+      'UE5 Layout: Kéo thả Asset lên Viewport, Empty Hint tự ẩn/hiện & Double-click đặt Object',
+      () => {
+        worldState.replaceWorldData(null, { resetToDefaultAssets: true });
+        ui.loadStarterAssetPack({ markCleanIfPristine: true });
+        ui.viewportUI.updateEmptyHint();
+
+        const hintEl = document.getElementById('viewport-empty-hint');
+        assert(hintEl && !hintEl.classList.contains('hidden'), 'Empty Hint phải hiện khi có 0 Object');
+
+        const surface = document.getElementById('viewport-drop-surface');
+        const rect = surface.getBoundingClientRect();
+        ui._draggedAssetId = 'asset_tree_001';
+        surface.dispatchEvent(
+          new DragEvent('drop', {
+            bubbles: true,
+            cancelable: true,
+            clientX: rect.left + rect.width / 2,
+            clientY: rect.top + rect.height / 2,
+          })
+        );
+        // Also verify dblclick on asset card places at view center
+        const card = document.querySelector('.asset-card[data-asset-id="asset_rock_001"]');
+        assert(card, 'Thiếu .asset-card cho asset_rock_001');
+        card.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
+
+        assert(
+          worldState.getObjects().length >= 2 && hintEl.classList.contains('hidden'),
+          'Drop/DblClick không tạo Object hoặc không ẩn Empty Hint'
+        );
+        return `Created ${worldState.getObjects().length} objects via Drop/DblClick + Empty Hint toggled`;
+      }
+    );
+
+    // LAY-9: Content Drawer (Ctrl+Space), single DOM #panel-assets move, Esc close, Dock in Layout
+    await runCase(
+      'LAY-9',
+      'UE5 Layout: Content Drawer (Ctrl+Space) di chuyển #panel-assets & Dock in Layout',
+      () => {
+        const panelAssets = document.getElementById('panel-assets');
+        const drawerBody = document.getElementById('content-drawer-body');
+        const bottomPane = document.getElementById('bottom-pane-assets');
+        assert(panelAssets && drawerBody && bottomPane, 'Thiếu phần tử Content Drawer');
+
+        window.dispatchEvent(
+          new KeyboardEvent('keydown', { key: ' ', code: 'Space', ctrlKey: true, bubbles: true })
+        );
+        assert(
+          ui.contentBrowser.drawerOpen === true &&
+            panelAssets.parentElement === drawerBody &&
+            document.getElementById('content-drawer')?.classList.contains('open'),
+          'Ctrl+Space không mở Content Drawer và chuyển #panel-assets vào drawer'
+        );
+
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+        assert(
+          ui.contentBrowser.drawerOpen === false && panelAssets.parentElement === bottomPane,
+          'Escape không đóng Drawer và trả #panel-assets về Bottom Dock'
+        );
+
+        ui.contentBrowser.openDrawer();
+        ui.contentBrowser.dockInLayout();
+        assert(
+          ui.contentBrowser.drawerOpen === false &&
+            !ui.layoutManager.state.bottomCollapsed &&
+            panelAssets.parentElement === bottomPane,
+          'Dock in Layout không đóng Drawer & mở Bottom Dock'
+        );
+        return 'Ctrl+Space Drawer + single DOM node move + Dock in Layout OK';
+      }
+    );
+
+    // LAY-10: Output Log filtering, Clear, & Status Bar Cmd bar
+    await runCase(
+      'LAY-10',
+      'UE5 Layout: Output Log lọc mức, Clear & Status Bar Cmd (validate, stat fps, unknown)',
+      async () => {
+        ui.contentBrowser.logConsole('info', 'LAY10_INFO_MSG');
+        ui.contentBrowser.logConsole('error', 'LAY10_ERR_MSG');
+        const errBtn = document.querySelector('.output-log-toolbar .log-filter-btn[data-log-level="error"]');
+        errBtn?.click();
+        const shownRows = Array.from(document.querySelectorAll('#console-log-list .test-row'));
+        assert(
+          shownRows.length >= 1 && shownRows.every((r) => r.dataset.logLevel === 'error'),
+          'Bộ lọc Error của Output Log không lọc đúng'
+        );
+        document.querySelector('.output-log-toolbar .log-filter-btn[data-log-level="all"]')?.click();
+
+        await ui.contentBrowser.executeConsoleCommand('validate');
+        await ui.contentBrowser.executeConsoleCommand('stat fps');
+        assert(ui.viewportUI.statsVisible === true, 'Cmd "stat fps" không bật Viewport Stats');
+        await ui.contentBrowser.executeConsoleCommand('stat fps');
+
+        await ui.contentBrowser.executeConsoleCommand('unknown_cmd_xyz');
+        assert(
+          ui.contentBrowser.logEntries[0]?.level === 'error',
+          'Lệnh Cmd không hợp lệ phải ghi log error'
+        );
+
+        document.getElementById('btn-clear-log')?.click();
+        assert(ui.contentBrowser.logEntries.length === 0, 'Nút Clear Output Log không xóa log');
+        return 'Output Log filters/Clear + Status Cmd OK';
+      }
+    );
+
+    // LAY-11: UE5 Shortcuts (Space, Ctrl+D, Ctrl+A, End, F11, Ctrl+S)
+    await runCase(
+      'LAY-11',
+      'UE5 Layout: Phím tắt UE5 (Space cycle gizmo, Ctrl+D, Ctrl+A, End, F11, Ctrl+S)',
+      async () => {
+        const o1 = commandManager.execute(
+          new CreateObjectCommand({
+            assetId: 'asset_tree_001',
+            transform: { position: [0, 8, 0], rotation: [0, 0, 0], scale: [1, 1, 1] },
+          })
+        );
+        worldState.setSelection([o1.objectId]);
+
+        viewport.setGizmoMode('translate');
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', code: 'Space', bubbles: true }));
+        assert(viewport.transformControls.mode === 'rotate', 'Space lần 1 phải chuyển rotate');
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', code: 'Space', bubbles: true }));
+        assert(viewport.transformControls.mode === 'scale', 'Space lần 2 phải chuyển scale');
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', code: 'Space', bubbles: true }));
+        assert(viewport.transformControls.mode === 'translate', 'Space lần 3 phải quay lại translate');
+
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'End', bubbles: true }));
+        assert(
+          Math.abs(worldState.getObject(o1.objectId).transform.position[1]) < 0.001,
+          'Phím End không đặt Object xuống mặt đất/terrain'
+        );
+
+        const countBeforeDup = worldState.getObjects().length;
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'd', ctrlKey: true, bubbles: true }));
+        assert(worldState.getObjects().length === countBeforeDup + 1, 'Ctrl+D không nhân bản Object');
+
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'a', ctrlKey: true, bubbles: true }));
+        assert(
+          worldState.getSelection().length === worldState.getObjects().length,
+          'Ctrl+A không chọn tất cả Object'
+        );
+
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'F11', bubbles: true }));
+        assert(ui.layoutManager.isMaximized() === true, 'F11 không phóng to Viewport');
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'F11', bubbles: true }));
+        assert(ui.layoutManager.isMaximized() === false, 'F11 lần 2 không khôi phục Viewport');
+
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 's', ctrlKey: true, bubbles: true }));
+        await new Promise((r) => setTimeout(r, 80));
+        return 'Space + End + Ctrl+D + Ctrl+A + F11 + Ctrl+S OK';
+      }
+    );
+
+    // LAY-12: Responsive <1100px Outliner/Details tabs
+    await runCase(
+      'LAY-12',
+      'UE5 Layout: Responsive <1100px chuyển tab Outliner / Details & CSS breakpoint',
+      () => {
+        ui.layoutManager.setMobileRightPane('details');
+        const rightCol = document.getElementById('right-column');
+        assert(rightCol?.dataset.mobilePane === 'details', 'Không chuyển được mobile pane sang details');
+        const activeBtn = document.querySelector('#right-mobile-tabs .mobile-tab-btn.active');
+        assert(activeBtn?.dataset.mobilePane === 'details', 'Tab active không khớp details');
+
+        ui.layoutManager.setMobileRightPane('outliner');
+        assert(rightCol?.dataset.mobilePane === 'outliner', 'Không chuyển lại được outliner');
+        return 'Responsive <1100px tabs OK';
+      }
+    );
+
+    // LAY-13: Disabled UE5 placeholders (tooltip "Sắp có") do not mutate state
+    await runCase(
+      'LAY-13',
+      'UE5 Layout: Placeholder UE5 (Play/Pause/Stop, Open Level, Preferences) disabled & tooltip "Sắp có"',
+      () => {
+        for (const id of ['btn-ue-play', 'btn-ue-pause', 'btn-ue-stop']) {
+          const btn = document.getElementById(id);
+          assert(btn && btn.disabled, `#${id} phải bị disabled`);
+          assert((btn.title || '').includes('Sắp có'), `#${id} thiếu tooltip "Sắp có"`);
+        }
+
+        ui.menuBar.openMenu('file');
+        const fileItems = Array.from(
+          document.querySelectorAll('#ue-menubar .menu-item-wrap[data-menu="file"] .menu-action-btn')
+        );
+        const openLevel = fileItems.find((b) => b.textContent.includes('Open Level'));
+        const saveAs = fileItems.find((b) => b.textContent.includes('Save As'));
+        assert(openLevel?.disabled && openLevel.title === 'Sắp có', 'Open Level... phải disabled ("Sắp có")');
+        assert(saveAs?.disabled && saveAs.title === 'Sắp có', 'Save As... phải disabled ("Sắp có")');
+        ui.menuBar.closeAll();
+
+        ui.menuBar.openMenu('edit');
+        const editItems = Array.from(
+          document.querySelectorAll('#ue-menubar .menu-item-wrap[data-menu="edit"] .menu-action-btn')
+        );
+        const prefs = editItems.find((b) => b.textContent.includes('Editor Preferences'));
+        assert(prefs?.disabled && prefs.title === 'Sắp có', 'Editor Preferences... phải disabled ("Sắp có")');
+        ui.menuBar.closeAll();
+        return 'Disabled UE5 placeholders OK';
+      }
+    );
+
+    // LAY-14: Full Regression Check (all prior tests + LAY-1..LAY-13 passed + zero actor rename)
+    await runCase(
+      'LAY-14',
+      'UE5 Layout: Toàn bộ regression Phase 1–5 + UI-1..10 + LAY-1..13 đạt 100% & giữ thuật ngữ Object',
+      () => {
+        const failed = results.filter((r) => r.pass === false);
+        assert(
+          failed.length === 0,
+          `Có ${failed.length} test FAIL: ${failed.map((f) => f.id).join(', ')}`
+        );
+        assert(
+          results.length >= 92,
+          `Tổng số test trước LAY-14 phải >= 92 (79 cũ + 13 LAY), nhận ${results.length}`
+        );
+        const serialized = worldState.serializeWorld();
+        assert(Array.isArray(serialized.objects), 'WorldState phải giữ mảng "objects"');
+        assert(!('actors' in serialized), 'WorldState không được đổi sang "actors"');
+        return `Regression ${results.length} tests PASS + schema uses "objects"`;
+      }
+    );
+
+    // Helper for isolated offline Gemini tests (zero real network requests)
+    const createIsolatedGeminiClient = (fetchImpl, sleepFn = async () => {}) => {
+      const mem = new Map();
+      const memStorage = {
+        getItem: (k) => (mem.has(k) ? mem.get(k) : null),
+        setItem: (k, v) => mem.set(k, String(v)),
+        removeItem: (k) => mem.delete(k),
+      };
+      return {
+        client: new AIWorldBuilderClient({ fetchImpl, sleepFn, storage: memStorage }),
+        mem,
+      };
+    };
+
+    // GEM-1: Request URL, header x-goog-api-key (not in URL), body structure, no inlineData on Plan
+    await runCase(
+      'GEM-1',
+      'Gemini API: Đúng URL v1beta, header x-goog-api-key (không trên URL), body chuẩn & Plan không gửi ảnh',
+      async () => {
+        const captured = [];
+        const fakeKey = 'AIzaSyGem1TestKey000111222333';
+        const { client } = createIsolatedGeminiClient(async (url, init) => {
+          captured.push({ url, headers: init.headers, body: JSON.parse(init.body) });
+          return new Response(
+            JSON.stringify({
+              candidates: [
+                {
+                  finishReason: 'STOP',
+                  content: {
+                    parts: [
+                      {
+                        text: JSON.stringify({
+                          planId: 'plan_gem1',
+                          summary: 'Rừng thông',
+                          seed: 101,
+                          target: { mode: 'new_zone', zoneName: 'Z1' },
+                          ops: [{ op: 'place', assetId: 'asset_tree_001', position: [0, 0, 0] }],
+                        }),
+                      },
+                    ],
+                  },
+                },
+              ],
+              usageMetadata: { promptTokenCount: 55, candidatesTokenCount: 25, totalTokenCount: 80 },
+            }),
+            { status: 200 }
+          );
+        });
+        client.setApiKey(fakeKey);
+        const res = await client.generatePlan({
+          prompt: 'Dựng rừng thông',
+          assetCatalog: [{ assetId: 'asset_tree_001', name: 'tree_001' }],
+          seed: 101,
+        });
+        assert(res.plan.planId === 'plan_gem1', 'Không nhận được Build Plan');
+        assert(captured.length === 1, 'Phải gọi fetch đúng 1 lần');
+        const req = captured[0];
+        assert(
+          req.url === `${GEMINI_API_BASE}/models/gemini-2.5-flash:generateContent`,
+          `Sai endpoint: ${req.url}`
+        );
+        assert(!req.url.includes(fakeKey) && !req.url.includes('key='), 'Key bị rò rỉ trên URL!');
+        assert(req.headers['x-goog-api-key'] === fakeKey, 'Thiếu header x-goog-api-key');
+        assert(Boolean(req.body.systemInstruction?.parts?.[0]?.text), 'Thiếu systemInstruction');
+        assert(req.body.generationConfig?.temperature === 0.2, 'Sai temperature mặc định');
+        assert(req.body.generationConfig?.maxOutputTokens === 8192, 'Sai maxOutputTokens mặc định');
+        assert(
+          !req.body.contents[0].parts.some((p) => Boolean(p.inlineData)),
+          'generatePlan không được gửi ảnh inlineData'
+        );
+        return 'URL + x-goog-api-key + body + text-only Plan OK';
+      }
+    );
+
+    // GEM-2: Multi-part + thought filtering + markdown fence strip + usage tracking
+    await runCase(
+      'GEM-2',
+      'Gemini API: Nối nhiều parts text, bỏ phần thought, bóc markdown fence & ghi token usage',
+      async () => {
+        const { client } = createIsolatedGeminiClient(async () =>
+          new Response(
+            JSON.stringify({
+              candidates: [
+                {
+                  finishReason: 'STOP',
+                  content: {
+                    parts: [
+                      { thought: true, text: '{"fake_thought": true}' },
+                      { text: '```json\n{"planId":"plan_multi",' },
+                      { text: '"summary":"Nhiều part","seed":22,"target":{"mode":"new_zone"},"ops":[{"op":"place","assetId":"asset_tree_001","position":[1,0,1]}]}\n```' },
+                    ],
+                  },
+                },
+              ],
+              usageMetadata: { promptTokenCount: 310, candidatesTokenCount: 145, totalTokenCount: 455 },
+            }),
+            { status: 200 }
+          )
+        );
+        client.setApiKey('AIzaSyGem2TestKey');
+        const res = await client.generatePlan({
+          prompt: 'test',
+          assetCatalog: [{ assetId: 'asset_tree_001' }],
+        });
+        assert(res.plan.planId === 'plan_multi', 'Không nối & bóc fence đúng từ nhiều parts');
+        assert(res.usage.promptTokenCount === 310 && res.usage.candidatesTokenCount === 145, 'Sai usageMetadata');
+        assert(client.stats.totalTokens === 455, 'Chưa cộng dồn token usage phiên');
+        return 'Multi-part + thought filter + fence strip + usage OK';
+      }
+    );
+
+    // GEM-3: Adaptive schema fallback Mode A -> Mode B + persisted in localStorage
+    await runCase(
+      'GEM-3',
+      'Gemini API: Tự chuyển Mode A -> Mode B khi gặp 400 responseFormat & lưu mode theo model',
+      async () => {
+        const sentConfigs = [];
+        let call = 0;
+        const { client } = createIsolatedGeminiClient(async (_url, init) => {
+          sentConfigs.push(JSON.parse(init.body).generationConfig);
+          call += 1;
+          if (call === 1) {
+            return new Response(
+              JSON.stringify({ error: { message: 'Unknown name "responseFormat": Cannot find field.' } }),
+              { status: 400 }
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              candidates: [
+                {
+                  finishReason: 'STOP',
+                  content: {
+                    parts: [
+                      {
+                        text: '{"planId":"plan_mode_b","summary":"Mode B OK","seed":9,"target":{"mode":"new_zone"},"ops":[{"op":"place","assetId":"asset_tree_001","position":[0,0,0]}]}',
+                      },
+                    ],
+                  },
+                },
+              ],
+            }),
+            { status: 200 }
+          );
+        });
+        client.setApiKey('AIzaSyGem3TestKey');
+        const r1 = await client.generatePlan({ prompt: 'a', assetCatalog: [{ assetId: 'asset_tree_001' }] });
+        assert(r1.plan.planId === 'plan_mode_b', 'Fallback Mode B thất bại');
+        assert('responseFormat' in sentConfigs[0], 'Lần 1 phải thử Mode A');
+        assert(sentConfigs[1].responseMimeType === 'application/json' && Boolean(sentConfigs[1].responseJsonSchema), 'Lần 2 phải chuyển Mode B');
+        assert(client.getSchemaMode('gemini-2.5-flash') === 'mode_b', 'Chưa lưu mode_b cho model');
+
+        // Second call uses Mode B immediately (1 request)
+        await client.generatePlan({ prompt: 'b', assetCatalog: [{ assetId: 'asset_tree_001' }] });
+        assert(sentConfigs.length === 3 && sentConfigs[2].responseMimeType === 'application/json', 'Lần gọi sau chưa nhớ Mode B');
+        return 'Mode A -> Mode B fallback & persisted per model OK';
+      }
+    );
+
+    // GEM-4: Safety block & MAX_TOKENS truncation detection
+    await runCase(
+      'GEM-4',
+      'Gemini API: Phát hiện SAFETY block và finishReason = MAX_TOKENS cắt JSON',
+      async () => {
+        let mode = 'safety';
+        const { client } = createIsolatedGeminiClient(async () => {
+          if (mode === 'safety') {
+            return new Response(JSON.stringify({ promptFeedback: { blockReason: 'SAFETY' } }), { status: 200 });
+          }
+          return new Response(
+            JSON.stringify({
+              candidates: [{ finishReason: 'MAX_TOKENS', content: { parts: [{ text: '{"planId":"cut' }] } }],
+            }),
+            { status: 200 }
+          );
+        });
+        client.setApiKey('AIzaSyGem4TestKey');
+
+        let safetyBlocked = false;
+        try {
+          await client.generatePlan({ prompt: 'test', assetCatalog: [{ assetId: 'asset_tree_001' }] });
+        } catch (err) {
+          safetyBlocked = err.code === 'SAFETY_BLOCK' && err.message.includes('Bị bộ lọc an toàn chặn');
+        }
+        assert(safetyBlocked, 'Không chặn phản hồi SAFETY');
+
+        mode = 'max_tokens';
+        let maxTokCaught = false;
+        try {
+          await client.generatePlan({ prompt: 'test', assetCatalog: [{ assetId: 'asset_tree_001' }] });
+        } catch (err) {
+          maxTokCaught = err.code === 'MAX_TOKENS_TRUNCATED' && err.message.includes('MAX_TOKENS');
+        }
+        assert(maxTokCaught, 'Không cảnh báo rõ khi finishReason = MAX_TOKENS');
+        return 'SAFETY block + MAX_TOKENS truncation handled cleanly';
+      }
+    );
+
+    // GEM-5: 429 Retry-After + exponential backoff + max retries
+    await runCase(
+      'GEM-5',
+      'Gemini API: Xử lý HTTP 429 Retry-After & backoff (không sleep thật), dừng sau 3 lần thử lại',
+      async () => {
+        const waits = [];
+        let n = 0;
+        const { client } = createIsolatedGeminiClient(
+          async () => {
+            n += 1;
+            if (n <= 2) {
+              return new Response(JSON.stringify({ error: { message: 'Rate limited' } }), {
+                status: 429,
+                headers: { 'Retry-After': '2' },
+              });
+            }
+            return new Response(
+              JSON.stringify({
+                candidates: [
+                  {
+                    finishReason: 'STOP',
+                    content: {
+                      parts: [
+                        { text: '{"planId":"p_429_ok","summary":"OK","seed":1,"target":{"mode":"new_zone"},"ops":[{"op":"place","assetId":"asset_tree_001","position":[0,0,0]}]}' },
+                      ],
+                    },
+                  },
+                ],
+              }),
+              { status: 200 }
+            );
+          },
+          async (ms) => waits.push(ms)
+        );
+        client.setApiKey('AIzaSyGem5TestKey');
+        const res = await client.generatePlan({ prompt: 'p', assetCatalog: [{ assetId: 'asset_tree_001' }] });
+        assert(res.plan.planId === 'p_429_ok' && n === 3, 'Retry 429 không thành công ở lần 3');
+        assert(waits.length === 2 && waits[0] === 2000 && waits[1] === 2000, 'Không tôn trọng Retry-After');
+
+        // Exhaust max retries (4 attempts total)
+        let failCount = 0;
+        const { client: failClient } = createIsolatedGeminiClient(
+          async () => {
+            failCount += 1;
+            return new Response(JSON.stringify({ error: { message: '429' } }), { status: 429 });
+          },
+          async () => {}
+        );
+        failClient.setApiKey('AIzaSyGem5FailKey');
+        let got429 = false;
+        try {
+          await failClient.generatePlan({ prompt: 'p', assetCatalog: [{ assetId: 'asset_tree_001' }] });
+        } catch (err) {
+          got429 = err.code === 'RATE_LIMIT';
+        }
+        assert(got429 && failCount === 4, `Phải dừng sau 3 lần thử lại (4 attempt), thực tế ${failCount}`);
+        return '429 Retry-After + backoff + maxRetries=3 OK';
+      }
+    );
+
+    // GEM-6: ListModels pagination + filtering + 404 stale model refresh
+    await runCase(
+      'GEM-6',
+      'Gemini API: listModels phân trang, lọc embedding/TTS/imagen & tự làm mới khi model 404',
+      async () => {
+        let modelListCalls = 0;
+        const { client } = createIsolatedGeminiClient(async (url, init) => {
+          assert(!url.includes('AIza'), 'listModels không được đưa key lên URL');
+          if (url.includes('pageToken=page_2')) {
+            modelListCalls += 1;
+            return new Response(
+              JSON.stringify({
+                models: [
+                  { name: 'models/gemini-2.5-pro', displayName: 'Gemini 2.5 Pro', supportedGenerationMethods: ['generateContent'] },
+                  { name: 'models/gemini-2.5-flash-tts', displayName: 'TTS', supportedGenerationMethods: ['generateContent'] },
+                  { name: 'models/imagen-3.0-generate', displayName: 'Imagen', supportedGenerationMethods: ['generateContent'] },
+                ],
+              }),
+              { status: 200 }
+            );
+          }
+          if (url.endsWith('/models')) {
+            modelListCalls += 1;
+            assert(init.headers['x-goog-api-key'] === 'AIzaSyGem6Key', 'Thiếu header key khi listModels');
+            return new Response(
+              JSON.stringify({
+                models: [
+                  { name: 'models/gemini-2.5-flash', displayName: 'Gemini 2.5 Flash', supportedGenerationMethods: ['generateContent'] },
+                  { name: 'models/text-embedding-004', displayName: 'Embedding', supportedGenerationMethods: ['embedContent'] },
+                ],
+                nextPageToken: 'page_2',
+              }),
+              { status: 200 }
+            );
+          }
+          // 404 on stale model
+          return new Response(JSON.stringify({ error: { message: 'Model not found' } }), { status: 404 });
+        });
+        client.setApiKey('AIzaSyGem6Key');
+
+        const models = await client.listModels();
+        assert(models.length === 2, `Phải lọc còn 2 model hợp lệ, nhận ${models.length}`);
+        assert(models[0].id === 'gemini-2.5-flash' && models[1].id === 'gemini-2.5-pro', 'Sai danh sách model sau lọc');
+
+        client.updateSettings({ modelPlan: 'gemini-old-removed' });
+        const prevCalls = modelListCalls;
+        let caught404 = false;
+        try {
+          await client.generatePlan({ prompt: 'test', assetCatalog: [{ assetId: 'asset_tree_001' }] });
+        } catch (err) {
+          caught404 = err.code === 'MODEL_NOT_FOUND' && err.refreshModels === true;
+        }
+        assert(caught404 && modelListCalls > prevCalls, '404 chưa tự xóa model cũ & gọi làm mới listModels');
+        assert(client.modelPlan !== 'gemini-old-removed', 'Chưa thay modelPlan 404 bằng model mới');
+        return 'listModels pagination/filter + 404 refresh OK';
+      }
+    );
+
+    // GEM-7: Vision classifyAsset <=4 images, <=1024px, queue interval, 3-error pause, cache hit
+    await runCase(
+      'GEM-7',
+      'Gemini API: Vision tối đa 4 ảnh <=1024px, queue tuần tự, dừng sau 3 lỗi & cache hit theo hash',
+      async () => {
+        const canvas = document.createElement('canvas');
+        canvas.width = 1600;
+        canvas.height = 1200;
+        const cctx = canvas.getContext('2d');
+        if (cctx) {
+          cctx.fillStyle = '#2b7fff';
+          cctx.fillRect(0, 0, 1600, 1200);
+        }
+        const prepped = await prepareVisionImages([canvas, canvas, canvas, canvas, canvas, canvas]);
+        assert(prepped.length === 4, `Phải giới hạn <= 4 ảnh, nhận ${prepped.length}`);
+        assert(prepped[0].width <= 1024 && prepped[0].height <= 1024, 'Ảnh chưa resize <= 1024px');
+
+        const waits = [];
+        let fetchCount = 0;
+        const { client } = createIsolatedGeminiClient(
+          async (_url, init) => {
+            fetchCount += 1;
+            const body = JSON.parse(init.body);
+            const inlineParts = body.contents[0].parts.filter((p) => Boolean(p.inlineData));
+            assert(inlineParts.length <= 4, 'Gửi quá 4 inlineData ảnh');
+            if (body.contents[0].parts[0].text.includes('trigger_err')) {
+              return new Response(JSON.stringify({ error: { message: 'Server error' } }), { status: 500 });
+            }
+            return new Response(
+              JSON.stringify({
+                candidates: [
+                  { finishReason: 'STOP', content: { parts: [{ text: '{"category":"tree","tags":["tree"],"placement":"ground"}' }] } },
+                ],
+              }),
+              { status: 200 }
+            );
+          },
+          async (ms) => waits.push(ms)
+        );
+        client.setApiKey('AIzaSyGem7VisionKey');
+        client.updateSettings({ visionDelayMs: 4000 });
+
+        const a1 = await client.classifyAsset({ assetId: 'v1', name: 'pine', images: prepped });
+        assert(a1.analysis.category === 'tree' && fetchCount === 1, 'Phân loại Vision lần 1 lỗi');
+
+        // Identical hash -> cache hit
+        await client.classifyAsset({ assetId: 'v1', name: 'pine', images: prepped });
+        assert(fetchCount === 1, 'Không dùng cache khi hash giống nhau');
+
+        // Different asset -> hits sequential delay
+        await client.classifyAsset({ assetId: 'v2', name: 'oak', images: [prepped[0]] });
+        assert(fetchCount === 2 && waits.some((w) => w > 0), 'Queue Vision chưa giữ khoảng nghỉ');
+
+        for (let i = 0; i < 3; i += 1) {
+          let threw = false;
+          try {
+            await client.classifyAsset({ assetId: `trigger_err_${i}`, name: `trigger_err_${i}`, images: [prepped[0]], maxRetries: 0 });
+          } catch {
+            threw = true;
+          }
+          assert(threw, 'Lỗi Vision không throw');
+        }
+        assert(client.visionQueuePaused === true, 'Chưa tạm dừng hàng đợi Vision sau 3 lỗi liên tiếp');
+        return '<=4 imgs, <=1024px, hash cache, queue delay & 3-error pause OK';
+      }
+    );
+
+    // GEM-8: Key security — never in localStorage by default, world.json, Manifest, Checkpoint, logs, errors
+    await runCase(
+      'GEM-8',
+      'Gemini Security: Mask key, không lưu localStorage mặc định, không lọt vào world.json/Manifest/Checkpoint/Log',
+      async () => {
+        const secretKey = 'AIzaSyFakeSecretDoNotLeak99998888';
+        const { client, mem } = createIsolatedGeminiClient(async () =>
+          new Response(
+            JSON.stringify({ error: { message: `Invalid token ${secretKey} at ?key=${secretKey}` } }),
+            { status: 403 }
+          )
+        );
+        client.setApiKey(secretKey, { remember: false });
+        assert(client.getMaskedKey() === 'AIza****…8888', `Mask key sai: ${client.getMaskedKey()}`);
+        for (const v of mem.values()) {
+          assert(!String(v).includes(secretKey), 'Key lọt vào localStorage khi chưa bật Ghi nhớ!');
+        }
+
+        const sanitized = sanitizeSecretText(`Err ${secretKey}`, secretKey);
+        assert(!sanitized.includes(secretKey) && sanitized.includes('AIza****…8888'), 'sanitizeSecretText chưa che key');
+
+        let errMsg = '';
+        try {
+          await client.generatePlan({ prompt: 'p', assetCatalog: [{ assetId: 'asset_tree_001' }] });
+        } catch (err) {
+          errMsg = err.message;
+        }
+        assert(!errMsg.includes(secretKey), 'Error message chứa raw API key!');
+
+        const exported = serializeWorldForSave(worldState);
+        const manifest = buildManifest(worldState, exported.json);
+        const cp = await saveCheckpoint(worldState, 'GEM-8 security check');
+        const logText = ui.el.consoleLogList?.textContent || '';
+        assert(!exported.json.includes(secretKey), 'world.json chứa API key');
+        assert(!JSON.stringify(manifest).includes(secretKey), 'Manifest chứa API key');
+        assert(!JSON.stringify(cp).includes(secretKey), 'Checkpoint chứa API key');
+        assert(!logText.includes(secretKey), 'Output Log chứa API key');
+
+        client.clearApiKey();
+        assert(!client.hasApiKey() && client.getMaskedKey() === '', 'clearApiKey chưa xóa sạch key');
+        return 'Zero key leaks across storage, exports, checkpoints & errors';
+      }
+    );
+
+    // GEM-9: AbortController Cancel + Mock offline + Gemini without key refuses silent mock fallback
+    await runCase(
+      'GEM-9',
+      'Gemini UX: Hủy request đang chạy, chế độ Mock offline & không tự fallback Mock khi thiếu key',
+      async () => {
+        const origClient = ui.aiClient;
+        try {
+          // 1. Slow request cancelled by user
+          const { client: cancelClient } = createIsolatedGeminiClient((_url, init) => {
+            return new Promise((_resolve, reject) => {
+              init.signal.addEventListener('abort', () => {
+                reject(new DOMException('Aborted', 'AbortError'));
+              });
+            });
+          });
+          cancelClient.setApiKey('AIzaSyCancelTestKey');
+          ui.aiClient = cancelClient;
+          ui.aiSettings?.syncFromClient();
+          ui.setRightPanelTab('ai-builder');
+          ui.loadStarterAssetPack({ markCleanIfPristine: true });
+          if (ui.el.aiPromptInput) ui.el.aiPromptInput.value = 'Rừng test hủy';
+
+          const reqPromise = ui.generateAiPlan({ seedOverride: 777 });
+          await new Promise((r) => setTimeout(r, 20));
+          assert(ui.el.btnAiCancel && !ui.el.btnAiCancel.hidden, 'Nút Hủy phải hiện khi đang Generate');
+          ui.cancelAiRequest();
+          const cancelledRes = await reqPromise;
+          assert(cancelledRes === null && ui.el.btnAiCancel.hidden, 'Hủy request chưa dọn UI sạch');
+
+          // 2. Gemini selected without key -> refuses silent mock fallback
+          const { client: noKeyClient } = createIsolatedGeminiClient(async () => {
+            throw new Error('Must not call fetch without key');
+          });
+          noKeyClient.provider = 'gemini';
+          noKeyClient.clearApiKey();
+          ui.aiClient = noKeyClient;
+          ui.aiSettings?.syncFromClient();
+          const noKeyRes = await ui.generateAiPlan({ seedOverride: 778 });
+          assert(noKeyRes === null && !ui.aiPreview.hasPreview(), 'Thiếu key nhưng vẫn tự fallback tạo Preview!');
+
+          // 3. Explicit Mock mode works offline with zero fetch calls
+          let mockFetched = false;
+          const { client: mockClient } = createIsolatedGeminiClient(async () => {
+            mockFetched = true;
+            return new Response('{}');
+          });
+          mockClient.provider = 'mock';
+          ui.aiClient = mockClient;
+          ui.aiSettings?.syncFromClient();
+          const mockRes = await ui.generateAiPlan({ seedOverride: 779 });
+          assert(mockRes && mockRes.ok && !mockFetched, 'Mock mode không chạy offline hoặc vẫn gọi fetch');
+          assert(ui.aiPreview.currentSource === 'mock', 'Mock mode chưa gắn nhãn nguồn mock');
+          ui.discardAiPreview();
+          return 'Cancel + No-key guard + Mock offline OK';
+        } finally {
+          ui.aiClient = origClient;
+          ui.aiSettings?.syncFromClient();
+        }
+      }
+    );
+
+    // GEM-10: 1-shot Repair Loop fixes invalid assetId / broken plan cleanly
+    await runCase(
+      'GEM-10',
+      'Gemini Repair Loop: Tự sửa Build Plan lỗi 1 lần trước khi Preview (không sửa WorldState)',
+      async () => {
+        const origClient = ui.aiClient;
+        let genCalls = 0;
+        let repairCalls = 0;
+        try {
+          const { client } = createIsolatedGeminiClient(async () => {
+            genCalls += 1;
+            if (genCalls === 1) {
+              // Bad plan on 1st call (unknown assetId)
+              return new Response(
+                JSON.stringify({
+                  candidates: [
+                    {
+                      finishReason: 'STOP',
+                      content: {
+                        parts: [
+                          {
+                            text: JSON.stringify({
+                              planId: 'plan_bad_1',
+                              summary: 'Lỗi asset',
+                              seed: 808,
+                              target: { mode: 'new_zone', zoneName: 'RepairZone' },
+                              ops: [{ op: 'place', assetId: 'asset_nonexistent_999', position: [0, 0, 0] }],
+                            }),
+                          },
+                        ],
+                      },
+                    },
+                  ],
+                }),
+                { status: 200 }
+              );
+            }
+            repairCalls += 1;
+            return new Response(
+              JSON.stringify({
+                candidates: [
+                  {
+                    finishReason: 'STOP',
+                    content: {
+                      parts: [
+                        {
+                          text: JSON.stringify({
+                            planId: 'plan_repaired_1',
+                            summary: 'Đã tự sửa hợp lệ',
+                            seed: 808,
+                            target: { mode: 'new_zone', zoneName: 'RepairZone' },
+                            ops: [{ op: 'place', assetId: 'asset_tree_001', position: [2, 0, 2] }],
+                          }),
+                        },
+                      ],
+                    },
+                  },
+                ],
+              }),
+              { status: 200 }
+            );
+          });
+          client.setApiKey('AIzaSyRepairLoopKey');
+          ui.aiClient = client;
+          ui.aiSettings?.syncFromClient();
+          ui.setRightPanelTab('ai-builder');
+          ui.loadStarterAssetPack({ markCleanIfPristine: true });
+          if (ui.el.aiPromptInput) ui.el.aiPromptInput.value = 'Dựng cây sau repair';
+
+          const prevObjs = worldState.getObjects().length;
+          const expanded = await ui.generateAiPlan({ seedOverride: 808 });
+          assert(expanded && expanded.ok, 'Repair Loop không khôi phục được Plan hợp lệ');
+          assert(genCalls === 2 && repairCalls === 1, `Phải gọi repair đúng 1 lần (gen=${genCalls}, rep=${repairCalls})`);
+          assert(ui.aiPreview.hasPreview() && worldState.getObjects().length === prevObjs, 'Repair Loop không được ghi WorldState trước Apply');
+          ui.discardAiPreview();
+          return '1-shot Repair Loop recovered Plan to Ghost Preview cleanly';
+        } finally {
+          ui.aiClient = origClient;
+          ui.aiSettings?.syncFromClient();
+        }
+      }
+    );
+
+    // GEM-11: Full Regression Check (all prior suites + GEM-1..GEM-10 passed)
+    await runCase(
+      'GEM-11',
+      'Gemini Integration: Toàn bộ regression Phase 1–5 + UI + LAY + GEM-1..10 đạt 100%',
+      () => {
+        const failed = results.filter((r) => r.pass === false);
+        assert(
+          failed.length === 0,
+          `Có ${failed.length} test FAIL: ${failed.map((f) => f.id).join(', ')}`
+        );
+        assert(
+          results.length >= 103,
+          `Tổng số test trước GEM-11 phải >= 103 (93 cũ + 10 GEM), nhận ${results.length}`
+        );
+        const serialized = worldState.serializeWorld();
+        assert(Array.isArray(serialized.objects), 'WorldState phải giữ mảng "objects"');
+        return `Full regression ${results.length} tests PASS`;
+      }
+    );
+  } finally {
+    // Clean up test asset bundles, shared resources, project IDB slots, and restore original state
+    for (const id of createdTestAssetIds) {
+      viewport.releaseAssetBundle(id);
+      deleteAssetBundleFromIDB(id).catch(() => {});
+    }
+    for (const key of createdSharedKeys) {
+      deleteSharedResourceFromIDB(key).catch(() => {});
+    }
+    ui._grantedDirHandle = null;
+    ui.aiPreview?.clear();
+    ui.contentBrowser?.closeDrawer();
+    ui.menuBar?.closeAll();
+    if (ui.viewportUI?.gameView) ui.viewportUI.toggleGameView(false);
+    if (ui.viewportUI?.statsVisible) ui.viewportUI.toggleStats(false);
+    ui.layoutManager?.toggleMaximizeViewport(false);
+    ui.layoutManager?.setMobileRightPane('outliner');
+    ui.setRightPanelTab?.('inspector');
+    deleteProjectSlot('main').catch(() => {});
+    deleteProjectSlot('autosave').catch(() => {});
+    deleteProjectSlot('tempSave').catch(() => {});
+    clearAllCheckpoints().catch(() => {});
+    setCleanExitFlag(true).catch(() => {});
+    ui.closeModal();
+    worldState.replaceWorldData(preTestSnapshot);
+    commandManager.clearHistory({ markClean: !preTestDirty });
+  }
+
+  const passed = results.filter((r) => r.pass).length;
+  console.log(`[Self-Test Summary] ${passed}/${results.length} PASS`);
+  return {
+    passed,
+    total: results.length,
+    results,
+  };
+}

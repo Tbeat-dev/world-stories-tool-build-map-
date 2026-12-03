@@ -1,0 +1,3414 @@
+/**
+ * Command Pattern & Undo/Redo Manager (Phase 2)
+ * Maximum 50 undo steps. Stores lightweight data snapshots only.
+ * Includes Phase 2 commands: Zone CRUD, Group/Ungroup, Multi-select batch transform,
+ * Array Placement, Copy/Paste, Duplicate Zone, Change Zone.
+ */
+
+import {
+  createDefaultCollision,
+  createDefaultTransform,
+  deepClone,
+} from './state.js';
+import { validateTransform, validateWorld, validateZoneBounds } from './validation.js';
+
+export const MAX_UNDO_STEPS = 50;
+
+/**
+ * Transaction runner (Phase 3):
+ * Snapshots WorldState before multi-entity operations.
+ * Rolls back completely if any error occurs or post-validation fails, leaving zero orphans.
+ */
+export function runWorldTransaction(worldState, fn) {
+  const preSnapshot = worldState.serializeWorld();
+  const preActiveZoneId = worldState.getActiveZoneId();
+  const preSelection = worldState.getSelection();
+  try {
+    const result = fn();
+    const check = validateWorld(worldState.serializeWorld());
+    if (!check.valid) {
+      throw new Error(`Vi phạm toàn vẹn dữ liệu: ${check.errors.join('; ')}`);
+    }
+    return result;
+  } catch (err) {
+    worldState.replaceWorldData(preSnapshot, {
+      activeZoneId: preActiveZoneId,
+      selection: preSelection,
+      reason: 'transaction-rollback',
+    });
+    throw err;
+  }
+}
+
+// ---- Pure 4x4 TRS Matrix Math (no Three.js import needed, Node-compatible) ----
+const DEG2RAD = Math.PI / 180;
+const RAD2DEG = 180 / Math.PI;
+
+function round4(n) {
+  return Math.round(n * 10000) / 10000;
+}
+
+function eulerDegToQuat(rx, ry, rz) {
+  const x = rx * DEG2RAD * 0.5;
+  const y = ry * DEG2RAD * 0.5;
+  const z = rz * DEG2RAD * 0.5;
+  const c1 = Math.cos(x);
+  const c2 = Math.cos(y);
+  const c3 = Math.cos(z);
+  const s1 = Math.sin(x);
+  const s2 = Math.sin(y);
+  const s3 = Math.sin(z);
+  return [
+    s1 * c2 * c3 + c1 * s2 * s3,
+    c1 * s2 * c3 - s1 * c2 * s3,
+    c1 * c2 * s3 + s1 * s2 * c3,
+    c1 * c2 * c3 - s1 * s2 * s3,
+  ];
+}
+
+function composeTRS(tf) {
+  const [px, py, pz] = tf.position;
+  const [qx, qy, qz, qw] = eulerDegToQuat(...tf.rotation);
+  const [sx, sy, sz] = tf.scale;
+
+  const x2 = qx + qx;
+  const y2 = qy + qy;
+  const z2 = qz + qz;
+  const xx = qx * x2;
+  const xy = qx * y2;
+  const xz = qx * z2;
+  const yy = qy * y2;
+  const yz = qy * z2;
+  const zz = qz * z2;
+  const wx = qw * x2;
+  const wy = qw * y2;
+  const wz = qw * z2;
+
+  return [
+    (1 - (yy + zz)) * sx, (xy + wz) * sx, (xz - wy) * sx, 0,
+    (xy - wz) * sy, (1 - (xx + zz)) * sy, (yz + wx) * sy, 0,
+    (xz + wy) * sz, (yz - wx) * sz, (1 - (xx + yy)) * sz, 0,
+    px, py, pz, 1,
+  ];
+}
+
+function mulMat4(a, b) {
+  const out = new Array(16);
+  for (let col = 0; col < 4; col += 1) {
+    const b0 = b[col * 4];
+    const b1 = b[col * 4 + 1];
+    const b2 = b[col * 4 + 2];
+    const b3 = b[col * 4 + 3];
+    out[col * 4] = a[0] * b0 + a[4] * b1 + a[8] * b2 + a[12] * b3;
+    out[col * 4 + 1] = a[1] * b0 + a[5] * b1 + a[9] * b2 + a[13] * b3;
+    out[col * 4 + 2] = a[2] * b0 + a[6] * b1 + a[10] * b2 + a[14] * b3;
+    out[col * 4 + 3] = a[3] * b0 + a[7] * b1 + a[11] * b2 + a[15] * b3;
+  }
+  return out;
+}
+
+function invMat4(m) {
+  const n11 = m[0], n21 = m[1], n31 = m[2], n41 = m[3];
+  const n12 = m[4], n22 = m[5], n32 = m[6], n42 = m[7];
+  const n13 = m[8], n23 = m[9], n33 = m[10], n43 = m[11];
+  const n14 = m[12], n24 = m[13], n34 = m[14], n44 = m[15];
+
+  const t11 = n23 * n34 * n42 - n24 * n33 * n42 + n24 * n32 * n43 - n22 * n34 * n43 - n23 * n32 * n44 + n22 * n33 * n44;
+  const t12 = n14 * n33 * n42 - n13 * n34 * n42 - n14 * n32 * n43 + n12 * n34 * n43 + n13 * n32 * n44 - n12 * n33 * n44;
+  const t13 = n13 * n24 * n42 - n14 * n23 * n42 + n14 * n22 * n43 - n12 * n24 * n43 - n13 * n22 * n44 + n12 * n23 * n44;
+  const t14 = n14 * n23 * n32 - n13 * n24 * n32 - n14 * n22 * n33 + n12 * n24 * n33 + n13 * n22 * n34 - n12 * n23 * n34;
+
+  const det = n11 * t11 + n21 * t12 + n31 * t13 + n41 * t14;
+  if (Math.abs(det) < 1e-12) {
+    return [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+  }
+  const idet = 1 / det;
+  return [
+    t11 * idet,
+    (n24 * n33 * n41 - n23 * n34 * n41 - n24 * n31 * n43 + n21 * n34 * n43 + n23 * n31 * n44 - n21 * n33 * n44) * idet,
+    (n22 * n34 * n41 - n24 * n32 * n41 + n24 * n31 * n42 - n21 * n34 * n42 - n22 * n31 * n44 + n21 * n32 * n44) * idet,
+    (n23 * n32 * n41 - n22 * n33 * n41 - n23 * n31 * n42 + n21 * n33 * n42 + n22 * n31 * n43 - n21 * n32 * n43) * idet,
+
+    t12 * idet,
+    (n13 * n34 * n41 - n14 * n33 * n41 + n14 * n31 * n43 - n11 * n34 * n43 - n13 * n31 * n44 + n11 * n33 * n44) * idet,
+    (n14 * n32 * n41 - n12 * n34 * n41 - n14 * n31 * n42 + n11 * n34 * n42 + n12 * n31 * n44 - n11 * n32 * n44) * idet,
+    (n12 * n33 * n41 - n13 * n32 * n41 + n13 * n31 * n42 - n11 * n33 * n42 - n12 * n31 * n43 + n11 * n32 * n43) * idet,
+
+    t13 * idet,
+    (n14 * n23 * n41 - n13 * n24 * n41 - n14 * n21 * n43 + n11 * n24 * n43 + n13 * n21 * n44 - n11 * n23 * n44) * idet,
+    (n12 * n24 * n41 - n14 * n22 * n41 + n14 * n21 * n42 - n11 * n24 * n42 - n12 * n21 * n44 + n11 * n22 * n44) * idet,
+    (n13 * n22 * n41 - n12 * n23 * n41 - n13 * n21 * n42 + n11 * n23 * n42 + n12 * n21 * n43 - n11 * n22 * n43) * idet,
+
+    t14 * idet,
+    (n13 * n24 * n31 - n14 * n23 * n31 + n14 * n21 * n33 - n11 * n24 * n33 - n13 * n21 * n34 + n11 * n23 * n34) * idet,
+    (n14 * n22 * n31 - n12 * n24 * n31 - n14 * n21 * n32 + n11 * n24 * n32 + n12 * n21 * n34 - n11 * n22 * n34) * idet,
+    (n12 * n23 * n31 - n13 * n22 * n31 + n13 * n21 * n32 - n11 * n23 * n32 - n12 * n21 * n33 + n11 * n22 * n33) * idet,
+  ];
+}
+
+function decomposeTRS(m) {
+  const sx = Math.hypot(m[0], m[1], m[2]) || 1;
+  const sy = Math.hypot(m[4], m[5], m[6]) || 1;
+  const sz = Math.hypot(m[8], m[9], m[10]) || 1;
+
+  const r11 = m[0] / sx, r21 = m[1] / sx, r31 = m[2] / sx;
+  const r12 = m[4] / sy, r22 = m[5] / sy, r32 = m[6] / sy;
+  const r13 = m[8] / sz, r23 = m[9] / sz, r33 = m[10] / sz;
+
+  const ry = Math.asin(Math.max(-1, Math.min(1, r13)));
+  let rx, rz;
+  if (Math.abs(r13) < 0.9999999) {
+    rx = Math.atan2(-r23, r33);
+    rz = Math.atan2(-r12, r11);
+  } else {
+    rx = Math.atan2(r32, r22);
+    rz = 0;
+  }
+
+  return {
+    position: [round4(m[12]), round4(m[13]), round4(m[14])],
+    rotation: [round4(rx * RAD2DEG), round4(ry * RAD2DEG), round4(rz * RAD2DEG)],
+    scale: [
+      Math.max(0.0001, round4(sx)),
+      Math.max(0.0001, round4(sy)),
+      Math.max(0.0001, round4(sz)),
+    ],
+  };
+}
+
+export function getWorldMatrixForObject(worldState, objectId) {
+  const chain = [];
+  let cur = worldState.getObject(objectId);
+  const seen = new Set();
+  while (cur && !seen.has(cur.objectId)) {
+    seen.add(cur.objectId);
+    chain.unshift(cur);
+    cur = cur.parentId ? worldState.getObject(cur.parentId) : null;
+  }
+  let mat = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+  for (const node of chain) {
+    mat = mulMat4(mat, composeTRS(node.transform));
+  }
+  return mat;
+}
+
+export function getWorldPositionForObject(worldState, objectId) {
+  const m = getWorldMatrixForObject(worldState, objectId);
+  return [round4(m[12]), round4(m[13]), round4(m[14])];
+}
+
+export class CommandManager {
+  constructor(worldState) {
+    this.worldState = worldState;
+    this.undoStack = [];
+    this.redoStack = [];
+    this._nextNodeId = 1;
+    this._currentNodeId = 0;
+    this._savedNodeId = 0;
+    this._listeners = new Set();
+  }
+
+  subscribe(listener) {
+    this._listeners.add(listener);
+    return () => this._listeners.delete(listener);
+  }
+
+  _notify() {
+    const status = this.getStatus();
+    for (const listener of this._listeners) {
+      try {
+        listener(status);
+      } catch (err) {
+        console.error('[CommandManager listener error]', err);
+      }
+    }
+    this.worldState.emit('history:changed', status);
+  }
+
+  get isDirty() {
+    return this._currentNodeId !== this._savedNodeId;
+  }
+
+  canUndo() {
+    return this.undoStack.length > 0;
+  }
+
+  canRedo() {
+    return this.redoStack.length > 0;
+  }
+
+  getStatus() {
+    return {
+      canUndo: this.canUndo(),
+      canRedo: this.canRedo(),
+      undoCount: this.undoStack.length,
+      redoCount: this.redoStack.length,
+      isDirty: this.isDirty,
+    };
+  }
+
+  markSaved() {
+    this._savedNodeId = this._currentNodeId;
+    this._notify();
+  }
+
+  clearHistory({ markClean = true } = {}) {
+    this.undoStack = [];
+    this.redoStack = [];
+    this._currentNodeId = 0;
+    this._nextNodeId = 1;
+    this._savedNodeId = markClean ? 0 : -1;
+    this._notify();
+  }
+
+  execute(command) {
+    const result = command.execute(this.worldState);
+    command._prevNodeId = this._currentNodeId;
+    command._nextNodeId = this._nextNodeId++;
+    this._currentNodeId = command._nextNodeId;
+
+    this.undoStack.push(command);
+    if (this.undoStack.length > MAX_UNDO_STEPS) {
+      this.undoStack.shift();
+    }
+    this.redoStack = [];
+    this._notify();
+    return result;
+  }
+
+  undo() {
+    if (!this.canUndo()) return false;
+    const command = this.undoStack.pop();
+    command.undo(this.worldState);
+    this._currentNodeId = command._prevNodeId;
+    this.redoStack.push(command);
+    this._notify();
+    return true;
+  }
+
+  redo() {
+    if (!this.canRedo()) return false;
+    const command = this.redoStack.pop();
+    command.execute(this.worldState);
+    this._currentNodeId = command._nextNodeId;
+    this.undoStack.push(command);
+    this._notify();
+    return true;
+  }
+}
+
+function isContainerType(type) {
+  return type === 'group' || type === 'building';
+}
+
+export function computeCollisionBoxSize(baseSize, rotationDeg, scale) {
+  const bx = Math.abs((baseSize?.[0] ?? 1) * (scale?.[0] ?? 1));
+  const by = Math.abs((baseSize?.[1] ?? 1) * (scale?.[1] ?? 1));
+  const bz = Math.abs((baseSize?.[2] ?? 1) * (scale?.[2] ?? 1));
+  const m = composeTRS({
+    position: [0, 0, 0],
+    rotation: rotationDeg || [0, 0, 0],
+    scale: [1, 1, 1],
+  });
+  const sx = Math.abs(m[0]) * bx + Math.abs(m[4]) * by + Math.abs(m[8]) * bz;
+  const sy = Math.abs(m[1]) * bx + Math.abs(m[5]) * by + Math.abs(m[9]) * bz;
+  const sz = Math.abs(m[2]) * bx + Math.abs(m[6]) * by + Math.abs(m[10]) * bz;
+  return [round4(sx), round4(sy), round4(sz)];
+}
+
+export class CreateObjectCommand {
+  constructor({
+    assetId = null,
+    parentId = null,
+    zoneId = null,
+    transform = null,
+    name = null,
+    type = 'object',
+    materialRef = null,
+    collision = null,
+    metadata = null,
+  } = {}) {
+    const resolvedType =
+      type === 'building' ? 'building' : type === 'group' ? 'group' : 'object';
+    this.label =
+      resolvedType === 'building'
+        ? 'Create Building'
+        : resolvedType === 'group'
+        ? 'Create Group'
+        : 'Create Object';
+    this.type = resolvedType;
+    this.assetId = isContainerType(resolvedType) ? null : assetId;
+    this.parentId = parentId ?? null;
+    this.zoneId = zoneId ?? null;
+    this.transform = transform ? deepClone(transform) : createDefaultTransform();
+    this.name = name;
+    this.materialRef = isContainerType(resolvedType) ? null : materialRef ?? null;
+    this.collision = collision ? deepClone(collision) : null;
+    this.metadata = metadata ? deepClone(metadata) : {};
+    this._snapshot = null;
+    this._prevSelection = null;
+  }
+
+  execute(worldState) {
+    if (this.type === 'object' && !worldState.hasAsset(this.assetId)) {
+      throw new Error(`Không thể tạo Object: Asset "${this.assetId}" không tồn tại.`);
+    }
+    if (this.materialRef && !worldState.hasMaterial(this.materialRef)) {
+      throw new Error(`Material "${this.materialRef}" không tồn tại.`);
+    }
+
+    let resolvedZoneId = this.zoneId || worldState.getActiveZoneId();
+    if (this.parentId !== null) {
+      const parentObj = worldState.getObject(this.parentId);
+      if (!parentObj) {
+        throw new Error(`Không thể tạo Object: Parent "${this.parentId}" không tồn tại.`);
+      }
+      if (this.zoneId && this.zoneId !== parentObj.zoneId) {
+        throw new Error('Parent và Child phải thuộc cùng một Zone.');
+      }
+      resolvedZoneId = parentObj.zoneId;
+    }
+
+    if (!worldState.hasZone(resolvedZoneId)) {
+      throw new Error(`Zone "${resolvedZoneId}" không tồn tại.`);
+    }
+
+    const tfErrors = validateTransform(this.transform, 'CreateObject');
+    if (tfErrors.length > 0) {
+      throw new Error(tfErrors.join(' '));
+    }
+
+    if (!this._snapshot) {
+      const objectId = worldState.generateObjectId();
+      const name =
+        typeof this.name === 'string' && this.name.trim() !== ''
+          ? this.name.trim()
+          : this.type === 'building'
+          ? worldState.generateBuildingName()
+          : this.type === 'group'
+          ? worldState.generateGroupName()
+          : worldState.generateObjectName();
+      const baseSize = this.metadata?._baseCollisionSize || [1, 1, 1];
+      const collision =
+        this.collision ??
+        (isContainerType(this.type)
+          ? { type: 'none', size: [0, 0, 0] }
+          : createDefaultCollision(
+              computeCollisionBoxSize(
+                baseSize,
+                this.transform.rotation,
+                this.transform.scale
+              )
+            ));
+      const meta = deepClone(this.metadata || {});
+      if (this.type === 'building') {
+        if (meta.floors === undefined) meta.floors = 1;
+        if (meta.tag === undefined) meta.tag = 'Building';
+      }
+      this._snapshot = {
+        objectId,
+        type: this.type,
+        name,
+        assetId: this.assetId,
+        zoneId: resolvedZoneId,
+        parentId: this.parentId,
+        materialRef: this.materialRef,
+        prefabRef: null,
+        collision,
+        transform: deepClone(this.transform),
+        visible: true,
+        metadata: meta,
+      };
+    }
+
+    this._prevSelection = worldState.getSelection();
+    worldState._insertObject(this._snapshot);
+    worldState.emit('world:changed', {
+      reason: 'create',
+      objectIds: [this._snapshot.objectId],
+    });
+    worldState.setSelection([this._snapshot.objectId]);
+    return deepClone(this._snapshot);
+  }
+
+  undo(worldState) {
+    if (!this._snapshot) return;
+    worldState._removeObjectsByIds(new Set([this._snapshot.objectId]));
+    worldState.emit('world:changed', {
+      reason: 'undo-create',
+      objectIds: [this._snapshot.objectId],
+    });
+    worldState.setSelection(this._prevSelection || []);
+  }
+}
+
+export class UpdateObjectCommand {
+  constructor({ objectId, patch }) {
+    this.label = 'Update Object';
+    this.objectId = objectId;
+    this.after = deepClone(patch);
+    this.before = null;
+  }
+
+  execute(worldState) {
+    const current = worldState.getObject(this.objectId);
+    if (!current) {
+      throw new Error(`Object "${this.objectId}" không tồn tại.`);
+    }
+
+    if (this.after.name !== undefined) {
+      if (typeof this.after.name !== 'string' || this.after.name.trim() === '') {
+        throw new Error('Tên Object không được để trống.');
+      }
+      this.after.name = this.after.name.trim();
+    }
+
+    if (this.after.transform !== undefined) {
+      const mergedTransform = {
+        position: this.after.transform.position ?? current.transform.position,
+        rotation: this.after.transform.rotation ?? current.transform.rotation,
+        scale: this.after.transform.scale ?? current.transform.scale,
+      };
+      const errors = validateTransform(mergedTransform, `Object "${this.objectId}"`);
+      if (errors.length > 0) {
+        throw new Error(errors.join(' '));
+      }
+      this.after.transform = deepClone(mergedTransform);
+
+      if (
+        this.after.collision === undefined &&
+        current.collision?.type === 'box' &&
+        !isContainerType(current.type)
+      ) {
+        const baseSize = current.metadata?._baseCollisionSize || [1, 1, 1];
+        this.after.collision = {
+          type: 'box',
+          size: computeCollisionBoxSize(
+            baseSize,
+            mergedTransform.rotation,
+            mergedTransform.scale
+          ),
+        };
+      }
+    }
+
+    if (this.after.metadata !== undefined) {
+      this.after.metadata = {
+        ...(current.metadata || {}),
+        ...deepClone(this.after.metadata),
+      };
+    }
+
+    if (!this.before) {
+      this.before = {};
+      if (this.after.name !== undefined) this.before.name = current.name;
+      if (this.after.visible !== undefined) this.before.visible = current.visible;
+      if (this.after.materialRef !== undefined) this.before.materialRef = current.materialRef ?? null;
+      if (this.after.collision !== undefined) {
+        this.before.collision = current.collision ? deepClone(current.collision) : null;
+      }
+      if (this.after.metadata !== undefined) {
+        this.before.metadata = deepClone(current.metadata || {});
+      }
+      if (this.after.transform !== undefined) {
+        this.before.transform = deepClone(current.transform);
+      }
+    }
+
+    worldState._patchObject(this.objectId, this.after);
+    worldState.emit('world:changed', {
+      reason: 'update',
+      objectIds: [this.objectId],
+    });
+    return worldState.getObject(this.objectId);
+  }
+
+  undo(worldState) {
+    if (!this.before) return;
+    worldState._patchObject(this.objectId, this.before);
+    worldState.emit('world:changed', {
+      reason: 'undo-update',
+      objectIds: [this.objectId],
+    });
+  }
+}
+
+export class UpdateObjectsBatchCommand {
+  constructor({ updates, label = 'Update Selection' }) {
+    this.label = label;
+    this.updates = deepClone(updates); // [{ objectId, patch }]
+    this._beforeList = null;
+  }
+
+  execute(worldState) {
+    if (!Array.isArray(this.updates) || this.updates.length === 0) return;
+
+    if (!this._beforeList) {
+      this._beforeList = [];
+      for (const item of this.updates) {
+        const cur = worldState.getObject(item.objectId);
+        if (!cur) throw new Error(`Object "${item.objectId}" không tồn tại.`);
+        if (item.patch.transform) {
+          const merged = {
+            position: item.patch.transform.position ?? cur.transform.position,
+            rotation: item.patch.transform.rotation ?? cur.transform.rotation,
+            scale: item.patch.transform.scale ?? cur.transform.scale,
+          };
+          const errs = validateTransform(merged, `Object "${item.objectId}"`);
+          if (errs.length > 0) throw new Error(errs.join(' '));
+          item.patch.transform = deepClone(merged);
+          if (
+            item.patch.collision === undefined &&
+            cur.collision?.type === 'box' &&
+            !isContainerType(cur.type)
+          ) {
+            const baseSize = cur.metadata?._baseCollisionSize || [1, 1, 1];
+            item.patch.collision = {
+              type: 'box',
+              size: computeCollisionBoxSize(baseSize, merged.rotation, merged.scale),
+            };
+          }
+        }
+        const beforePatch = {};
+        if (item.patch.name !== undefined) beforePatch.name = cur.name;
+        if (item.patch.visible !== undefined) beforePatch.visible = cur.visible;
+        if (item.patch.collision !== undefined) {
+          beforePatch.collision = cur.collision ? deepClone(cur.collision) : null;
+        }
+        if (item.patch.transform !== undefined) {
+          beforePatch.transform = deepClone(cur.transform);
+        }
+        this._beforeList.push({ objectId: item.objectId, patch: beforePatch });
+      }
+    }
+
+    for (const item of this.updates) {
+      worldState._patchObject(item.objectId, item.patch);
+    }
+    worldState.emit('world:changed', {
+      reason: 'batch-update',
+      objectIds: this.updates.map((u) => u.objectId),
+    });
+  }
+
+  undo(worldState) {
+    if (!this._beforeList) return;
+    for (const item of this._beforeList) {
+      worldState._patchObject(item.objectId, item.patch);
+    }
+    worldState.emit('world:changed', {
+      reason: 'undo-batch-update',
+      objectIds: this._beforeList.map((u) => u.objectId),
+    });
+  }
+}
+
+export class ReparentObjectCommand {
+  constructor({ objectId, newParentId }) {
+    this.label = 'Change Parent';
+    this.objectId = objectId;
+    this.newParentId = newParentId ?? null;
+    this.oldParentId = undefined;
+  }
+
+  execute(worldState) {
+    const current = worldState.getObject(this.objectId);
+    if (!current) {
+      throw new Error(`Object "${this.objectId}" không tồn tại.`);
+    }
+    if (this.newParentId === this.objectId) {
+      throw new Error('Object không thể làm parent của chính nó.');
+    }
+    if (this.newParentId !== null) {
+      const parentObj = worldState.getObject(this.newParentId);
+      if (!parentObj) {
+        throw new Error(`Parent "${this.newParentId}" không tồn tại.`);
+      }
+      if (parentObj.zoneId !== current.zoneId) {
+        throw new Error('Parent và Child phải thuộc cùng một Zone.');
+      }
+      if (worldState.isDescendant(this.newParentId, this.objectId)) {
+        throw new Error('Không thể chuyển Object vào bên trong con/cháu của chính nó.');
+      }
+    }
+
+    if (this.oldParentId === undefined) {
+      this.oldParentId = current.parentId ?? null;
+    }
+
+    worldState._patchObject(this.objectId, { parentId: this.newParentId });
+    worldState.emit('world:changed', {
+      reason: 'reparent',
+      objectIds: [this.objectId],
+    });
+  }
+
+  undo(worldState) {
+    if (this.oldParentId === undefined) return;
+    worldState._patchObject(this.objectId, { parentId: this.oldParentId });
+    worldState.emit('world:changed', {
+      reason: 'undo-reparent',
+      objectIds: [this.objectId],
+    });
+  }
+}
+
+export class DeleteObjectsCommand {
+  /**
+   * Accepts single objectId or multiple objectIds.
+   * mode: 'delete-subtree' | 'keep-children'
+   */
+  constructor({ objectId = null, objectIds = null, mode = 'delete-subtree' }) {
+    this.label = 'Delete Object(s)';
+    this.targetIds = Array.isArray(objectIds)
+      ? [...new Set(objectIds)]
+      : objectId
+      ? [objectId]
+      : [];
+    this.mode = mode;
+    this._deletedSnapshots = null;
+    this._reparentedChildren = null;
+    this._prevSelection = null;
+  }
+
+  execute(worldState) {
+    if (this.targetIds.length === 0) {
+      throw new Error('Không có Object nào được chọn để xóa.');
+    }
+
+    if (!this._deletedSnapshots) {
+      this._prevSelection = worldState.getSelection();
+      const deleteSet = new Set();
+      const orderedDelete = [];
+      const reparented = [];
+
+      for (const id of this.targetIds) {
+        const target = worldState.getObject(id);
+        if (!target) throw new Error(`Object "${id}" không tồn tại.`);
+
+        if (this.mode === 'keep-children') {
+          if (!deleteSet.has(target.objectId)) {
+            deleteSet.add(target.objectId);
+            orderedDelete.push(target);
+          }
+        } else {
+          const subtree = [target, ...worldState.getDescendants(id)];
+          for (const node of subtree) {
+            if (!deleteSet.has(node.objectId)) {
+              deleteSet.add(node.objectId);
+              orderedDelete.push(node);
+            }
+          }
+        }
+      }
+
+      if (this.mode === 'keep-children') {
+        for (const id of this.targetIds) {
+          for (const child of worldState.getChildren(id)) {
+            if (!deleteSet.has(child.objectId)) {
+              reparented.push({
+                childId: child.objectId,
+                prevParentId: child.parentId,
+              });
+            }
+          }
+        }
+      }
+
+      this._deletedSnapshots = orderedDelete;
+      this._reparentedChildren = reparented;
+    }
+
+    for (const childRel of this._reparentedChildren) {
+      worldState._patchObject(childRel.childId, { parentId: null });
+    }
+
+    const idsToRemove = new Set(this._deletedSnapshots.map((o) => o.objectId));
+    worldState._removeObjectsByIds(idsToRemove);
+    worldState.emit('world:changed', {
+      reason: 'delete',
+      objectIds: [...idsToRemove],
+    });
+    worldState.emit('selection:changed', { selection: worldState.getSelection() });
+  }
+
+  undo(worldState) {
+    if (!this._deletedSnapshots) return;
+    for (const snap of this._deletedSnapshots) {
+      worldState._insertObject(snap);
+    }
+    for (const childRel of this._reparentedChildren) {
+      worldState._patchObject(childRel.childId, {
+        parentId: childRel.prevParentId,
+      });
+    }
+    worldState.emit('world:changed', {
+      reason: 'undo-delete',
+      objectIds: this._deletedSnapshots.map((o) => o.objectId),
+    });
+    worldState.setSelection(this._prevSelection || []);
+  }
+}
+
+export class DuplicateObjectCommand {
+  constructor({ objectId = null, objectIds = null }) {
+    this.label = 'Duplicate';
+    this.sourceIds = Array.isArray(objectIds)
+      ? [...new Set(objectIds)]
+      : objectId
+      ? [objectId]
+      : [];
+    this._createdSnapshots = null;
+    this._rootNewIds = null;
+    this._prevSelection = null;
+  }
+
+  execute(worldState) {
+    if (this.sourceIds.length === 0) {
+      throw new Error('Không có Object nào để nhân bản.');
+    }
+
+    if (!this._createdSnapshots) {
+      const sourceSet = new Set(this.sourceIds);
+      // Filter out selected nodes whose ancestor is also selected
+      const topRoots = [];
+      for (const id of this.sourceIds) {
+        const obj = worldState.getObject(id);
+        if (!obj) throw new Error(`Object "${id}" không tồn tại.`);
+        let hasSelectedAncestor = false;
+        let cur = obj;
+        const seen = new Set();
+        while (cur && cur.parentId && !seen.has(cur.objectId)) {
+          seen.add(cur.objectId);
+          if (sourceSet.has(cur.parentId)) {
+            hasSelectedAncestor = true;
+            break;
+          }
+          cur = worldState.getObject(cur.parentId);
+        }
+        if (!hasSelectedAncestor) topRoots.push(obj);
+      }
+
+      this._createdSnapshots = [];
+      this._rootNewIds = [];
+      this._prevSelection = worldState.getSelection();
+
+      for (const root of topRoots) {
+        const descendants = worldState.getDescendants(root.objectId);
+        const allSource = [root, ...descendants];
+        const idMap = new Map();
+
+        for (const src of allSource) {
+          idMap.set(src.objectId, worldState.generateObjectId());
+        }
+
+        for (const src of allSource) {
+          const newId = idMap.get(src.objectId);
+          const newParentId =
+            src.objectId === root.objectId
+              ? root.parentId ?? null
+              : idMap.get(src.parentId) ?? null;
+          const newName =
+            src.type === 'building'
+              ? worldState.generateBuildingName()
+              : src.type === 'group'
+              ? worldState.generateGroupName()
+              : worldState.generateObjectName();
+          const cloned = {
+            objectId: newId,
+            type: isContainerType(src.type) ? src.type : 'object',
+            name: newName,
+            assetId: isContainerType(src.type) ? null : src.assetId,
+            zoneId: src.zoneId,
+            parentId: newParentId,
+            materialRef: src.materialRef ?? null,
+            prefabRef: null,
+            collision: src.collision ? deepClone(src.collision) : null,
+            transform: deepClone(src.transform),
+            visible: src.visible,
+            metadata: deepClone(src.metadata || {}),
+          };
+          this._createdSnapshots.push(cloned);
+          worldState._insertObject(cloned);
+        }
+        this._rootNewIds.push(idMap.get(root.objectId));
+      }
+
+      worldState.emit('world:changed', {
+        reason: 'duplicate',
+        objectIds: this._createdSnapshots.map((o) => o.objectId),
+      });
+      worldState.setSelection(this._rootNewIds);
+      return this.sourceIds.length === 1
+        ? deepClone(this._createdSnapshots[0])
+        : deepClone(this._createdSnapshots);
+    }
+
+    // Redo path
+    this._prevSelection = worldState.getSelection();
+    for (const snap of this._createdSnapshots) {
+      worldState._insertObject(snap);
+    }
+    worldState.emit('world:changed', {
+      reason: 'duplicate',
+      objectIds: this._createdSnapshots.map((o) => o.objectId),
+    });
+    worldState.setSelection(this._rootNewIds);
+    return this.sourceIds.length === 1
+      ? deepClone(this._createdSnapshots[0])
+      : deepClone(this._createdSnapshots);
+  }
+
+  undo(worldState) {
+    if (!this._createdSnapshots) return;
+    const ids = new Set(this._createdSnapshots.map((o) => o.objectId));
+    worldState._removeObjectsByIds(ids);
+    worldState.emit('world:changed', {
+      reason: 'undo-duplicate',
+      objectIds: [...ids],
+    });
+    worldState.setSelection(this._prevSelection || []);
+  }
+}
+
+export class AddAssetCommand {
+  constructor({ name, path, assetId = null }) {
+    this.label = 'Import Asset';
+    this.name = name;
+    this.path = path;
+    this.assetId = assetId;
+    this._assetSnapshot = null;
+  }
+
+  execute(worldState) {
+    if (typeof this.name !== 'string' || this.name.trim() === '') {
+      throw new Error('Tên Asset không được để trống.');
+    }
+    if (typeof this.path !== 'string' || this.path.trim() === '') {
+      throw new Error('Đường dẫn Asset không được để trống.');
+    }
+    if (!this._assetSnapshot) {
+      const id = this.assetId || worldState.generateAssetId();
+      if (worldState.hasAsset(id)) {
+        throw new Error(`Asset ID "${id}" đã tồn tại.`);
+      }
+      this._assetSnapshot = {
+        assetId: id,
+        name: this.name.trim(),
+        path: this.path.trim(),
+      };
+    }
+    worldState._insertAsset(this._assetSnapshot);
+    worldState.emit('assets:changed', {
+      reason: 'add',
+      assetId: this._assetSnapshot.assetId,
+    });
+    return deepClone(this._assetSnapshot);
+  }
+
+  undo(worldState) {
+    if (!this._assetSnapshot) return;
+    if (worldState.getAssetUsageCount(this._assetSnapshot.assetId) > 0) {
+      throw new Error('Không thể Undo Import Asset khi đang có Instance sử dụng.');
+    }
+    worldState._removeAssetById(this._assetSnapshot.assetId);
+    worldState.emit('assets:changed', {
+      reason: 'undo-add',
+      assetId: this._assetSnapshot.assetId,
+    });
+  }
+}
+
+export class RemoveAssetCommand {
+  constructor({ assetId, removeInstances = false }) {
+    this.label = 'Remove Asset';
+    this.assetId = assetId;
+    this.removeInstances = removeInstances;
+    this._assetSnapshot = null;
+    this._removedObjects = null;
+    this._reparentedChildren = null;
+    this._prevSelection = null;
+  }
+
+  execute(worldState) {
+    const asset = worldState.getAsset(this.assetId);
+    if (!asset) {
+      throw new Error(`Asset "${this.assetId}" không tồn tại.`);
+    }
+
+    const instances = worldState.getInstancesByAsset(this.assetId);
+    if (instances.length > 0 && !this.removeInstances) {
+      throw new Error(
+        `Asset "${asset.name}" đang được dùng bởi ${instances.length} Instance.`
+      );
+    }
+
+    if (!this._assetSnapshot) {
+      this._assetSnapshot = asset;
+      this._prevSelection = worldState.getSelection();
+
+      const removeIdSet = new Set(instances.map((o) => o.objectId));
+      const allObjects = worldState.getObjects();
+      const orderedRemoved = [];
+      const added = new Set();
+
+      const addWithParentsFirst = (obj) => {
+        if (added.has(obj.objectId)) return;
+        if (obj.parentId && removeIdSet.has(obj.parentId)) {
+          const parentObj = allObjects.find((x) => x.objectId === obj.parentId);
+          if (parentObj) addWithParentsFirst(parentObj);
+        }
+        added.add(obj.objectId);
+        orderedRemoved.push(obj);
+      };
+      for (const inst of instances) {
+        addWithParentsFirst(inst);
+      }
+      this._removedObjects = orderedRemoved;
+
+      this._reparentedChildren = [];
+      for (const obj of allObjects) {
+        if (removeIdSet.has(obj.objectId)) continue;
+        if (obj.parentId && removeIdSet.has(obj.parentId)) {
+          let ancestorId = obj.parentId;
+          while (ancestorId && removeIdSet.has(ancestorId)) {
+            const anc = allObjects.find((x) => x.objectId === ancestorId);
+            ancestorId = anc ? anc.parentId : null;
+          }
+          this._reparentedChildren.push({
+            childId: obj.objectId,
+            prevParentId: obj.parentId,
+            nextParentId: ancestorId ?? null,
+          });
+        }
+      }
+    }
+
+    return runWorldTransaction(worldState, () => {
+      for (const rel of this._reparentedChildren) {
+        worldState._patchObject(rel.childId, { parentId: rel.nextParentId });
+      }
+
+      const removeIds = new Set(this._removedObjects.map((o) => o.objectId));
+      if (removeIds.size > 0) {
+        worldState._removeObjectsByIds(removeIds);
+      }
+      worldState._removeAssetById(this.assetId);
+
+      worldState.emit('assets:changed', {
+        reason: 'remove',
+        assetId: this.assetId,
+      });
+      if (removeIds.size > 0 || this._reparentedChildren.length > 0) {
+        worldState.emit('world:changed', {
+          reason: 'remove-asset-instances',
+          objectIds: [...removeIds],
+        });
+        worldState.emit('selection:changed', { selection: worldState.getSelection() });
+      }
+    });
+  }
+
+  undo(worldState) {
+    if (!this._assetSnapshot) return;
+    worldState._insertAsset(this._assetSnapshot);
+    for (const snap of this._removedObjects) {
+      worldState._insertObject(snap);
+    }
+    for (const rel of this._reparentedChildren) {
+      worldState._patchObject(rel.childId, { parentId: rel.prevParentId });
+    }
+
+    worldState.emit('assets:changed', {
+      reason: 'undo-remove',
+      assetId: this.assetId,
+    });
+    if (this._removedObjects.length > 0 || this._reparentedChildren.length > 0) {
+      worldState.emit('world:changed', {
+        reason: 'undo-remove-asset-instances',
+        objectIds: this._removedObjects.map((o) => o.objectId),
+      });
+      worldState.setSelection(this._prevSelection || []);
+    }
+  }
+}
+
+// =========================================================================
+// PHASE 2 COMMANDS: Zone CRUD, Group/Ungroup, Copy/Paste, Array Placement
+// =========================================================================
+
+export class CreateZoneCommand {
+  constructor({ name = null, bounds = null } = {}) {
+    this.label = 'Create Zone';
+    this.name = name;
+    this.bounds = bounds
+      ? deepClone(bounds)
+      : { min: [-50, 0, -50], max: [50, 50, 50] };
+    this._zoneSnapshot = null;
+    this._prevActiveZoneId = null;
+  }
+
+  execute(worldState) {
+    const err = validateZoneBounds(this.bounds, 'CreateZone');
+    if (err.length > 0) throw new Error(err.join(' '));
+
+    if (!this._zoneSnapshot) {
+      const zoneId = worldState.generateZoneId();
+      const name =
+        typeof this.name === 'string' && this.name.trim() !== ''
+          ? this.name.trim()
+          : worldState.generateZoneName();
+      this._zoneSnapshot = {
+        zoneId,
+        name,
+        bounds: deepClone(this.bounds),
+        metadata: {},
+      };
+    }
+
+    this._prevActiveZoneId = worldState.getActiveZoneId();
+    worldState._insertZone(this._zoneSnapshot);
+    worldState.setActiveZoneId(this._zoneSnapshot.zoneId);
+    worldState.emit('world:changed', {
+      reason: 'create-zone',
+      zoneId: this._zoneSnapshot.zoneId,
+    });
+    return deepClone(this._zoneSnapshot);
+  }
+
+  undo(worldState) {
+    if (!this._zoneSnapshot) return;
+    worldState._removeZoneById(this._zoneSnapshot.zoneId);
+    if (this._prevActiveZoneId && worldState.hasZone(this._prevActiveZoneId)) {
+      worldState.setActiveZoneId(this._prevActiveZoneId);
+    }
+    worldState.emit('world:changed', {
+      reason: 'undo-create-zone',
+      zoneId: this._zoneSnapshot.zoneId,
+    });
+  }
+}
+
+export class UpdateZoneCommand {
+  constructor({ zoneId, patch }) {
+    this.label = 'Update Zone';
+    this.zoneId = zoneId;
+    this.after = deepClone(patch);
+    this.before = null;
+  }
+
+  execute(worldState) {
+    const cur = worldState.getZone(this.zoneId);
+    if (!cur) throw new Error(`Zone "${this.zoneId}" không tồn tại.`);
+
+    if (this.after.name !== undefined) {
+      if (typeof this.after.name !== 'string' || this.after.name.trim() === '') {
+        throw new Error('Tên Zone không được để trống.');
+      }
+      this.after.name = this.after.name.trim();
+    }
+    if (this.after.bounds !== undefined) {
+      const errs = validateZoneBounds(this.after.bounds, `Zone "${this.zoneId}"`);
+      if (errs.length > 0) throw new Error(errs.join(' '));
+    }
+
+    if (!this.before) {
+      this.before = {};
+      if (this.after.name !== undefined) this.before.name = cur.name;
+      if (this.after.bounds !== undefined) this.before.bounds = deepClone(cur.bounds);
+    }
+
+    worldState._patchZone(this.zoneId, this.after);
+    worldState.emit('world:changed', { reason: 'update-zone', zoneId: this.zoneId });
+    return worldState.getZone(this.zoneId);
+  }
+
+  undo(worldState) {
+    if (!this.before) return;
+    worldState._patchZone(this.zoneId, this.before);
+    worldState.emit('world:changed', { reason: 'undo-update-zone', zoneId: this.zoneId });
+  }
+}
+
+export class ChangeObjectZoneCommand {
+  constructor({ objectId, targetZoneId }) {
+    this.label = 'Change Object Zone';
+    this.objectId = objectId;
+    this.targetZoneId = targetZoneId;
+    this._affected = null; // [{ objectId, prevZoneId }]
+    this._rootPrevParentId = undefined;
+  }
+
+  execute(worldState) {
+    const root = worldState.getObject(this.objectId);
+    if (!root) throw new Error(`Object "${this.objectId}" không tồn tại.`);
+    if (!worldState.hasZone(this.targetZoneId)) {
+      throw new Error(`Zone "${this.targetZoneId}" không tồn tại.`);
+    }
+    if (root.zoneId === this.targetZoneId) return;
+
+    if (!this._affected) {
+      const subtree = [root, ...worldState.getDescendants(this.objectId)];
+      this._affected = subtree.map((o) => ({
+        objectId: o.objectId,
+        prevZoneId: o.zoneId,
+      }));
+      this._rootPrevParentId = root.parentId ?? null;
+    }
+
+    // If root had a parent in the old zone, detach root to Root in the new zone
+    if (this._rootPrevParentId !== null) {
+      worldState._patchObject(this.objectId, { parentId: null });
+    }
+    for (const item of this._affected) {
+      worldState._patchObject(item.objectId, { zoneId: this.targetZoneId });
+    }
+
+    worldState.emit('world:changed', {
+      reason: 'change-zone',
+      objectIds: this._affected.map((a) => a.objectId),
+    });
+  }
+
+  undo(worldState) {
+    if (!this._affected) return;
+    for (const item of this._affected) {
+      worldState._patchObject(item.objectId, { zoneId: item.prevZoneId });
+    }
+    if (this._rootPrevParentId !== null) {
+      worldState._patchObject(this.objectId, { parentId: this._rootPrevParentId });
+    }
+    worldState.emit('world:changed', {
+      reason: 'undo-change-zone',
+      objectIds: this._affected.map((a) => a.objectId),
+    });
+  }
+}
+
+export class DeleteZoneCommand {
+  /**
+   * mode: 'delete-objects' | 'move-objects'
+   */
+  constructor({
+    zoneId,
+    mode = 'delete-objects',
+    targetZoneId = null,
+    simulateMidError = false,
+  }) {
+    this.label = 'Delete Zone';
+    this.zoneId = zoneId;
+    this.mode = mode;
+    this.targetZoneId = targetZoneId;
+    this.simulateMidError = simulateMidError;
+    this._zoneSnapshot = null;
+    this._affectedObjects = null;
+    this._prevSelection = null;
+    this._prevActiveZoneId = null;
+  }
+
+  execute(worldState) {
+    const zones = worldState.getZones();
+    if (zones.length <= 1) {
+      throw new Error('Không thể xóa Zone cuối cùng của World.');
+    }
+    const zone = worldState.getZone(this.zoneId);
+    if (!zone) throw new Error(`Zone "${this.zoneId}" không tồn tại.`);
+
+    if (this.mode === 'move-objects') {
+      if (!this.targetZoneId || this.targetZoneId === this.zoneId) {
+        throw new Error('Phải chọn một Zone đích khác để chuyển Object.');
+      }
+      if (!worldState.hasZone(this.targetZoneId)) {
+        throw new Error(`Zone đích "${this.targetZoneId}" không tồn tại.`);
+      }
+    }
+
+    if (!this._zoneSnapshot) {
+      this._zoneSnapshot = zone;
+      this._prevSelection = worldState.getSelection();
+      this._prevActiveZoneId = worldState.getActiveZoneId();
+
+      const rawObjects = worldState.getObjectsInZone(this.zoneId);
+      const ordered = [];
+      const added = new Set();
+      const byId = new Map(rawObjects.map((o) => [o.objectId, o]));
+      const visit = (o) => {
+        if (added.has(o.objectId)) return;
+        if (o.parentId && byId.has(o.parentId)) visit(byId.get(o.parentId));
+        added.add(o.objectId);
+        ordered.push(o);
+      };
+      for (const o of rawObjects) visit(o);
+      this._affectedObjects = ordered;
+      this._affectedLights = worldState.getLightsInZone(this.zoneId);
+      this._affectedSpawns = worldState.getSpawnPointsInZone(this.zoneId);
+      this._affectedTriggers = worldState.getTriggersInZone(this.zoneId);
+      this._affectedTerrains = worldState.getTerrainsInZone(this.zoneId);
+    }
+
+    return runWorldTransaction(worldState, () => {
+      if (this.mode === 'move-objects') {
+        for (const o of this._affectedObjects) {
+          worldState._patchObject(o.objectId, { zoneId: this.targetZoneId });
+        }
+        for (const l of this._affectedLights) {
+          worldState._patchLight(l.lightId, { zoneId: this.targetZoneId });
+        }
+        for (const sp of this._affectedSpawns) {
+          worldState._patchSpawnPoint(sp.spawnId, { zoneId: this.targetZoneId });
+        }
+        for (const tr of this._affectedTriggers) {
+          worldState._patchTrigger(tr.triggerId, { zoneId: this.targetZoneId });
+        }
+        for (const ter of this._affectedTerrains) {
+          worldState._patchTerrain(ter.terrainId, { zoneId: this.targetZoneId });
+        }
+      } else {
+        const ids = new Set(this._affectedObjects.map((o) => o.objectId));
+        if (ids.size > 0) worldState._removeObjectsByIds(ids);
+        for (const l of this._affectedLights) worldState._removeLightById(l.lightId);
+        for (const sp of this._affectedSpawns) worldState._removeSpawnPointById(sp.spawnId);
+        for (const tr of this._affectedTriggers) worldState._removeTriggerById(tr.triggerId);
+        for (const ter of this._affectedTerrains) worldState._removeTerrainById(ter.terrainId);
+      }
+
+      if (this.simulateMidError) {
+        throw new Error('Simulated mid-transaction failure during DeleteZone');
+      }
+
+      worldState._removeZoneById(this.zoneId);
+      worldState.emit('world:changed', { reason: 'delete-zone', zoneId: this.zoneId });
+      worldState.emit('zone:active-changed', { zoneId: worldState.getActiveZoneId() });
+      worldState.emit('selection:changed', { selection: worldState.getSelection() });
+    });
+  }
+
+  undo(worldState) {
+    if (!this._zoneSnapshot) return;
+    worldState._insertZone(this._zoneSnapshot);
+
+    if (this.mode === 'move-objects') {
+      for (const o of this._affectedObjects) {
+        worldState._patchObject(o.objectId, { zoneId: this.zoneId });
+      }
+      for (const l of this._affectedLights || []) {
+        worldState._patchLight(l.lightId, { zoneId: this.zoneId });
+      }
+      for (const sp of this._affectedSpawns || []) {
+        worldState._patchSpawnPoint(sp.spawnId, { zoneId: this.zoneId });
+      }
+      for (const tr of this._affectedTriggers || []) {
+        worldState._patchTrigger(tr.triggerId, { zoneId: this.zoneId });
+      }
+      for (const ter of this._affectedTerrains || []) {
+        worldState._patchTerrain(ter.terrainId, { zoneId: this.zoneId });
+      }
+    } else {
+      for (const o of this._affectedObjects) {
+        worldState._insertObject(o);
+      }
+      for (const l of this._affectedLights || []) worldState._insertLight(l);
+      for (const sp of this._affectedSpawns || []) worldState._insertSpawnPoint(sp);
+      for (const tr of this._affectedTriggers || []) worldState._insertTrigger(tr);
+      for (const ter of this._affectedTerrains || []) worldState._insertTerrain(ter);
+    }
+
+    if (this._prevActiveZoneId && worldState.hasZone(this._prevActiveZoneId)) {
+      worldState.setActiveZoneId(this._prevActiveZoneId);
+    }
+    worldState.emit('world:changed', { reason: 'undo-delete-zone', zoneId: this.zoneId });
+    worldState.setSelection(this._prevSelection || []);
+  }
+}
+
+export class DuplicateZoneCommand {
+  constructor({ zoneId }) {
+    this.label = 'Duplicate Zone';
+    this.sourceZoneId = zoneId;
+    this._newZoneSnapshot = null;
+    this._newObjects = null;
+    this._prevActiveZoneId = null;
+  }
+
+  execute(worldState) {
+    const srcZone = worldState.getZone(this.sourceZoneId);
+    if (!srcZone) throw new Error(`Zone "${this.sourceZoneId}" không tồn tại.`);
+
+    if (!this._newZoneSnapshot) {
+      this._prevActiveZoneId = worldState.getActiveZoneId();
+      const newZoneId = worldState.generateZoneId();
+      const newZoneName = worldState.generateZoneName();
+      this._newZoneSnapshot = {
+        zoneId: newZoneId,
+        name: newZoneName,
+        bounds: deepClone(srcZone.bounds),
+        metadata: deepClone(srcZone.metadata || {}),
+      };
+      worldState._insertZone(this._newZoneSnapshot);
+
+      const srcObjects = worldState.getObjectsInZone(this.sourceZoneId);
+      // Order parent-before-child
+      const ordered = [];
+      const added = new Set();
+      const byId = new Map(srcObjects.map((o) => [o.objectId, o]));
+      const visit = (o) => {
+        if (added.has(o.objectId)) return;
+        if (o.parentId && byId.has(o.parentId)) visit(byId.get(o.parentId));
+        added.add(o.objectId);
+        ordered.push(o);
+      };
+      for (const o of srcObjects) visit(o);
+
+      const idMap = new Map();
+      for (const o of ordered) {
+        idMap.set(o.objectId, worldState.generateObjectId());
+      }
+
+      this._newObjects = [];
+      for (const o of ordered) {
+        const cloned = {
+          objectId: idMap.get(o.objectId),
+          type: isContainerType(o.type) ? o.type : 'object',
+          name:
+            o.type === 'building'
+              ? worldState.generateBuildingName()
+              : o.type === 'group'
+              ? worldState.generateGroupName()
+              : worldState.generateObjectName(),
+          assetId: isContainerType(o.type) ? null : o.assetId,
+          zoneId: newZoneId,
+          parentId: o.parentId ? idMap.get(o.parentId) ?? null : null,
+          materialRef: o.materialRef ?? null,
+          prefabRef: null,
+          collision: o.collision ? deepClone(o.collision) : null,
+          transform: deepClone(o.transform),
+          visible: o.visible,
+          metadata: deepClone(o.metadata || {}),
+        };
+        this._newObjects.push(cloned);
+        worldState._insertObject(cloned);
+      }
+
+      worldState.setActiveZoneId(newZoneId);
+      worldState.emit('world:changed', {
+        reason: 'duplicate-zone',
+        zoneId: newZoneId,
+      });
+      return deepClone(this._newZoneSnapshot);
+    }
+
+    // Redo path
+    this._prevActiveZoneId = worldState.getActiveZoneId();
+    worldState._insertZone(this._newZoneSnapshot);
+    for (const o of this._newObjects) {
+      worldState._insertObject(o);
+    }
+    worldState.setActiveZoneId(this._newZoneSnapshot.zoneId);
+    worldState.emit('world:changed', {
+      reason: 'duplicate-zone',
+      zoneId: this._newZoneSnapshot.zoneId,
+    });
+    return deepClone(this._newZoneSnapshot);
+  }
+
+  undo(worldState) {
+    if (!this._newZoneSnapshot) return;
+    const ids = new Set(this._newObjects.map((o) => o.objectId));
+    if (ids.size > 0) worldState._removeObjectsByIds(ids);
+    worldState._removeZoneById(this._newZoneSnapshot.zoneId);
+    if (this._prevActiveZoneId && worldState.hasZone(this._prevActiveZoneId)) {
+      worldState.setActiveZoneId(this._prevActiveZoneId);
+    }
+    worldState.emit('world:changed', {
+      reason: 'undo-duplicate-zone',
+      zoneId: this._newZoneSnapshot.zoneId,
+    });
+  }
+}
+
+export class GroupObjectsCommand {
+  constructor({ objectIds }) {
+    this.label = 'Group Objects';
+    this.objectIds = [...new Set(objectIds || [])];
+    this._groupSnapshot = null;
+    this._childChanges = null; // [{ objectId, prevParentId, prevTransform, nextTransform }]
+    this._prevSelection = null;
+  }
+
+  execute(worldState) {
+    if (this.objectIds.length === 0) {
+      throw new Error('Chọn ít nhất 1 Object để Group.');
+    }
+
+    if (!this._groupSnapshot) {
+      this._prevSelection = worldState.getSelection();
+      const selectedSet = new Set(this.objectIds);
+      const objects = this.objectIds.map((id) => {
+        const o = worldState.getObject(id);
+        if (!o) throw new Error(`Object "${id}" không tồn tại.`);
+        return o;
+      });
+
+      const targetZoneId = objects[0].zoneId;
+      if (objects.some((o) => o.zoneId !== targetZoneId)) {
+        throw new Error('Chỉ có thể Group các Object trong cùng một Zone.');
+      }
+
+      // Top-level selected items (ignore descendants of another selected item)
+      const topItems = [];
+      for (const obj of objects) {
+        let hasSelectedAnc = false;
+        let cur = obj;
+        const seen = new Set();
+        while (cur && cur.parentId && !seen.has(cur.objectId)) {
+          seen.add(cur.objectId);
+          if (selectedSet.has(cur.parentId)) {
+            hasSelectedAnc = true;
+            break;
+          }
+          cur = worldState.getObject(cur.parentId);
+        }
+        if (!hasSelectedAnc) topItems.push(obj);
+      }
+
+      // Determine common parent if all topItems share the exact same parentId, else null
+      const firstParent = topItems[0].parentId ?? null;
+      const commonParentId = topItems.every((o) => (o.parentId ?? null) === firstParent)
+        ? firstParent
+        : null;
+
+      // Compute world matrices & centroid of world positions
+      const worldMatrices = new Map();
+      let sumX = 0, sumY = 0, sumZ = 0;
+      for (const item of topItems) {
+        const wm = getWorldMatrixForObject(worldState, item.objectId);
+        worldMatrices.set(item.objectId, wm);
+        sumX += wm[12];
+        sumY += wm[13];
+        sumZ += wm[14];
+      }
+      const centroidWorld = [
+        round4(sumX / topItems.length),
+        round4(sumY / topItems.length),
+        round4(sumZ / topItems.length),
+      ];
+
+      // Group sits at centroidWorld in world space (rotation 0, scale 1)
+      const groupWorldMatrix = composeTRS({
+        position: centroidWorld,
+        rotation: [0, 0, 0],
+        scale: [1, 1, 1],
+      });
+      const commonParentWorldInv = commonParentId
+        ? invMat4(getWorldMatrixForObject(worldState, commonParentId))
+        : [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+      const groupLocalTransform = decomposeTRS(
+        mulMat4(commonParentWorldInv, groupWorldMatrix)
+      );
+
+      const groupId = worldState.generateObjectId();
+      const groupName = worldState.generateGroupName();
+      this._groupSnapshot = {
+        objectId: groupId,
+        type: 'group',
+        name: groupName,
+        assetId: null,
+        zoneId: targetZoneId,
+        parentId: commonParentId,
+        transform: groupLocalTransform,
+        visible: true,
+        metadata: {},
+      };
+
+      const groupWorldInv = invMat4(groupWorldMatrix);
+      this._childChanges = topItems.map((item) => {
+        const wm = worldMatrices.get(item.objectId);
+        const newLocalTf = decomposeTRS(mulMat4(groupWorldInv, wm));
+        return {
+          objectId: item.objectId,
+          prevParentId: item.parentId ?? null,
+          prevTransform: deepClone(item.transform),
+          nextTransform: newLocalTf,
+        };
+      });
+    }
+
+    worldState._insertObject(this._groupSnapshot);
+    for (const rel of this._childChanges) {
+      worldState._patchObject(rel.objectId, {
+        parentId: this._groupSnapshot.objectId,
+        transform: rel.nextTransform,
+      });
+    }
+
+    worldState.emit('world:changed', {
+      reason: 'group',
+      objectIds: [this._groupSnapshot.objectId],
+    });
+    worldState.setSelection([this._groupSnapshot.objectId]);
+    return deepClone(this._groupSnapshot);
+  }
+
+  undo(worldState) {
+    if (!this._groupSnapshot) return;
+    for (const rel of this._childChanges) {
+      worldState._patchObject(rel.objectId, {
+        parentId: rel.prevParentId,
+        transform: rel.prevTransform,
+      });
+    }
+    worldState._removeObjectsByIds(new Set([this._groupSnapshot.objectId]));
+    worldState.emit('world:changed', {
+      reason: 'undo-group',
+      objectIds: [this._groupSnapshot.objectId],
+    });
+    worldState.setSelection(this._prevSelection || []);
+  }
+}
+
+export class UngroupObjectCommand {
+  constructor({ groupId }) {
+    this.label = 'Ungroup';
+    this.groupId = groupId;
+    this._groupSnapshot = null;
+    this._childChanges = null;
+    this._prevSelection = null;
+  }
+
+  execute(worldState) {
+    const group = worldState.getObject(this.groupId);
+    if (!group || group.type !== 'group') {
+      throw new Error('Object được chọn không phải là Group.');
+    }
+
+    if (!this._groupSnapshot) {
+      this._groupSnapshot = group;
+      this._prevSelection = worldState.getSelection();
+      const children = worldState.getChildren(this.groupId);
+      const targetParentId = group.parentId ?? null;
+      const targetParentInv = targetParentId
+        ? invMat4(getWorldMatrixForObject(worldState, targetParentId))
+        : [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+
+      this._childChanges = children.map((child) => {
+        const childWorld = getWorldMatrixForObject(worldState, child.objectId);
+        const nextLocalTf = decomposeTRS(mulMat4(targetParentInv, childWorld));
+        return {
+          objectId: child.objectId,
+          prevParentId: child.parentId ?? null,
+          prevTransform: deepClone(child.transform),
+          nextParentId: targetParentId,
+          nextTransform: nextLocalTf,
+        };
+      });
+    }
+
+    for (const rel of this._childChanges) {
+      worldState._patchObject(rel.objectId, {
+        parentId: rel.nextParentId,
+        transform: rel.nextTransform,
+      });
+    }
+    worldState._removeObjectsByIds(new Set([this.groupId]));
+
+    worldState.emit('world:changed', {
+      reason: 'ungroup',
+      objectIds: this._childChanges.map((c) => c.objectId),
+    });
+    worldState.setSelection(this._childChanges.map((c) => c.objectId));
+  }
+
+  undo(worldState) {
+    if (!this._groupSnapshot) return;
+    worldState._insertObject(this._groupSnapshot);
+    for (const rel of this._childChanges) {
+      worldState._patchObject(rel.objectId, {
+        parentId: rel.prevParentId,
+        transform: rel.prevTransform,
+      });
+    }
+    worldState.emit('world:changed', {
+      reason: 'undo-ungroup',
+      objectIds: [this._groupSnapshot.objectId],
+    });
+    worldState.setSelection(this._prevSelection || [this._groupSnapshot.objectId]);
+  }
+}
+
+export class PasteObjectsCommand {
+  constructor({ snapshots, targetZoneId = null, offset = [1, 0, 1] }) {
+    this.label = 'Paste Objects';
+    this.sourceSnapshots = deepClone(snapshots || []);
+    this.targetZoneId = targetZoneId;
+    this.offset = [...offset];
+    this._createdSnapshots = null;
+    this._rootNewIds = null;
+    this._prevSelection = null;
+  }
+
+  execute(worldState) {
+    if (this.sourceSnapshots.length === 0) {
+      throw new Error('Clipboard trống.');
+    }
+    const zoneId = this.targetZoneId || worldState.getActiveZoneId();
+    if (!worldState.hasZone(zoneId)) {
+      throw new Error(`Zone "${zoneId}" không tồn tại.`);
+    }
+
+    if (!this._createdSnapshots) {
+      this._prevSelection = worldState.getSelection();
+      const srcIdSet = new Set(this.sourceSnapshots.map((s) => s.objectId));
+      const idMap = new Map();
+      for (const s of this.sourceSnapshots) {
+        idMap.set(s.objectId, worldState.generateObjectId());
+      }
+
+      this._createdSnapshots = [];
+      this._rootNewIds = [];
+
+      for (const src of this.sourceSnapshots) {
+        const isRootInClipboard = !src.parentId || !srcIdSet.has(src.parentId);
+        const newId = idMap.get(src.objectId);
+        const tf = deepClone(src.transform);
+        if (isRootInClipboard) {
+          tf.position[0] = round4(tf.position[0] + this.offset[0]);
+          tf.position[1] = round4(tf.position[1] + this.offset[1]);
+          tf.position[2] = round4(tf.position[2] + this.offset[2]);
+          this._rootNewIds.push(newId);
+        }
+
+        const cloned = {
+          objectId: newId,
+          type: isContainerType(src.type) ? src.type : 'object',
+          name:
+            src.type === 'building'
+              ? worldState.generateBuildingName()
+              : src.type === 'group'
+              ? worldState.generateGroupName()
+              : worldState.generateObjectName(),
+          assetId: isContainerType(src.type) ? null : src.assetId,
+          zoneId,
+          parentId: isRootInClipboard ? null : idMap.get(src.parentId) ?? null,
+          materialRef: src.materialRef ?? null,
+          prefabRef: null,
+          collision: src.collision ? deepClone(src.collision) : null,
+          transform: tf,
+          visible: Boolean(src.visible),
+          metadata: deepClone(src.metadata || {}),
+        };
+        this._createdSnapshots.push(cloned);
+        worldState._insertObject(cloned);
+      }
+    } else {
+      this._prevSelection = worldState.getSelection();
+      for (const snap of this._createdSnapshots) {
+        worldState._insertObject(snap);
+      }
+    }
+
+    worldState.emit('world:changed', {
+      reason: 'paste',
+      objectIds: this._createdSnapshots.map((o) => o.objectId),
+    });
+    worldState.setSelection(this._rootNewIds);
+    return deepClone(this._createdSnapshots);
+  }
+
+  undo(worldState) {
+    if (!this._createdSnapshots) return;
+    const ids = new Set(this._createdSnapshots.map((o) => o.objectId));
+    worldState._removeObjectsByIds(ids);
+    worldState.emit('world:changed', { reason: 'undo-paste', objectIds: [...ids] });
+    worldState.setSelection(this._prevSelection || []);
+  }
+}
+
+export class ArrayPlacementCommand {
+  constructor({
+    assetId,
+    zoneId = null,
+    count = 5,
+    spacingX = 2,
+    spacingZ = 0,
+    basePosition = [0, 0, 0],
+  }) {
+    this.label = `Array Placement (${count})`;
+    this.assetId = assetId;
+    this.zoneId = zoneId;
+    this.count = Number(count);
+    this.spacingX = Number(spacingX);
+    this.spacingZ = Number(spacingZ);
+    this.basePosition = [...basePosition];
+    this._createdSnapshots = null;
+    this._prevSelection = null;
+  }
+
+  execute(worldState) {
+    if (!worldState.hasAsset(this.assetId)) {
+      throw new Error(`Asset "${this.assetId}" không tồn tại.`);
+    }
+    const targetZoneId = this.zoneId || worldState.getActiveZoneId();
+    if (!worldState.hasZone(targetZoneId)) {
+      throw new Error(`Zone "${targetZoneId}" không tồn tại.`);
+    }
+    if (!Number.isInteger(this.count) || this.count < 1 || this.count > 1000) {
+      throw new Error('Số lượng Array Placement phải là số nguyên từ 1 đến 1000.');
+    }
+    if (
+      !Number.isFinite(this.spacingX) ||
+      !Number.isFinite(this.spacingZ) ||
+      !Number.isFinite(this.basePosition[0]) ||
+      !Number.isFinite(this.basePosition[1]) ||
+      !Number.isFinite(this.basePosition[2])
+    ) {
+      throw new Error('Khoảng cách và vị trí gốc phải là số hữu hạn.');
+    }
+
+    return runWorldTransaction(worldState, () => {
+      if (!this._createdSnapshots) {
+        this._createdSnapshots = [];
+        this._prevSelection = worldState.getSelection();
+        for (let i = 0; i < this.count; i += 1) {
+          const snap = {
+            objectId: worldState.generateObjectId(),
+            type: 'object',
+            name: worldState.generateObjectName(),
+            assetId: this.assetId,
+            zoneId: targetZoneId,
+            parentId: null,
+            materialRef: null,
+            prefabRef: null,
+            collision: createDefaultCollision([1, 1, 1]),
+            transform: {
+              position: [
+                round4(this.basePosition[0] + i * this.spacingX),
+                round4(this.basePosition[1]),
+                round4(this.basePosition[2] + i * this.spacingZ),
+              ],
+              rotation: [0, 0, 0],
+              scale: [1, 1, 1],
+            },
+            visible: true,
+            metadata: {},
+          };
+          this._createdSnapshots.push(snap);
+          worldState._insertObject(snap);
+        }
+      } else {
+        this._prevSelection = worldState.getSelection();
+        for (const snap of this._createdSnapshots) {
+          worldState._insertObject(snap);
+        }
+      }
+
+      const createdIds = this._createdSnapshots.map((s) => s.objectId);
+      worldState.emit('world:changed', {
+        reason: 'array-placement',
+        objectIds: createdIds,
+      });
+      worldState.setSelection(createdIds);
+      return deepClone(this._createdSnapshots);
+    });
+  }
+
+  undo(worldState) {
+    if (!this._createdSnapshots) return;
+    const ids = new Set(this._createdSnapshots.map((o) => o.objectId));
+    worldState._removeObjectsByIds(ids);
+    worldState.emit('world:changed', {
+      reason: 'undo-array-placement',
+      objectIds: [...ids],
+    });
+    worldState.setSelection(this._prevSelection || []);
+  }
+}
+
+// =========================================================================
+// PHASE 3 COMMANDS: Level-A Asset Instances Removal & Restore Checkpoint
+// =========================================================================
+
+export class RemoveAssetInstancesCommand {
+  constructor({ assetId }) {
+    this.label = 'Remove Asset Instances from World';
+    this.assetId = assetId;
+    this._removedObjects = null;
+    this._reparentedChildren = null;
+    this._prevSelection = null;
+  }
+
+  execute(worldState) {
+    const asset = worldState.getAsset(this.assetId);
+    if (!asset) throw new Error(`Asset "${this.assetId}" không tồn tại.`);
+
+    if (!this._removedObjects) {
+      this._prevSelection = worldState.getSelection();
+      const instances = worldState.getInstancesByAsset(this.assetId);
+      const removeIdSet = new Set(instances.map((o) => o.objectId));
+      const allObjects = worldState.getObjects();
+      const orderedRemoved = [];
+      const added = new Set();
+
+      const addParentsFirst = (obj) => {
+        if (added.has(obj.objectId)) return;
+        if (obj.parentId && removeIdSet.has(obj.parentId)) {
+          const p = allObjects.find((x) => x.objectId === obj.parentId);
+          if (p) addParentsFirst(p);
+        }
+        added.add(obj.objectId);
+        orderedRemoved.push(obj);
+      };
+      for (const inst of instances) addParentsFirst(inst);
+      this._removedObjects = orderedRemoved;
+
+      this._reparentedChildren = [];
+      for (const obj of allObjects) {
+        if (removeIdSet.has(obj.objectId)) continue;
+        if (obj.parentId && removeIdSet.has(obj.parentId)) {
+          let ancId = obj.parentId;
+          while (ancId && removeIdSet.has(ancId)) {
+            const anc = allObjects.find((x) => x.objectId === ancId);
+            ancId = anc ? anc.parentId : null;
+          }
+          this._reparentedChildren.push({
+            childId: obj.objectId,
+            prevParentId: obj.parentId,
+            nextParentId: ancId ?? null,
+          });
+        }
+      }
+    }
+
+    return runWorldTransaction(worldState, () => {
+      for (const rel of this._reparentedChildren) {
+        worldState._patchObject(rel.childId, { parentId: rel.nextParentId });
+      }
+      const removeIds = new Set(this._removedObjects.map((o) => o.objectId));
+      if (removeIds.size > 0) {
+        worldState._removeObjectsByIds(removeIds);
+      }
+      worldState.emit('world:changed', {
+        reason: 'remove-from-world',
+        objectIds: [...removeIds],
+      });
+      worldState.emit('selection:changed', { selection: worldState.getSelection() });
+      return removeIds.size;
+    });
+  }
+
+  undo(worldState) {
+    if (!this._removedObjects) return;
+    for (const snap of this._removedObjects) {
+      worldState._insertObject(snap);
+    }
+    for (const rel of this._reparentedChildren) {
+      worldState._patchObject(rel.childId, { parentId: rel.prevParentId });
+    }
+    worldState.emit('world:changed', {
+      reason: 'undo-remove-from-world',
+      objectIds: this._removedObjects.map((o) => o.objectId),
+    });
+    worldState.setSelection(this._prevSelection || []);
+  }
+}
+
+export class RestoreCheckpointCommand {
+  constructor({ checkpointData, checkpointName = 'Checkpoint' }) {
+    this.label = `Restore "${checkpointName}"`;
+    this.checkpointData = deepClone(checkpointData);
+    this._prevWorld = null;
+    this._prevActiveZoneId = null;
+    this._prevSelection = null;
+  }
+
+  execute(worldState) {
+    if (!this._prevWorld) {
+      this._prevWorld = worldState.serializeWorld();
+      this._prevActiveZoneId = worldState.getActiveZoneId();
+      this._prevSelection = worldState.getSelection();
+    }
+
+    return runWorldTransaction(worldState, () => {
+      worldState.replaceWorldData(this.checkpointData, {
+        reason: 'restore-checkpoint',
+      });
+    });
+  }
+
+  undo(worldState) {
+    if (!this._prevWorld) return;
+    worldState.replaceWorldData(this._prevWorld, {
+      activeZoneId: this._prevActiveZoneId,
+      selection: this._prevSelection || [],
+      reason: 'undo-restore-checkpoint',
+    });
+  }
+}
+
+
+// ============================================================================
+// PHASE 4A: Materials, Lighting, Spawn Points, Collision
+// ============================================================================
+
+export class CreateMaterialCommand {
+  constructor({
+    name = null,
+    color = '#ffffff',
+    roughness = 0.6,
+    metalness = 0.1,
+  } = {}) {
+    this.label = 'Create Material';
+    this.name = name;
+    this.color = color;
+    this.roughness = Number(roughness);
+    this.metalness = Number(metalness);
+    this._snapshot = null;
+  }
+
+  execute(worldState) {
+    if (!Number.isFinite(this.roughness) || this.roughness < 0 || this.roughness > 1) {
+      throw new Error('Roughness phải nằm trong [0, 1].');
+    }
+    if (!Number.isFinite(this.metalness) || this.metalness < 0 || this.metalness > 1) {
+      throw new Error('Metalness phải nằm trong [0, 1].');
+    }
+    if (!this._snapshot) {
+      this._snapshot = {
+        materialId: worldState.generateMaterialId(),
+        name:
+          typeof this.name === 'string' && this.name.trim()
+            ? this.name.trim()
+            : worldState.generateMaterialName(),
+        color: this.color || '#ffffff',
+        roughness: round4(this.roughness),
+        metalness: round4(this.metalness),
+      };
+    }
+    worldState._insertMaterial(this._snapshot);
+    worldState.emit('world:changed', {
+      reason: 'create-material',
+      materialId: this._snapshot.materialId,
+    });
+    return deepClone(this._snapshot);
+  }
+
+  undo(worldState) {
+    if (!this._snapshot) return;
+    worldState._removeMaterialById(this._snapshot.materialId);
+    worldState.emit('world:changed', {
+      reason: 'undo-create-material',
+      materialId: this._snapshot.materialId,
+    });
+  }
+}
+
+export class UpdateMaterialCommand {
+  constructor({ materialId, patch }) {
+    this.label = 'Update Material';
+    this.materialId = materialId;
+    this.after = deepClone(patch || {});
+    this.before = null;
+  }
+
+  execute(worldState) {
+    const cur = worldState.getMaterial(this.materialId);
+    if (!cur) throw new Error(`Material "${this.materialId}" không tồn tại.`);
+
+    if (this.after.name !== undefined) {
+      if (typeof this.after.name !== 'string' || !this.after.name.trim()) {
+        throw new Error('Tên Material không được để trống.');
+      }
+      this.after.name = this.after.name.trim();
+    }
+    if (this.after.roughness !== undefined) {
+      const r = Number(this.after.roughness);
+      if (!Number.isFinite(r) || r < 0 || r > 1) {
+        throw new Error('Roughness phải nằm trong [0, 1].');
+      }
+      this.after.roughness = round4(r);
+    }
+    if (this.after.metalness !== undefined) {
+      const m = Number(this.after.metalness);
+      if (!Number.isFinite(m) || m < 0 || m > 1) {
+        throw new Error('Metalness phải nằm trong [0, 1].');
+      }
+      this.after.metalness = round4(m);
+    }
+
+    if (!this.before) {
+      this.before = {};
+      if (this.after.name !== undefined) this.before.name = cur.name;
+      if (this.after.color !== undefined) this.before.color = cur.color;
+      if (this.after.roughness !== undefined) this.before.roughness = cur.roughness;
+      if (this.after.metalness !== undefined) this.before.metalness = cur.metalness;
+    }
+
+    worldState._patchMaterial(this.materialId, this.after);
+    worldState.emit('world:changed', {
+      reason: 'update-material',
+      materialId: this.materialId,
+    });
+    return worldState.getMaterial(this.materialId);
+  }
+
+  undo(worldState) {
+    if (!this.before) return;
+    worldState._patchMaterial(this.materialId, this.before);
+    worldState.emit('world:changed', {
+      reason: 'undo-update-material',
+      materialId: this.materialId,
+    });
+  }
+}
+
+export class AssignObjectMaterialCommand {
+  constructor({ objectId = null, objectIds = null, materialRef = null }) {
+    this.label = 'Assign Material';
+    this.targetIds = Array.isArray(objectIds)
+      ? [...new Set(objectIds)]
+      : objectId
+      ? [objectId]
+      : [];
+    this.materialRef = materialRef ?? null;
+    this._beforeList = null;
+  }
+
+  execute(worldState) {
+    if (this.targetIds.length === 0) {
+      throw new Error('Không có Object nào để gán Material.');
+    }
+    if (this.materialRef !== null && !worldState.hasMaterial(this.materialRef)) {
+      throw new Error(`Material "${this.materialRef}" không tồn tại.`);
+    }
+    if (!this._beforeList) {
+      this._beforeList = this.targetIds.map((id) => {
+        const obj = worldState.getObject(id);
+        if (!obj) throw new Error(`Object "${id}" không tồn tại.`);
+        return { objectId: id, materialRef: obj.materialRef ?? null };
+      });
+    }
+    for (const id of this.targetIds) {
+      worldState._patchObject(id, { materialRef: this.materialRef });
+    }
+    worldState.emit('world:changed', {
+      reason: 'assign-material',
+      objectIds: this.targetIds,
+    });
+  }
+
+  undo(worldState) {
+    if (!this._beforeList) return;
+    for (const item of this._beforeList) {
+      worldState._patchObject(item.objectId, { materialRef: item.materialRef });
+    }
+    worldState.emit('world:changed', {
+      reason: 'undo-assign-material',
+      objectIds: this._beforeList.map((i) => i.objectId),
+    });
+  }
+}
+
+export class DeleteMaterialCommand {
+  /**
+   * mode: 'block' | 'replace'
+   * replacementMaterialId: string | null (null = reset to asset default material)
+   */
+  constructor({
+    materialId,
+    mode = 'block',
+    replacementMaterialId = null,
+  }) {
+    this.label = 'Delete Material';
+    this.materialId = materialId;
+    this.mode = mode;
+    this.replacementMaterialId = replacementMaterialId ?? null;
+    this._snapshot = null;
+    this._affected = null;
+  }
+
+  execute(worldState) {
+    const mat = worldState.getMaterial(this.materialId);
+    if (!mat) throw new Error(`Material "${this.materialId}" không tồn tại.`);
+
+    const users = worldState.getObjectsByMaterial(this.materialId);
+    if (users.length > 0 && this.mode === 'block') {
+      throw new Error(
+        `Material "${mat.name}" đang được ${users.length} Object sử dụng. Hãy chọn Replace hoặc Cancel.`
+      );
+    }
+    if (this.replacementMaterialId !== null) {
+      if (this.replacementMaterialId === this.materialId) {
+        throw new Error('Material thay thế phải khác Material bị xóa.');
+      }
+      if (!worldState.hasMaterial(this.replacementMaterialId)) {
+        throw new Error(`Material thay thế "${this.replacementMaterialId}" không tồn tại.`);
+      }
+    }
+
+    if (!this._snapshot) {
+      this._snapshot = mat;
+      this._affected = users.map((u) => ({
+        objectId: u.objectId,
+        prevMaterialRef: u.materialRef,
+      }));
+    }
+
+    return runWorldTransaction(worldState, () => {
+      for (const rel of this._affected) {
+        worldState._patchObject(rel.objectId, {
+          materialRef: this.replacementMaterialId,
+        });
+      }
+      worldState._removeMaterialById(this.materialId);
+      worldState.emit('world:changed', {
+        reason: 'delete-material',
+        materialId: this.materialId,
+        objectIds: this._affected.map((a) => a.objectId),
+      });
+    });
+  }
+
+  undo(worldState) {
+    if (!this._snapshot) return;
+    worldState._insertMaterial(this._snapshot);
+    for (const rel of this._affected || []) {
+      worldState._patchObject(rel.objectId, { materialRef: rel.prevMaterialRef });
+    }
+    worldState.emit('world:changed', {
+      reason: 'undo-delete-material',
+      materialId: this.materialId,
+      objectIds: (this._affected || []).map((a) => a.objectId),
+    });
+  }
+}
+
+export class CreateLightCommand {
+  constructor({
+    kind = 'point',
+    name = null,
+    color = '#fff4d6',
+    intensity = 1.5,
+    position = [0, 6, 0],
+    rotation = [-45, 30, 0],
+    zoneId = null,
+  } = {}) {
+    this.label = 'Create Light';
+    this.kind = kind;
+    this.name = name;
+    this.color = color;
+    this.intensity = Number(intensity);
+    this.position = [...position];
+    this.rotation = [...rotation];
+    this.zoneId = zoneId ?? null;
+    this._snapshot = null;
+  }
+
+  execute(worldState) {
+    if (!['directional', 'point', 'ambient'].includes(this.kind)) {
+      throw new Error(`Loại Light không hợp lệ: "${this.kind}".`);
+    }
+    const resolvedZoneId = this.zoneId || worldState.getActiveZoneId();
+    if (!worldState.hasZone(resolvedZoneId)) {
+      throw new Error(`Zone "${resolvedZoneId}" không tồn tại.`);
+    }
+    if (!Number.isFinite(this.intensity) || this.intensity < 0) {
+      throw new Error('Cường độ sáng (intensity) phải >= 0.');
+    }
+
+    if (!this._snapshot) {
+      this._snapshot = {
+        lightId: worldState.generateLightId(),
+        name:
+          typeof this.name === 'string' && this.name.trim()
+            ? this.name.trim()
+            : worldState.generateLightName(this.kind),
+        kind: this.kind,
+        color: this.color || '#fff4d6',
+        intensity: round4(this.intensity),
+        position: this.position.map((v) => round4(Number(v) || 0)),
+        rotation: this.rotation.map((v) => round4(Number(v) || 0)),
+        zoneId: resolvedZoneId,
+        visible: true,
+      };
+    }
+
+    worldState._insertLight(this._snapshot);
+    worldState.emit('world:changed', {
+      reason: 'create-light',
+      lightId: this._snapshot.lightId,
+    });
+    return deepClone(this._snapshot);
+  }
+
+  undo(worldState) {
+    if (!this._snapshot) return;
+    worldState._removeLightById(this._snapshot.lightId);
+    worldState.emit('world:changed', {
+      reason: 'undo-create-light',
+      lightId: this._snapshot.lightId,
+    });
+  }
+}
+
+export class UpdateLightCommand {
+  constructor({ lightId, patch }) {
+    this.label = 'Update Light';
+    this.lightId = lightId;
+    this.after = deepClone(patch || {});
+    this.before = null;
+  }
+
+  execute(worldState) {
+    const cur = worldState.getLight(this.lightId);
+    if (!cur) throw new Error(`Light "${this.lightId}" không tồn tại.`);
+
+    if (this.after.intensity !== undefined) {
+      const val = Number(this.after.intensity);
+      if (!Number.isFinite(val) || val < 0) {
+        throw new Error('Intensity phải >= 0.');
+      }
+      this.after.intensity = round4(val);
+    }
+    if (this.after.zoneId !== undefined && !worldState.hasZone(this.after.zoneId)) {
+      throw new Error(`Zone "${this.after.zoneId}" không tồn tại.`);
+    }
+    if (this.after.position) {
+      this.after.position = this.after.position.map((v) => round4(Number(v) || 0));
+    }
+    if (this.after.rotation) {
+      this.after.rotation = this.after.rotation.map((v) => round4(Number(v) || 0));
+    }
+
+    if (!this.before) {
+      this.before = {};
+      for (const k of Object.keys(this.after)) {
+        this.before[k] = deepClone(cur[k]);
+      }
+    }
+
+    worldState._patchLight(this.lightId, this.after);
+    worldState.emit('world:changed', {
+      reason: 'update-light',
+      lightId: this.lightId,
+    });
+    return worldState.getLight(this.lightId);
+  }
+
+  undo(worldState) {
+    if (!this.before) return;
+    worldState._patchLight(this.lightId, this.before);
+    worldState.emit('world:changed', {
+      reason: 'undo-update-light',
+      lightId: this.lightId,
+    });
+  }
+}
+
+export class DeleteLightCommand {
+  constructor({ lightId }) {
+    this.label = 'Delete Light';
+    this.lightId = lightId;
+    this._snapshot = null;
+  }
+
+  execute(worldState) {
+    const cur = worldState.getLight(this.lightId);
+    if (!cur) throw new Error(`Light "${this.lightId}" không tồn tại.`);
+    if (!this._snapshot) this._snapshot = cur;
+    worldState._removeLightById(this.lightId);
+    worldState.emit('world:changed', {
+      reason: 'delete-light',
+      lightId: this.lightId,
+    });
+  }
+
+  undo(worldState) {
+    if (!this._snapshot) return;
+    worldState._insertLight(this._snapshot);
+    worldState.emit('world:changed', {
+      reason: 'undo-delete-light',
+      lightId: this._snapshot.lightId,
+    });
+  }
+}
+
+export class CreateSpawnPointCommand {
+  constructor({
+    name = null,
+    position = [0, 0, 0],
+    rotation = [0, 0, 0],
+    zoneId = null,
+    tag = 'PlayerStart',
+  } = {}) {
+    this.label = 'Create Spawn Point';
+    this.name = name;
+    this.position = [...position];
+    this.rotation = [...rotation];
+    this.zoneId = zoneId ?? null;
+    this.tag = tag;
+    this._snapshot = null;
+  }
+
+  execute(worldState) {
+    const resolvedZoneId = this.zoneId || worldState.getActiveZoneId();
+    if (!worldState.hasZone(resolvedZoneId)) {
+      throw new Error(`Zone "${resolvedZoneId}" không tồn tại.`);
+    }
+    if (!this._snapshot) {
+      this._snapshot = {
+        spawnId: worldState.generateSpawnId(),
+        name:
+          typeof this.name === 'string' && this.name.trim()
+            ? this.name.trim()
+            : worldState.generateSpawnName(),
+        zoneId: resolvedZoneId,
+        position: this.position.map((v) => round4(Number(v) || 0)),
+        rotation: this.rotation.map((v) => round4(Number(v) || 0)),
+        tag: typeof this.tag === 'string' ? this.tag.trim() || 'PlayerStart' : 'PlayerStart',
+      };
+    }
+    worldState._insertSpawnPoint(this._snapshot);
+    worldState.emit('world:changed', {
+      reason: 'create-spawn',
+      spawnId: this._snapshot.spawnId,
+    });
+    return deepClone(this._snapshot);
+  }
+
+  undo(worldState) {
+    if (!this._snapshot) return;
+    worldState._removeSpawnPointById(this._snapshot.spawnId);
+    worldState.emit('world:changed', {
+      reason: 'undo-create-spawn',
+      spawnId: this._snapshot.spawnId,
+    });
+  }
+}
+
+export class UpdateSpawnPointCommand {
+  constructor({ spawnId, patch }) {
+    this.label = 'Update Spawn Point';
+    this.spawnId = spawnId;
+    this.after = deepClone(patch || {});
+    this.before = null;
+  }
+
+  execute(worldState) {
+    const cur = worldState.getSpawnPoint(this.spawnId);
+    if (!cur) throw new Error(`SpawnPoint "${this.spawnId}" không tồn tại.`);
+    if (this.after.zoneId !== undefined && !worldState.hasZone(this.after.zoneId)) {
+      throw new Error(`Zone "${this.after.zoneId}" không tồn tại.`);
+    }
+    if (this.after.position) {
+      this.after.position = this.after.position.map((v) => round4(Number(v) || 0));
+    }
+    if (this.after.rotation) {
+      this.after.rotation = this.after.rotation.map((v) => round4(Number(v) || 0));
+    }
+    if (!this.before) {
+      this.before = {};
+      for (const k of Object.keys(this.after)) {
+        this.before[k] = deepClone(cur[k]);
+      }
+    }
+    worldState._patchSpawnPoint(this.spawnId, this.after);
+    worldState.emit('world:changed', {
+      reason: 'update-spawn',
+      spawnId: this.spawnId,
+    });
+    return worldState.getSpawnPoint(this.spawnId);
+  }
+
+  undo(worldState) {
+    if (!this.before) return;
+    worldState._patchSpawnPoint(this.spawnId, this.before);
+    worldState.emit('world:changed', {
+      reason: 'undo-update-spawn',
+      spawnId: this.spawnId,
+    });
+  }
+}
+
+export class DeleteSpawnPointCommand {
+  constructor({ spawnId }) {
+    this.label = 'Delete Spawn Point';
+    this.spawnId = spawnId;
+    this._snapshot = null;
+  }
+
+  execute(worldState) {
+    const cur = worldState.getSpawnPoint(this.spawnId);
+    if (!cur) throw new Error(`SpawnPoint "${this.spawnId}" không tồn tại.`);
+    if (!this._snapshot) this._snapshot = cur;
+    worldState._removeSpawnPointById(this.spawnId);
+    worldState.emit('world:changed', {
+      reason: 'delete-spawn',
+      spawnId: this.spawnId,
+    });
+  }
+
+  undo(worldState) {
+    if (!this._snapshot) return;
+    worldState._insertSpawnPoint(this._snapshot);
+    worldState.emit('world:changed', {
+      reason: 'undo-delete-spawn',
+      spawnId: this._snapshot.spawnId,
+    });
+  }
+}
+
+export class UpdateObjectCollisionCommand {
+  constructor({ objectId, type = 'box', size = null, baseCollisionSize = null }) {
+    this.label = 'Update Collision';
+    this.objectId = objectId;
+    this.type = type === 'none' ? 'none' : 'box';
+    this.size = size ? [...size] : null;
+    this.baseCollisionSize = baseCollisionSize ? [...baseCollisionSize] : null;
+    this._before = null;
+  }
+
+  execute(worldState) {
+    const cur = worldState.getObject(this.objectId);
+    if (!cur) throw new Error(`Object "${this.objectId}" không tồn tại.`);
+    if (!this._before) {
+      this._before = {
+        collision: deepClone(cur.collision || createDefaultCollision()),
+        metadata: deepClone(cur.metadata || {}),
+      };
+    }
+    const nextMeta = deepClone(cur.metadata || {});
+    if (this.baseCollisionSize) {
+      nextMeta._baseCollisionSize = this.baseCollisionSize.map((v) =>
+        round4(Math.max(0.01, Number(v) || 1))
+      );
+    }
+    const base = nextMeta._baseCollisionSize || [1, 1, 1];
+    const nextSize =
+      this.type === 'none'
+        ? [0, 0, 0]
+        : this.size
+        ? this.size.map((v) => round4(Math.max(0, Number(v) || 0)))
+        : computeCollisionBoxSize(base, cur.transform.rotation, cur.transform.scale);
+
+    worldState._patchObject(this.objectId, {
+      collision: { type: this.type, size: nextSize },
+      metadata: nextMeta,
+    });
+    worldState.emit('world:changed', {
+      reason: 'update-collision',
+      objectIds: [this.objectId],
+    });
+    return worldState.getObject(this.objectId);
+  }
+
+  undo(worldState) {
+    if (!this._before) return;
+    worldState._patchObject(this.objectId, {
+      collision: this._before.collision,
+      metadata: this._before.metadata,
+    });
+    worldState.emit('world:changed', {
+      reason: 'undo-update-collision',
+      objectIds: [this.objectId],
+    });
+  }
+}
+
+// ============================================================================
+// PHASE 4B: Triggers, Prefabs, Buildings
+// ============================================================================
+
+export class CreateTriggerCommand {
+  constructor({
+    name = null,
+    zoneId = null,
+    bounds = { min: [-2, 0, -2], max: [2, 3, 2] },
+    onEnter = '',
+    onExit = '',
+  } = {}) {
+    this.label = 'Create Trigger';
+    this.name = name;
+    this.zoneId = zoneId ?? null;
+    this.bounds = deepClone(bounds);
+    this.onEnter = String(onEnter ?? '');
+    this.onExit = String(onExit ?? '');
+    this._snapshot = null;
+  }
+
+  execute(worldState) {
+    const resolvedZoneId = this.zoneId || worldState.getActiveZoneId();
+    if (!worldState.hasZone(resolvedZoneId)) {
+      throw new Error(`Zone "${resolvedZoneId}" không tồn tại.`);
+    }
+    const bErrs = validateZoneBounds(this.bounds, 'Trigger');
+    if (bErrs.length > 0) throw new Error(bErrs.join(' '));
+
+    if (!this._snapshot) {
+      this._snapshot = {
+        triggerId: worldState.generateTriggerId(),
+        name:
+          typeof this.name === 'string' && this.name.trim()
+            ? this.name.trim()
+            : worldState.generateTriggerName(),
+        zoneId: resolvedZoneId,
+        bounds: deepClone(this.bounds),
+        onEnter: this.onEnter,
+        onExit: this.onExit,
+      };
+    }
+
+    worldState._insertTrigger(this._snapshot);
+    worldState.emit('world:changed', {
+      reason: 'create-trigger',
+      triggerId: this._snapshot.triggerId,
+    });
+    return deepClone(this._snapshot);
+  }
+
+  undo(worldState) {
+    if (!this._snapshot) return;
+    worldState._removeTriggerById(this._snapshot.triggerId);
+    worldState.emit('world:changed', {
+      reason: 'undo-create-trigger',
+      triggerId: this._snapshot.triggerId,
+    });
+  }
+}
+
+export class UpdateTriggerCommand {
+  constructor({ triggerId, patch }) {
+    this.label = 'Update Trigger';
+    this.triggerId = triggerId;
+    this.after = deepClone(patch || {});
+    this.before = null;
+  }
+
+  execute(worldState) {
+    const cur = worldState.getTrigger(this.triggerId);
+    if (!cur) throw new Error(`Trigger "${this.triggerId}" không tồn tại.`);
+    if (this.after.bounds) {
+      const bErrs = validateZoneBounds(this.after.bounds, `Trigger "${this.triggerId}"`);
+      if (bErrs.length > 0) throw new Error(bErrs.join(' '));
+    }
+    if (this.after.zoneId !== undefined && !worldState.hasZone(this.after.zoneId)) {
+      throw new Error(`Zone "${this.after.zoneId}" không tồn tại.`);
+    }
+    if (!this.before) {
+      this.before = {};
+      for (const k of Object.keys(this.after)) {
+        this.before[k] = deepClone(cur[k]);
+      }
+    }
+    worldState._patchTrigger(this.triggerId, this.after);
+    worldState.emit('world:changed', {
+      reason: 'update-trigger',
+      triggerId: this.triggerId,
+    });
+    return worldState.getTrigger(this.triggerId);
+  }
+
+  undo(worldState) {
+    if (!this.before) return;
+    worldState._patchTrigger(this.triggerId, this.before);
+    worldState.emit('world:changed', {
+      reason: 'undo-update-trigger',
+      triggerId: this.triggerId,
+    });
+  }
+}
+
+export class DeleteTriggerCommand {
+  constructor({ triggerId }) {
+    this.label = 'Delete Trigger';
+    this.triggerId = triggerId;
+    this._snapshot = null;
+  }
+
+  execute(worldState) {
+    const cur = worldState.getTrigger(this.triggerId);
+    if (!cur) throw new Error(`Trigger "${this.triggerId}" không tồn tại.`);
+    if (!this._snapshot) this._snapshot = cur;
+    worldState._removeTriggerById(this.triggerId);
+    worldState.emit('world:changed', {
+      reason: 'delete-trigger',
+      triggerId: this.triggerId,
+    });
+  }
+
+  undo(worldState) {
+    if (!this._snapshot) return;
+    worldState._insertTrigger(this._snapshot);
+    worldState.emit('world:changed', {
+      reason: 'undo-delete-trigger',
+      triggerId: this._snapshot.triggerId,
+    });
+  }
+}
+
+export class CreateBuildingCommand extends CreateObjectCommand {
+  constructor({
+    name = null,
+    floors = 1,
+    tag = 'Building',
+    zoneId = null,
+    parentId = null,
+    transform = null,
+  } = {}) {
+    super({
+      type: 'building',
+      name,
+      zoneId,
+      parentId,
+      transform,
+      metadata: {
+        floors: Math.max(1, Number.parseInt(floors, 10) || 1),
+        tag: typeof tag === 'string' && tag.trim() ? tag.trim() : 'Building',
+      },
+    });
+  }
+}
+
+export class CreatePrefabCommand {
+  constructor({ name = null, sourceIds = null, objectIds = null } = {}) {
+    this.label = 'Create Prefab';
+    this.name = name;
+    this.sourceIds = Array.isArray(objectIds)
+      ? [...new Set(objectIds)]
+      : Array.isArray(sourceIds)
+      ? [...new Set(sourceIds)]
+      : [];
+    this._snapshot = null;
+  }
+
+  execute(worldState) {
+    if (!this._snapshot) {
+      if (this.sourceIds.length === 0) {
+        throw new Error('Chọn ít nhất 1 Object/Group/Building để tạo Prefab.');
+      }
+      const sourceSet = new Set(this.sourceIds);
+      const topRoots = [];
+      for (const id of this.sourceIds) {
+        const obj = worldState.getObject(id);
+        if (!obj) throw new Error(`Object "${id}" không tồn tại.`);
+        let hasAnc = false;
+        let cur = obj;
+        while (cur && cur.parentId) {
+          if (sourceSet.has(cur.parentId)) {
+            hasAnc = true;
+            break;
+          }
+          cur = worldState.getObject(cur.parentId);
+        }
+        if (!hasAnc) topRoots.push(obj);
+      }
+
+      const nodes = [];
+      const localIdMap = new Map();
+      let localCounter = 1;
+      const nextLocalId = () => `n_${localCounter++}`;
+
+      const appendSubtree = (srcObj, parentLocalId, overrideTransform = null) => {
+        const lid = nextLocalId();
+        localIdMap.set(srcObj.objectId, lid);
+        // Prefab stores structure + assetId ONLY (strips materialRef & world placement root offset)
+        nodes.push({
+          localId: lid,
+          parentLocalId,
+          type: isContainerType(srcObj.type) ? srcObj.type : 'object',
+          name: srcObj.name,
+          assetId: isContainerType(srcObj.type) ? null : srcObj.assetId,
+          transform: deepClone(overrideTransform || srcObj.transform),
+          collision: srcObj.collision ? deepClone(srcObj.collision) : null,
+          metadata: deepClone(srcObj.metadata || {}),
+        });
+        for (const child of worldState.getChildren(srcObj.objectId)) {
+          appendSubtree(child, lid, null);
+        }
+      };
+
+      if (topRoots.length === 1) {
+        const rootTf = deepClone(topRoots[0].transform);
+        rootTf.position = [0, 0, 0];
+        appendSubtree(topRoots[0], null, rootTf);
+      } else {
+        const syntheticRootId = nextLocalId();
+        nodes.push({
+          localId: syntheticRootId,
+          parentLocalId: null,
+          type: 'group',
+          name: this.name?.trim() || 'PrefabRoot',
+          assetId: null,
+          transform: createDefaultTransform(),
+          collision: { type: 'none', size: [0, 0, 0] },
+          metadata: {},
+        });
+        for (const root of topRoots) {
+          appendSubtree(root, syntheticRootId, null);
+        }
+      }
+
+      this._snapshot = {
+        prefabId: worldState.generatePrefabId(),
+        name:
+          typeof this.name === 'string' && this.name.trim()
+            ? this.name.trim()
+            : worldState.generatePrefabName(),
+        nodes,
+      };
+    }
+
+    worldState._insertPrefab(this._snapshot);
+    worldState.emit('world:changed', {
+      reason: 'create-prefab',
+      prefabId: this._snapshot.prefabId,
+    });
+    return deepClone(this._snapshot);
+  }
+
+  undo(worldState) {
+    if (!this._snapshot) return;
+    worldState._removePrefabById(this._snapshot.prefabId);
+    worldState.emit('world:changed', {
+      reason: 'undo-create-prefab',
+      prefabId: this._snapshot.prefabId,
+    });
+  }
+}
+
+export class InstantiatePrefabCommand {
+  constructor({ prefabId, zoneId = null, position = [0, 0, 0] }) {
+    this.label = 'Instantiate Prefab';
+    this.prefabId = prefabId;
+    this.zoneId = zoneId ?? null;
+    this.position = [...position];
+    this._createdObjects = null;
+    this._rootId = null;
+    this._prevSelection = null;
+  }
+
+  execute(worldState) {
+    const prefab = worldState.getPrefab(this.prefabId);
+    if (!prefab) throw new Error(`Prefab "${this.prefabId}" không tồn tại.`);
+    const resolvedZoneId = this.zoneId || worldState.getActiveZoneId();
+    if (!worldState.hasZone(resolvedZoneId)) {
+      throw new Error(`Zone "${resolvedZoneId}" không tồn tại.`);
+    }
+
+    if (!this._createdObjects) {
+      this._prevSelection = worldState.getSelection();
+      const idMap = new Map();
+      for (const node of prefab.nodes) {
+        idMap.set(node.localId, worldState.generateObjectId());
+      }
+      this._createdObjects = [];
+      for (const node of prefab.nodes) {
+        const objId = idMap.get(node.localId);
+        const parentId = node.parentLocalId ? idMap.get(node.parentLocalId) ?? null : null;
+        const tf = deepClone(node.transform || createDefaultTransform());
+        if (parentId === null) {
+          tf.position = [
+            round4(Number(this.position[0]) || 0),
+            round4(Number(this.position[1]) || 0),
+            round4(Number(this.position[2]) || 0),
+          ];
+          this._rootId = objId;
+        }
+        const snap = {
+          objectId: objId,
+          type: isContainerType(node.type) ? node.type : 'object',
+          name: node.name || worldState.generateObjectName(),
+          assetId: isContainerType(node.type) ? null : node.assetId,
+          zoneId: resolvedZoneId,
+          parentId,
+          materialRef: null,
+          prefabRef: { prefabId: this.prefabId, nodeLocalId: node.localId },
+          collision: node.collision
+            ? deepClone(node.collision)
+            : isContainerType(node.type)
+            ? { type: 'none', size: [0, 0, 0] }
+            : createDefaultCollision(
+                computeCollisionBoxSize([1, 1, 1], tf.rotation, tf.scale)
+              ),
+          transform: tf,
+          visible: true,
+          metadata: deepClone(node.metadata || {}),
+        };
+        this._createdObjects.push(snap);
+      }
+    }
+
+    return runWorldTransaction(worldState, () => {
+      for (const obj of this._createdObjects) {
+        worldState._insertObject(obj);
+      }
+      worldState.emit('world:changed', {
+        reason: 'instantiate-prefab',
+        objectIds: this._createdObjects.map((o) => o.objectId),
+      });
+      if (this._rootId) worldState.setSelection([this._rootId]);
+      return deepClone(this._createdObjects);
+    });
+  }
+
+  undo(worldState) {
+    if (!this._createdObjects) return;
+    const ids = new Set(this._createdObjects.map((o) => o.objectId));
+    worldState._removeObjectsByIds(ids);
+    worldState.emit('world:changed', {
+      reason: 'undo-instantiate-prefab',
+      objectIds: [...ids],
+    });
+    worldState.setSelection(this._prevSelection || []);
+  }
+}
+
+export class UpdatePrefabCommand {
+  /**
+   * mode: 'prefab-only' | 'update-instances'
+   */
+  constructor({
+    prefabId,
+    name = undefined,
+    nodes = undefined,
+    mode = 'update-instances',
+  }) {
+    this.label = 'Update Prefab';
+    this.prefabId = prefabId;
+    this.name = name;
+    this.nodes = nodes ? deepClone(nodes) : undefined;
+    this.mode = mode === 'prefab-only' ? 'prefab-only' : 'update-instances';
+    this._beforePrefab = null;
+    this._afterPrefab = null;
+    this._beforeWorld = null;
+    this._afterWorld = null;
+  }
+
+  execute(worldState) {
+    const cur = worldState.getPrefab(this.prefabId);
+    if (!cur) throw new Error(`Prefab "${this.prefabId}" không tồn tại.`);
+
+    if (!this._beforePrefab) {
+      this._beforePrefab = deepClone(cur);
+      this._afterPrefab = {
+        prefabId: cur.prefabId,
+        name:
+          typeof this.name === 'string' && this.name.trim()
+            ? this.name.trim()
+            : cur.name,
+        nodes: this.nodes ? deepClone(this.nodes) : deepClone(cur.nodes),
+      };
+    }
+
+    if (this.mode === 'prefab-only') {
+      worldState._patchPrefab(this.prefabId, {
+        name: this._afterPrefab.name,
+        nodes: this._afterPrefab.nodes,
+      });
+      worldState.emit('world:changed', {
+        reason: 'update-prefab-only',
+        prefabId: this.prefabId,
+      });
+      return worldState.getPrefab(this.prefabId);
+    }
+
+    // Re-run via cached world snapshot if Redo
+    if (this._afterWorld) {
+      worldState.replaceWorldData(this._afterWorld, {
+        reason: 'update-prefab-instances',
+      });
+      return worldState.getPrefab(this.prefabId);
+    }
+
+    this._beforeWorld = worldState.serializeWorld();
+
+    return runWorldTransaction(worldState, () => {
+      worldState._patchPrefab(this.prefabId, {
+        name: this._afterPrefab.name,
+        nodes: this._afterPrefab.nodes,
+      });
+
+      const allLinked = worldState.getObjectsByPrefab(this.prefabId);
+      const linkedSet = new Set(allLinked.map((o) => o.objectId));
+      const rootObjects = allLinked.filter(
+        (o) => !o.parentId || !linkedSet.has(o.parentId)
+      );
+      const masterRootNode =
+        this._afterPrefab.nodes.find((n) => !n.parentLocalId) ||
+        this._afterPrefab.nodes[0];
+
+      for (const rootObj of rootObjects) {
+        const subtree = [rootObj, ...worldState.getDescendants(rootObj.objectId)].filter(
+          (o) => o.prefabRef?.prefabId === this.prefabId
+        );
+        const byLocalId = new Map();
+        for (const o of subtree) {
+          if (o.prefabRef?.nodeLocalId) {
+            byLocalId.set(o.prefabRef.nodeLocalId, o);
+          }
+        }
+        const nextLocalIds = new Set(this._afterPrefab.nodes.map((n) => n.localId));
+        const idMap = new Map();
+
+        // Reuse existing objectIds for matching nodeLocalIds; allocate new ones for new nodes
+        for (const node of this._afterPrefab.nodes) {
+          const existing = byLocalId.get(node.localId);
+          idMap.set(node.localId, existing ? existing.objectId : worldState.generateObjectId());
+        }
+
+        // Remove nodes deleted from prefab master
+        const toDeleteIds = new Set();
+        for (const o of subtree) {
+          const lid = o.prefabRef?.nodeLocalId;
+          if (!lid || !nextLocalIds.has(lid)) {
+            toDeleteIds.add(o.objectId);
+          }
+        }
+        if (toDeleteIds.size > 0) {
+          worldState._removeObjectsByIds(toDeleteIds);
+        }
+
+        // Upsert nodes preserving root world placement & per-instance materialRef
+        for (const node of this._afterPrefab.nodes) {
+          const existing = byLocalId.get(node.localId);
+          const objId = idMap.get(node.localId);
+          const isRootNode = node.localId === masterRootNode.localId;
+          const parentId = isRootNode
+            ? rootObj.parentId ?? null
+            : idMap.get(node.parentLocalId) ?? rootObj.objectId;
+          const preservedMaterialRef = existing ? existing.materialRef ?? null : null;
+          const targetTf = isRootNode
+            ? deepClone(rootObj.transform)
+            : deepClone(node.transform || createDefaultTransform());
+
+          const nextPayload = {
+            objectId: objId,
+            type: isContainerType(node.type) ? node.type : 'object',
+            name: node.name || existing?.name || worldState.generateObjectName(),
+            assetId: isContainerType(node.type) ? null : node.assetId,
+            zoneId: rootObj.zoneId,
+            parentId,
+            materialRef: preservedMaterialRef,
+            prefabRef: { prefabId: this.prefabId, nodeLocalId: node.localId },
+            collision: node.collision
+              ? deepClone(node.collision)
+              : isContainerType(node.type)
+              ? { type: 'none', size: [0, 0, 0] }
+              : createDefaultCollision(
+                  computeCollisionBoxSize([1, 1, 1], targetTf.rotation, targetTf.scale)
+                ),
+            transform: targetTf,
+            visible: existing ? existing.visible : true,
+            metadata: deepClone(node.metadata || {}),
+          };
+
+          if (existing) {
+            worldState._patchObject(objId, nextPayload);
+          } else {
+            worldState._insertObject(nextPayload);
+          }
+        }
+      }
+
+      this._afterWorld = worldState.serializeWorld();
+      worldState.emit('world:changed', {
+        reason: 'update-prefab-instances',
+        prefabId: this.prefabId,
+      });
+      return worldState.getPrefab(this.prefabId);
+    });
+  }
+
+  undo(worldState) {
+    if (this.mode === 'prefab-only') {
+      if (!this._beforePrefab) return;
+      worldState._patchPrefab(this.prefabId, {
+        name: this._beforePrefab.name,
+        nodes: this._beforePrefab.nodes,
+      });
+      worldState.emit('world:changed', {
+        reason: 'undo-update-prefab-only',
+        prefabId: this.prefabId,
+      });
+      return;
+    }
+    if (!this._beforeWorld) return;
+    worldState.replaceWorldData(this._beforeWorld, {
+      reason: 'undo-update-prefab-instances',
+    });
+  }
+}
+
+export class DeletePrefabCommand {
+  /**
+   * mode: 'block' | 'unpack'
+   */
+  constructor({ prefabId, mode = 'block' }) {
+    this.label = 'Delete Prefab';
+    this.prefabId = prefabId;
+    this.mode = mode;
+    this._snapshot = null;
+    this._unpackedRefs = null;
+  }
+
+  execute(worldState) {
+    const pf = worldState.getPrefab(this.prefabId);
+    if (!pf) throw new Error(`Prefab "${this.prefabId}" không tồn tại.`);
+    const linked = worldState.getObjectsByPrefab(this.prefabId);
+    if (linked.length > 0 && this.mode === 'block') {
+      throw new Error(
+        `Prefab "${pf.name}" đang được ${linked.length} node sử dụng. Hãy chọn Unpack hoặc Cancel.`
+      );
+    }
+
+    if (!this._snapshot) {
+      this._snapshot = pf;
+      this._unpackedRefs = linked.map((o) => ({
+        objectId: o.objectId,
+        prefabRef: deepClone(o.prefabRef),
+      }));
+    }
+
+    return runWorldTransaction(worldState, () => {
+      for (const rel of this._unpackedRefs) {
+        worldState._patchObject(rel.objectId, { prefabRef: null });
+      }
+      worldState._removePrefabById(this.prefabId);
+      worldState.emit('world:changed', {
+        reason: 'delete-prefab',
+        prefabId: this.prefabId,
+      });
+    });
+  }
+
+  undo(worldState) {
+    if (!this._snapshot) return;
+    worldState._insertPrefab(this._snapshot);
+    for (const rel of this._unpackedRefs || []) {
+      worldState._patchObject(rel.objectId, { prefabRef: rel.prefabRef });
+    }
+    worldState.emit('world:changed', {
+      reason: 'undo-delete-prefab',
+      prefabId: this.prefabId,
+    });
+  }
+}
+
+// ============================================================================
+// PHASE 4C: Heightmap RLE & Terrain Brush + Snap to Terrain
+// ============================================================================
+
+export function encodeHeightmapRLE(floatArray) {
+  if (!floatArray || floatArray.length === 0) return [];
+  const runs = [];
+  let prev = round4(Number(floatArray[0]) || 0);
+  let count = 1;
+  for (let i = 1; i < floatArray.length; i += 1) {
+    const val = round4(Number(floatArray[i]) || 0);
+    if (val === prev) {
+      count += 1;
+    } else {
+      runs.push(count, prev);
+      prev = val;
+      count = 1;
+    }
+  }
+  runs.push(count, prev);
+  return runs;
+}
+
+export function decodeHeightmapRLE(runs, expectedLength = null) {
+  const out = [];
+  if (!Array.isArray(runs) || runs.length === 0) {
+    if (Number.isInteger(expectedLength) && expectedLength > 0) {
+      return new Array(expectedLength).fill(0);
+    }
+    return out;
+  }
+  if (Array.isArray(runs[0])) {
+    for (const entry of runs) {
+      const count = Math.max(0, Number.parseInt(entry[0], 10) || 0);
+      const val = Number(entry[1]) || 0;
+      for (let i = 0; i < count; i += 1) out.push(val);
+    }
+  } else {
+    for (let i = 0; i < runs.length; i += 2) {
+      const count = Math.max(0, Number.parseInt(runs[i], 10) || 0);
+      const val = Number(runs[i + 1]) || 0;
+      for (let k = 0; k < count; k += 1) out.push(val);
+    }
+  }
+  if (Number.isInteger(expectedLength) && expectedLength > 0) {
+    while (out.length < expectedLength) out.push(0);
+    if (out.length > expectedLength) out.length = expectedLength;
+  }
+  return out;
+}
+
+export function sampleTerrainHeightAt(worldState, x, z, zoneId = null) {
+  const terrains = zoneId
+    ? worldState.getTerrainsInZone(zoneId)
+    : worldState.getTerrains();
+  for (const ter of terrains) {
+    const cx = ter.position?.[0] ?? ter.center?.[0] ?? 0;
+    const baseY = ter.position?.[1] ?? 0;
+    const cz = ter.position?.[2] ?? ter.center?.[1] ?? 0;
+    const halfW = ter.width * 0.5;
+    const halfD = ter.depth * 0.5;
+    if (x < cx - halfW || x > cx + halfW || z < cz - halfD || z > cz + halfD) {
+      continue;
+    }
+    const res = ter.resolution;
+    const grid = decodeHeightmapRLE(ter.heights, res * res);
+    const u = ((x - (cx - halfW)) / ter.width) * (res - 1);
+    const v = ((z - (cz - halfD)) / ter.depth) * (res - 1);
+    const x0 = Math.max(0, Math.min(res - 1, Math.floor(u)));
+    const z0 = Math.max(0, Math.min(res - 1, Math.floor(v)));
+    const x1 = Math.min(res - 1, x0 + 1);
+    const z1 = Math.min(res - 1, z0 + 1);
+    const fx = u - x0;
+    const fz = v - z0;
+    const h00 = grid[z0 * res + x0];
+    const h10 = grid[z0 * res + x1];
+    const h01 = grid[z1 * res + x0];
+    const h11 = grid[z1 * res + x1];
+    const h0 = h00 * (1 - fx) + h10 * fx;
+    const h1 = h01 * (1 - fx) + h11 * fx;
+    return round4(baseY + h0 * (1 - fz) + h1 * fz);
+  }
+  return null;
+}
+
+export class CreateTerrainCommand {
+  constructor({
+    name = null,
+    zoneId = null,
+    width = 100,
+    depth = 100,
+    resolution = 33,
+    position = null,
+    center = null,
+    defaultHeight = 0,
+  } = {}) {
+    this.label = 'Create Terrain';
+    this.name = name;
+    this.zoneId = zoneId ?? null;
+    this.width = Number(width);
+    this.depth = Number(depth);
+    this.resolution = Number.parseInt(resolution, 10);
+    if (Array.isArray(position) && position.length === 3) {
+      this.position = [
+        round4(Number(position[0]) || 0),
+        round4(Number(position[1]) || 0),
+        round4(Number(position[2]) || 0),
+      ];
+    } else if (Array.isArray(center) && center.length >= 2) {
+      this.position = [
+        round4(Number(center[0]) || 0),
+        0,
+        round4(Number(center[1]) || 0),
+      ];
+    } else {
+      this.position = [0, 0, 0];
+    }
+    this.defaultHeight = round4(Number(defaultHeight) || 0);
+    this._snapshot = null;
+  }
+
+  execute(worldState) {
+    const resolvedZoneId = this.zoneId || worldState.getActiveZoneId();
+    if (!worldState.hasZone(resolvedZoneId)) {
+      throw new Error(`Zone "${resolvedZoneId}" không tồn tại.`);
+    }
+    if (!Number.isFinite(this.width) || this.width <= 0 || !Number.isFinite(this.depth) || this.depth <= 0) {
+      throw new Error('Terrain width và depth phải > 0.');
+    }
+    if (!Number.isInteger(this.resolution) || this.resolution < 2 || this.resolution > 257) {
+      throw new Error('Terrain resolution phải từ 2 đến 257.');
+    }
+    if (!this._snapshot) {
+      const total = this.resolution * this.resolution;
+      this._snapshot = {
+        terrainId: worldState.generateTerrainId(),
+        name:
+          typeof this.name === 'string' && this.name.trim()
+            ? this.name.trim()
+            : worldState.generateTerrainName(),
+        zoneId: resolvedZoneId,
+        width: round4(this.width),
+        depth: round4(this.depth),
+        resolution: this.resolution,
+        position: [...this.position],
+        heights: [total, this.defaultHeight],
+      };
+    }
+    worldState._insertTerrain(this._snapshot);
+    worldState.emit('world:changed', {
+      reason: 'create-terrain',
+      terrainId: this._snapshot.terrainId,
+    });
+    return deepClone(this._snapshot);
+  }
+
+  undo(worldState) {
+    if (!this._snapshot) return;
+    worldState._removeTerrainById(this._snapshot.terrainId);
+    worldState.emit('world:changed', {
+      reason: 'undo-create-terrain',
+      terrainId: this._snapshot.terrainId,
+    });
+  }
+}
+
+export class DeleteTerrainCommand {
+  constructor({ terrainId }) {
+    this.label = 'Delete Terrain';
+    this.terrainId = terrainId;
+    this._snapshot = null;
+  }
+
+  execute(worldState) {
+    const cur = worldState.getTerrain(this.terrainId);
+    if (!cur) throw new Error(`Terrain "${this.terrainId}" không tồn tại.`);
+    if (!this._snapshot) this._snapshot = cur;
+    worldState._removeTerrainById(this.terrainId);
+    worldState.emit('world:changed', {
+      reason: 'delete-terrain',
+      terrainId: this.terrainId,
+    });
+  }
+
+  undo(worldState) {
+    if (!this._snapshot) return;
+    worldState._insertTerrain(this._snapshot);
+    worldState.emit('world:changed', {
+      reason: 'undo-delete-terrain',
+      terrainId: this._snapshot.terrainId,
+    });
+  }
+}
+
+export class TerrainBrushCommand {
+  /**
+   * Stores ONLY modified vertex deltas: [{ index, oldVal, newVal }]
+   * Never stores full heightmap array in Undo stack.
+   */
+  constructor({ terrainId, deltas, mode = 'raise' }) {
+    this.label = `Terrain Brush (${mode})`;
+    this.terrainId = terrainId;
+    this.deltas = (deltas || []).map((d) => ({
+      index: d.index,
+      oldVal: round4(Number(d.oldVal) || 0),
+      newVal: round4(Number(d.newVal) || 0),
+    }));
+  }
+
+  execute(worldState) {
+    const ter = worldState.getTerrain(this.terrainId);
+    if (!ter) throw new Error(`Terrain "${this.terrainId}" không tồn tại.`);
+    if (this.deltas.length === 0) return;
+    const total = ter.resolution * ter.resolution;
+    const grid = decodeHeightmapRLE(ter.heights, total);
+    for (const d of this.deltas) {
+      if (d.index >= 0 && d.index < total) {
+        grid[d.index] = d.newVal;
+      }
+    }
+    worldState._patchTerrain(this.terrainId, {
+      heights: encodeHeightmapRLE(grid),
+    });
+    worldState.emit('world:changed', {
+      reason: 'terrain-brush',
+      terrainId: this.terrainId,
+    });
+  }
+
+  undo(worldState) {
+    const ter = worldState.getTerrain(this.terrainId);
+    if (!ter) return;
+    if (this.deltas.length === 0) return;
+    const total = ter.resolution * ter.resolution;
+    const grid = decodeHeightmapRLE(ter.heights, total);
+    for (const d of this.deltas) {
+      if (d.index >= 0 && d.index < total) {
+        grid[d.index] = d.oldVal;
+      }
+    }
+    worldState._patchTerrain(this.terrainId, {
+      heights: encodeHeightmapRLE(grid),
+    });
+    worldState.emit('world:changed', {
+      reason: 'undo-terrain-brush',
+      terrainId: this.terrainId,
+    });
+  }
+}
+
+export class SnapToTerrainCommand {
+  constructor({ objectId = null, objectIds = null, yOffset = 0 }) {
+    this.label = 'Snap to Terrain';
+    this.targetIds = Array.isArray(objectIds)
+      ? [...new Set(objectIds)]
+      : objectId
+      ? [objectId]
+      : [];
+    this.yOffset = Number(yOffset) || 0;
+    this._changes = null;
+  }
+
+  execute(worldState) {
+    if (this.targetIds.length === 0) {
+      throw new Error('Chọn ít nhất 1 Object để Snap lên Terrain.');
+    }
+    if (!this._changes) {
+      this._changes = [];
+      for (const id of this.targetIds) {
+        const obj = worldState.getObject(id);
+        if (!obj) throw new Error(`Object "${id}" không tồn tại.`);
+        const wm = getWorldMatrixForObject(worldState, id);
+        const wx = wm[12];
+        const wz = wm[14];
+        const sampled =
+          sampleTerrainHeightAt(worldState, wx, wz, obj.zoneId) ??
+          sampleTerrainHeightAt(worldState, wx, wz, null);
+        if (sampled === null) {
+          throw new Error(
+            `Không có Terrain nào phủ vị trí (${round4(wx)}, ${round4(wz)}) của "${obj.name}".`
+          );
+        }
+        const targetWorldY = round4(sampled + this.yOffset);
+        const parentWorldY = obj.parentId
+          ? getWorldMatrixForObject(worldState, obj.parentId)[13]
+          : 0;
+        const nextLocalY = round4(targetWorldY - parentWorldY);
+        const prevPos = [...obj.transform.position];
+        const nextPos = [prevPos[0], nextLocalY, prevPos[2]];
+        this._changes.push({
+          objectId: id,
+          prevTransform: deepClone(obj.transform),
+          nextTransform: {
+            ...deepClone(obj.transform),
+            position: nextPos,
+          },
+        });
+      }
+    }
+
+    for (const ch of this._changes) {
+      worldState._patchObject(ch.objectId, { transform: ch.nextTransform });
+    }
+    worldState.emit('world:changed', {
+      reason: 'snap-to-terrain',
+      objectIds: this._changes.map((c) => c.objectId),
+    });
+  }
+
+  undo(worldState) {
+    if (!this._changes) return;
+    for (const ch of this._changes) {
+      worldState._patchObject(ch.objectId, { transform: ch.prevTransform });
+    }
+    worldState.emit('world:changed', {
+      reason: 'undo-snap-to-terrain',
+      objectIds: this._changes.map((c) => c.objectId),
+    });
+  }
+}

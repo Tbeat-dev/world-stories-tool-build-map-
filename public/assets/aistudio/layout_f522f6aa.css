@@ -1,0 +1,183 @@
+/* =========================================================
+ * T-BEAT STUDIO — Application Grid Layout
+ * Fullscreen 100vh layout with Top Bar, Toolbar,
+ * Hierarchy | Viewport + Asset Library | Inspector,
+ * and collapsible Bottom Tabs.
+ * ========================================================= */
+
+.app-shell {
+  display: grid;
+  grid-template-rows: 48px 44px 1fr auto;
+  width: 100%;
+  height: 100vh;
+  padding: var(--panel-gap);
+  gap: var(--panel-gap);
+  background: var(--bg-app);
+  overflow: hidden;
+}
+
+/* Top Bar (48px) */
+.topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 0 14px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  min-height: 48px;
+}
+
+/* Toolbar (44px) */
+.toolbar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 10px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  min-height: 44px;
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+
+/* Workspace Grid */
+.workspace {
+  display: grid;
+  grid-template-columns: var(--left-width, 260px) 6px 1fr 6px var(--right-width, 300px);
+  min-height: 0;
+  min-width: 0;
+  gap: 2px;
+}
+
+.workspace.left-collapsed {
+  grid-template-columns: 38px 0px 1fr 6px var(--right-width, 300px);
+}
+
+.workspace.right-collapsed {
+  grid-template-columns: var(--left-width, 260px) 6px 1fr 0px 38px;
+}
+
+.workspace.left-collapsed.right-collapsed {
+  grid-template-columns: 38px 0px 1fr 0px 38px;
+}
+
+.center-stack {
+  display: grid;
+  grid-template-rows: 1fr 6px var(--assets-height, 215px);
+  min-width: 0;
+  min-height: 0;
+  gap: 2px;
+}
+
+.center-stack.assets-collapsed {
+  grid-template-rows: 1fr 0px 36px;
+}
+
+.center-stack.viewport-fullscreen {
+  grid-template-rows: 1fr 0px 0px;
+}
+
+/* Floating Panels */
+.panel {
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+  transition: border-color var(--transition-fast), box-shadow var(--transition-fast);
+}
+
+.panel:focus-within {
+  border-color: var(--accent);
+  box-shadow: var(--accent-glow);
+}
+
+.panel.collapsed .panel-body,
+.panel.collapsed .search-box,
+.panel.collapsed .zone-bar,
+.panel.collapsed .root-dropzone,
+.panel.collapsed .inspector-tabs,
+.panel.collapsed .assets-shell {
+  display: none;
+}
+
+.panel.collapsed .panel-header {
+  writing-mode: vertical-rl;
+  transform: rotate(180deg);
+  height: 100%;
+  justify-content: flex-end;
+  padding: 12px 8px;
+  border-bottom: none;
+}
+
+/* Resize Splitters */
+.splitter-v {
+  cursor: col-resize;
+  border-radius: var(--radius-sm);
+  transition: background var(--transition-fast);
+}
+
+.splitter-h {
+  cursor: row-resize;
+  border-radius: var(--radius-sm);
+  transition: background var(--transition-fast);
+}
+
+.splitter-v:hover,
+.splitter-h:hover,
+.splitter-v.dragging,
+.splitter-h.dragging {
+  background: var(--accent-soft);
+}
+
+/* Bottom Dock */
+.bottom-dock {
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  display: flex;
+  flex-direction: column;
+  height: 184px;
+  min-height: 34px;
+  overflow: hidden;
+  transition: border-color var(--transition-fast);
+}
+
+.bottom-dock.collapsed {
+  height: 34px;
+}
+
+.bottom-dock.collapsed .bottom-content {
+  display: none;
+}
+
+/* Responsive < 1100px: auto-collapse Inspector into side strip */
+@media (max-width: 1100px) {
+  .workspace {
+    grid-template-columns: var(--left-width, 240px) 6px 1fr 0px 38px;
+  }
+
+  .panel-right:not(.force-open) .panel-body,
+  .panel-right:not(.force-open) .inspector-tabs {
+    display: none;
+  }
+
+  .panel-right:not(.force-open) .panel-header {
+    writing-mode: vertical-rl;
+    transform: rotate(180deg);
+    height: 100%;
+    justify-content: flex-end;
+    padding: 12px 8px;
+    border-bottom: none;
+  }
+
+  .workspace.inspector-expanded {
+    grid-template-columns: var(--left-width, 220px) 6px 1fr 6px 280px;
+  }
+}

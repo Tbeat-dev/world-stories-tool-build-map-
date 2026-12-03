@@ -1,0 +1,143 @@
+/* =========================================================
+ * T-BEAT STUDIO — Design Tokens (Electric Sapphire / Midnight Navy)
+ * All colors live strictly in :root; layout & components
+ * consume CSS variables only (zero hardcoded hex in panels).
+ * ========================================================= */
+
+:root {
+  /* Deep Midnight Navy & Glass Surfaces */
+  --bg-app:          #040916;
+  --bg-app-radial-a: rgba(34, 108, 255, 0.22);
+  --bg-app-radial-b: rgba(24, 184, 255, 0.12);
+  --bg-panel:        rgba(10, 19, 40, 0.90);
+  --bg-panel-2:      rgba(15, 27, 54, 0.92);
+  --bg-panel-header: rgba(16, 30, 60, 0.96);
+  --bg-card:         rgba(13, 24, 49, 0.94);
+  --bg-input:        #071022;
+  --bg-viewport:     #09142a;
+  --bg-viewport-glow: rgba(45, 136, 255, 0.16);
+  --bg-overlay:      rgba(8, 17, 36, 0.84);
+  --bg-backdrop:     rgba(3, 7, 18, 0.78);
+  --bg-hover:        rgba(47, 132, 255, 0.14);
+  --bg-subtle:       rgba(148, 192, 255, 0.04);
+
+  /* Electric Sapphire Borders & Specular Edges */
+  --border:          #1a315c;
+  --border-strong:   #2a4d8c;
+  --border-specular: rgba(120, 186, 255, 0.18);
+  --border-glow:     rgba(56, 152, 255, 0.45);
+
+  /* Crisp Typography Palette */
+  --text:            #edf4ff;
+  --text-muted:      #93add6;
+  --text-faint:      #5e78a3;
+  --text-on-accent:  #ffffff;
+
+  /* Primary Electric Blue & Cyan Accents */
+  --accent:          #2b7fff;
+  --accent-deep:     #1659d6;
+  --accent-hover:    #4794ff;
+  --accent-grad:     linear-gradient(180deg, #338bff 0%, #175ee0 100%);
+  --accent-grad-hover: linear-gradient(180deg, #4b9aff 0%, #246ef0 100%);
+  --accent-soft:     rgba(43, 127, 255, 0.18);
+  --accent-glow:     0 0 16px rgba(43, 127, 255, 0.48);
+  --hero-grad:       linear-gradient(135deg, #0b2454 0%, #103b87 52%, #091d42 100%);
+  --cyan:            #45dcff;
+  --info:            #45dcff;
+  --info-soft:       rgba(69, 220, 255, 0.14);
+
+  /* Semantic States */
+  --success:         #36d98a;
+  --success-soft:    rgba(54, 217, 138, 0.15);
+  --warning:         #f7bc42;
+  --warning-soft:    rgba(247, 188, 66, 0.15);
+  --dirty-grad:      linear-gradient(180deg, #f59e0b 0%, #d97706 100%);
+  --dirty-border:    #f59e0b;
+  --dirty-glow:      0 0 12px rgba(245, 158, 11, 0.42);
+  --danger:          #ff5574;
+  --danger-soft:     rgba(255, 85, 116, 0.16);
+
+  /* Gizmo & Vector Axis Badges */
+  --axis-x:          #ff5266;
+  --axis-x-soft:     rgba(255, 82, 102, 0.18);
+  --axis-y:          #45e07d;
+  --axis-y-soft:     rgba(69, 224, 125, 0.18);
+  --axis-z:          #4c94ff;
+  --axis-z-soft:     rgba(76, 148, 255, 0.18);
+
+  /* Subtle Window Dots */
+  --win-min:         #f5b83d;
+  --win-max:         #35d07f;
+  --win-close:       #ff5470;
+
+  /* Geometry & Depth */
+  --radius-xs:       4px;
+  --radius-sm:       6px;
+  --radius:          10px;
+  --radius-lg:       14px;
+  --panel-gap:       6px;
+  --shadow-panel:    0 8px 28px rgba(2, 7, 20, 0.55), inset 0 1px 0 rgba(120, 186, 255, 0.14);
+  --shadow-modal:    0 24px 64px rgba(2, 6, 18, 0.84);
+  --shadow-float:    0 10px 28px rgba(2, 6, 18, 0.65);
+  --transition-fast: 140ms cubic-bezier(0.16, 1, 0.3, 1);
+
+  /* Typography */
+  --font-ui:   "Plus Jakarta Sans", system-ui, "Segoe UI", sans-serif;
+  --font-mono: "JetBrains Mono", Consolas, monospace;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100vh;
+  overflow: hidden;
+  background-color: var(--bg-app);
+  background-image:
+    radial-gradient(ellipse 65% 45% at 12% 0%, var(--bg-app-radial-a), transparent 70%),
+    radial-gradient(ellipse 55% 40% at 88% 4%, var(--bg-app-radial-b), transparent 70%),
+    radial-gradient(ellipse 60% 35% at 50% 100%, var(--bg-app-radial-a), transparent 75%);
+  color: var(--text);
+  font-family: var(--font-ui);
+  font-size: 13px;
+  -webkit-font-smoothing: antialiased;
+}
+
+/* Custom thin scrollbars */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: var(--radius-sm);
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--text-faint);
+}
+
+/* Keyboard focus ring */
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+  }
+}

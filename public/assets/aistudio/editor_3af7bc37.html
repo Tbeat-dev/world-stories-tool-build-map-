@@ -1,0 +1,424 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>T-BEAT STUDIO — World Editor</title>
+
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;700&display=swap"
+    rel="stylesheet"
+  />
+
+  <link rel="stylesheet" href="./world-editor/styles/tokens.css" />
+  <link rel="stylesheet" href="./world-editor/styles/layout.css" />
+  <link rel="stylesheet" href="./world-editor/styles/components.css" />
+
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+        "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+      }
+    }
+  </script>
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Bar (48px) -->
+    <header id="topbar" class="topbar">
+      <div class="brand-block">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" width="18" height="18">
+            <path d="M12 2L2 7l10 5 10-5-10-5z" />
+            <path d="M2 17l10 5 10-5" />
+            <path d="M2 12l10 5 10-5" />
+          </svg>
+        </div>
+        <div class="brand-text">
+          <span class="brand-title">T-BEAT STUDIO</span>
+          <span class="brand-sub">GAME</span>
+        </div>
+      </div>
+
+      <nav class="studio-tabs" aria-label="Studio Modules">
+        <button class="studio-tab active" type="button">World Editor</button>
+        <button class="studio-tab" type="button" disabled title="Sắp có">Scene</button>
+        <button class="studio-tab" type="button" disabled title="Sắp có">Assets</button>
+        <button class="studio-tab" type="button" disabled title="Sắp có">Terrain</button>
+        <button class="studio-tab" type="button" disabled title="Sắp có">Entity</button>
+        <button class="studio-tab" type="button" disabled title="Sắp có">UI</button>
+        <button class="studio-tab" type="button" disabled title="Sắp có">Build</button>
+      </nav>
+
+      <div class="topbar-right">
+        <span id="autosave-status" class="tree-meta" title="Trạng thái lưu tự động"></span>
+        <div class="project-pill" title="Project đang mở">
+          <span id="dirty-dot" class="dirty-dot"></span>
+          <span id="project-name">WorldStories</span>
+          <span id="dirty-indicator" class="dirty-text"></span>
+        </div>
+        <button id="btn-run-game" class="primary" type="button" disabled title="Sắp có">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+            <polygon points="6 3 20 12 6 21 6 3" />
+          </svg>
+          <span>Run Game</span>
+        </button>
+        <div class="window-dots" aria-hidden="true">
+          <span class="window-dot min"></span>
+          <span class="window-dot max"></span>
+          <span class="window-dot close"></span>
+        </div>
+      </div>
+    </header>
+
+    <!-- Toolbar (44px) -->
+    <div id="toolbar" class="toolbar">
+      <div class="toolbar-group">
+        <button id="btn-mode-select" type="button" title="Chọn Object (Q)">Select</button>
+        <button id="btn-mode-translate" class="active" type="button" title="Di chuyển (W)">Move</button>
+        <button id="btn-mode-rotate" type="button" title="Xoay (E)">Rotate</button>
+        <button id="btn-mode-scale" type="button" title="Tỉ lệ (R)">Scale</button>
+      </div>
+
+      <div class="toolbar-sep"></div>
+
+      <div class="toolbar-group">
+        <button id="btn-add-object" class="primary" type="button" title="Thêm Object từ Asset đang chọn">Add Object</button>
+        <button id="btn-array-placement" type="button" title="Đặt nhiều Instance theo hàng/lưới (Array Placement)">Array</button>
+        <button id="btn-group" type="button" title="Gom các Object đang chọn thành Group">Group</button>
+        <button id="btn-ungroup" type="button" title="Rã Group đang chọn">Ungroup</button>
+        <select id="create-entity-select" title="Tạo Building, Light, Spawn Point, Trigger hoặc Terrain" style="width:auto;min-width:105px;">
+          <option value="">+ Entity...</option>
+          <option value="building">+ Building</option>
+          <option value="light-point">+ Point Light</option>
+          <option value="light-dir">+ Dir Light</option>
+          <option value="light-ambient">+ Ambient Light</option>
+          <option value="spawn">+ Spawn Point</option>
+          <option value="trigger">+ Trigger</option>
+          <option value="terrain">+ Terrain</option>
+        </select>
+        <button id="btn-materials-mgr" type="button" title="Quản lý Material dùng chung">Materials</button>
+        <button id="btn-prefabs-mgr" type="button" title="Quản lý Prefab">Prefabs</button>
+        <button id="btn-terrain-brush" type="button" title="Bật / tắt cọ vẽ Terrain (Sculpt Brush)">Brush</button>
+        <button id="btn-snap-terrain" type="button" title="Đặt Object đang chọn bám mặt Terrain (Snap Y)">Snap Y</button>
+        <button id="btn-undo" type="button" title="Hoàn tác (Ctrl+Z)">Undo</button>
+        <button id="btn-redo" type="button" title="Làm lại (Ctrl+Y)">Redo</button>
+        <button id="btn-duplicate" type="button" title="Nhân bản (hỗ trợ Multi-select)">Duplicate</button>
+        <button id="btn-delete" class="danger" type="button" title="Xóa (Del)">Delete</button>
+      </div>
+
+      <div class="toolbar-sep"></div>
+
+      <div class="toolbar-group">
+        <button id="btn-save" type="button" title="Lưu an toàn (Atomic Save vào IndexedDB)">Save</button>
+        <button id="btn-checkpoints" type="button" title="Quản lý & khôi phục Checkpoint (tối đa 10)">Checkpoints</button>
+        <button id="btn-export-json" type="button" title="Xuất world.json kèm Manifest">Export</button>
+        <button id="btn-load" type="button" title="Nhập world.json và kiểm tra Manifest">Load</button>
+        <input id="input-load-json" type="file" accept=".json,application/json" hidden />
+      </div>
+
+      <div class="toolbar-spacer"></div>
+
+      <div class="toolbar-group">
+        <button id="btn-focus-object" class="icon-btn" type="button" title="Căn camera vào Object đang chọn (F)"></button>
+        <button id="btn-toggle-grid" class="icon-btn active-toggle" type="button" title="Bật / tắt lưới Viewport"></button>
+        <button id="btn-toggle-axis" class="icon-btn active-toggle" type="button" title="Bật / tắt trục tọa độ"></button>
+        <button id="btn-fullscreen-viewport" class="icon-btn" type="button" title="Toàn màn hình Viewport"></button>
+        <div class="toolbar-sep"></div>
+        <button id="btn-run-selftest" type="button" title="Chạy bộ kiểm thử tự động">Run Self-Test</button>
+      </div>
+    </div>
+
+    <!-- Main Workspace: Hierarchy | Center (Viewport + Asset Library) | Inspector -->
+    <main id="workspace" class="workspace">
+      <!-- Left Panel: Hierarchy -->
+      <aside id="panel-hierarchy" class="panel panel-left">
+        <div class="panel-header">
+          <div class="panel-title-wrap">
+            <span>Hierarchy</span>
+            <span id="hierarchy-count" class="badge">0</span>
+          </div>
+          <div class="panel-actions">
+            <button id="btn-collapse-hierarchy" class="icon-btn" type="button" title="Thu gọn / mở rộng Hierarchy">«</button>
+          </div>
+        </div>
+        <!-- Zone Bar -->
+        <div class="zone-bar">
+          <select id="zone-active-select" title="Zone đang hoạt động"></select>
+          <button id="btn-add-zone" class="icon-btn" type="button" title="Tạo Zone mới">+</button>
+          <button id="btn-edit-zone" class="icon-btn" type="button" title="Sửa tên & kích thước Zone">✎</button>
+          <button id="btn-dup-zone" class="icon-btn" type="button" title="Nhân bản Zone">⧉</button>
+          <button id="btn-del-zone" class="icon-btn danger" type="button" title="Xóa Zone">×</button>
+        </div>
+
+        <div class="search-box">
+          <div class="search-input-wrap">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="11" cy="11" r="8" />
+              <path d="M21 21l-4.35-4.35" />
+            </svg>
+            <input id="hierarchy-search" type="text" placeholder="Tìm tên hoặc objectId..." />
+          </div>
+          <div class="filter-row">
+            <select id="filter-type" title="Lọc theo Type">
+              <option value="all">All Types</option>
+              <option value="object">Object</option>
+              <option value="group">Group</option>
+              <option value="building">Building</option>
+            </select>
+            <select id="filter-zone" title="Lọc theo Zone">
+              <option value="all">All Zones</option>
+            </select>
+            <select id="filter-asset" title="Lọc theo Asset">
+              <option value="all">All Assets</option>
+            </select>
+          </div>
+        </div>
+        <div id="root-dropzone" class="root-dropzone">Kéo thả vào đây để đưa lên Root (cùng Zone)</div>
+        <div id="hierarchy-list" class="panel-body"></div>
+      </aside>
+
+      <div id="splitter-left" class="splitter-v" title="Kéo để chỉnh độ rộng Hierarchy"></div>
+
+      <!-- Center Column: Viewport + Asset Library -->
+      <section id="center-stack" class="center-stack">
+        <!-- Viewport -->
+        <section id="panel-viewport" class="panel viewport-panel">
+          <div class="viewport-wrap">
+            <div id="viewport-container"></div>
+
+            <!-- Top-left overlay chips -->
+            <div class="viewport-overlay-tl">
+              <div class="overlay-chip" title="Góc nhìn Camera">
+                <select id="viewport-camera-select" aria-label="Camera View">
+                  <option value="perspective">Perspective</option>
+                  <option value="top">Top</option>
+                  <option value="front">Front</option>
+                  <option value="right">Right</option>
+                </select>
+              </div>
+              <div class="overlay-chip" title="Chế độ hiển thị">
+                <select id="viewport-shading-select" aria-label="Shading Mode">
+                  <option value="lit">Lit</option>
+                  <option value="wireframe">Wireframe</option>
+                </select>
+              </div>
+              <button id="btn-toggle-collision" class="overlay-chip" type="button" title="Bật / tắt khung va chạm Collision">Collisions</button>
+              <div id="terrain-brush-bar" class="overlay-chip" style="display:none;">
+                <select id="brush-mode-select" aria-label="Brush Mode">
+                  <option value="raise">Raise</option>
+                  <option value="lower">Lower</option>
+                  <option value="flatten">Flatten</option>
+                </select>
+                <label style="font-size:11px;">R:<input id="brush-radius-input" type="number" min="1" max="30" step="1" value="6" style="width:44px;" /></label>
+                <label style="font-size:11px;">S:<input id="brush-strength-input" type="number" min="0.1" max="5" step="0.1" value="0.6" style="width:44px;" /></label>
+              </div>
+            </div>
+
+            <!-- Top-right mini Axis Gizmo -->
+            <div class="viewport-axis-gizmo" aria-hidden="true">
+              <svg id="viewport-axis-svg" viewBox="-34 -34 68 68" width="64" height="64"></svg>
+            </div>
+
+            <!-- Bottom-left status HUD -->
+            <div id="viewport-hud" class="viewport-hud">
+              Objects: 0 | Geos: 0 | Textures: 0 | W/E/R: Gizmo
+            </div>
+          </div>
+        </section>
+
+        <div id="splitter-assets" class="splitter-h" title="Kéo để chỉnh chiều cao Asset Library"></div>
+
+        <!-- Asset Library (under Viewport) -->
+        <section id="panel-assets" class="panel">
+          <div class="panel-header">
+            <div class="panel-title-wrap">
+              <span>Asset Library</span>
+              <span id="asset-count" class="badge">0</span>
+            </div>
+            <div class="panel-actions">
+              <button id="btn-import-glb" type="button" title="Import .glb hoặc nhiều file (.gltf + .bin + texture)">Import GLB</button>
+              <button id="btn-import-folder" type="button" title="Quét và import hàng loạt .gltf/.glb từ thư mục">Import Folder</button>
+              <button id="btn-collapse-assets" class="icon-btn" type="button" title="Thu gọn / mở rộng Asset Library">▾</button>
+              <input id="input-import-glb" type="file" accept=".glb,.gltf,.bin,.png,.jpg,.jpeg,.webp,.ktx2,image/*" multiple hidden />
+              <input id="input-import-folder" type="file" webkitdirectory directory multiple hidden />
+            </div>
+          </div>
+
+          <div class="assets-shell">
+            <div id="asset-categories" class="asset-categories">
+              <button class="cat-btn active" type="button" data-cat="all">
+                <span>All Assets</span>
+                <span id="cat-count-all" class="badge">0</span>
+              </button>
+              <button class="cat-btn" type="button" data-cat="models">
+                <span>Models</span>
+                <span id="cat-count-models" class="badge">0</span>
+              </button>
+            </div>
+
+            <div class="asset-main">
+              <div class="asset-toolbar">
+                <div class="search-input-wrap">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                    <circle cx="11" cy="11" r="8" />
+                    <path d="M21 21l-4.35-4.35" />
+                  </svg>
+                  <input id="asset-search" type="text" placeholder="Tìm Asset trong Library..." />
+                </div>
+                <select id="asset-type-filter" title="Lọc loại Asset">
+                  <option value="all">All Types</option>
+                  <option value="gltf">GLTF</option>
+                  <option value="glb">GLB</option>
+                </select>
+                <select id="asset-sort-select" title="Sắp xếp Asset">
+                  <option value="recent">Recent</option>
+                  <option value="az">Tên A–Z</option>
+                </select>
+                <button id="btn-asset-view-grid" class="icon-btn active-toggle" type="button" title="Xem dạng lưới Thumbnail"></button>
+                <button id="btn-asset-view-list" class="icon-btn" type="button" title="Xem dạng danh sách"></button>
+              </div>
+              <div id="asset-list" class="asset-grid"></div>
+            </div>
+          </div>
+        </section>
+      </section>
+
+      <div id="splitter-right" class="splitter-v" title="Kéo để chỉnh độ rộng Inspector"></div>
+
+      <!-- Right Panel: Inspector -->
+      <aside id="panel-inspector" class="panel panel-right">
+        <div class="panel-header">
+          <div class="panel-title-wrap" style="flex:1;">
+            <span>Inspector</span>
+            <div id="inspector-header-edit" class="inspector-header-edit" style="display:none;">
+              <input id="inspector-name-header" type="text" aria-label="Object Name Header" />
+            </div>
+          </div>
+          <div class="panel-actions">
+            <button id="btn-inspector-lock" class="icon-btn" type="button" title="Khóa chỉnh sửa Transform" style="display:none;"></button>
+            <button id="btn-collapse-inspector" class="icon-btn" type="button" title="Thu gọn / mở rộng Inspector">»</button>
+          </div>
+        </div>
+        <div id="inspector-tabs" class="inspector-tabs" style="display:none;">
+          <button class="inspector-tab active" type="button" data-tab="all">General</button>
+          <button class="inspector-tab" type="button" data-tab="transform">Transform</button>
+          <button class="inspector-tab" type="button" data-tab="material">Material</button>
+        </div>
+        <div id="inspector-body" class="panel-body"></div>
+      </aside>
+    </main>
+
+    <!-- Bottom Tabs: Console | Problems | Performance -->
+    <footer id="bottom-dock" class="bottom-dock collapsed">
+      <div class="bottom-header">
+        <div class="bottom-tab-bar">
+          <button class="bottom-tab-btn active" type="button" data-bottom-tab="console">Console</button>
+          <button class="bottom-tab-btn" type="button" data-bottom-tab="problems">
+            Problems <span id="problems-badge" class="badge">0</span>
+          </button>
+          <button class="bottom-tab-btn" type="button" data-bottom-tab="performance">Performance</button>
+        </div>
+        <div class="panel-actions">
+          <button id="btn-bottom-selftest" type="button" title="Chạy Self-Test">Run Self-Test</button>
+          <button id="btn-toggle-bottom" class="icon-btn" type="button" title="Mở / thu gọn Bottom Tabs">▴</button>
+        </div>
+      </div>
+
+      <div class="bottom-content">
+        <!-- Console + Self-Test -->
+        <div id="bottom-pane-console" class="bottom-pane active">
+          <div id="selftest-drawer">
+            <div class="console-toolbar">
+              <span id="selftest-summary">SELF-TEST: Chưa chạy</span>
+              <button id="btn-close-selftest" type="button">Thu gọn</button>
+            </div>
+            <div id="selftest-results"></div>
+          </div>
+          <div id="console-log-list"></div>
+        </div>
+
+        <!-- Problems -->
+        <div id="bottom-pane-problems" class="bottom-pane">
+          <div id="problems-list"></div>
+        </div>
+
+        <!-- Performance -->
+        <div id="bottom-pane-performance" class="bottom-pane">
+          <div id="perf-stats" class="perf-grid"></div>
+        </div>
+      </div>
+    </footer>
+  </div>
+
+  <!-- Hierarchy Context Menu -->
+  <div id="hierarchy-context-menu" class="context-menu" role="menu">
+    <button id="ctx-duplicate" type="button">Duplicate</button>
+    <button id="ctx-rename" type="button">Rename</button>
+    <button id="ctx-delete" class="danger" type="button">Delete</button>
+  </div>
+
+  <!-- Floating Toast (bottom right) -->
+  <div id="status-toast" class="status-toast"></div>
+
+  <!-- Modal Host -->
+  <div id="modal-backdrop" class="modal-backdrop">
+    <div class="modal-card">
+      <h3 id="modal-title" class="modal-title"></h3>
+      <div id="modal-body" class="modal-body"></div>
+      <div id="modal-actions" class="modal-actions"></div>
+    </div>
+  </div>
+
+  <script type="module">
+    import { WorldState } from './world-editor/state.js';
+    import { CommandManager } from './world-editor/commands.js';
+    import { Viewport } from './world-editor/viewport.js';
+    import { EditorUI } from './world-editor/ui.js';
+    import { runPhase1SelfTests } from './world-editor/selftest.js';
+
+    const worldState = new WorldState();
+    const commandManager = new CommandManager(worldState);
+
+    let ui = null;
+    const viewport = new Viewport({
+      container: document.getElementById('viewport-container'),
+      worldState,
+      commandManager,
+      onStatus: (msg, isError) => {
+        if (ui) ui.showToast(msg, isError);
+      },
+    });
+
+    ui = new EditorUI({
+      worldState,
+      commandManager,
+      viewport,
+      runSelfTests: () =>
+        runPhase1SelfTests({
+          worldState,
+          commandManager,
+          viewport,
+          ui,
+        }),
+    });
+
+    window.__WORLD_EDITOR__ = {
+      worldState,
+      commandManager,
+      viewport,
+      ui,
+      runSelfTests: () =>
+        runPhase1SelfTests({
+          worldState,
+          commandManager,
+          viewport,
+          ui,
+        }),
+    };
+  </script>
+</body>
+</html>

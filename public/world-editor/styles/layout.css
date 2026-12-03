@@ -1,0 +1,305 @@
+/* =========================================================
+ * T-BEAT STUDIO — UE5-Style Application Grid Layout
+ * Fullscreen 100vh grid:
+ *   Row 1: Menu Bar (28px)
+ *   Row 2: Main Toolbar (44px)
+ *   Row 3: Workspace = Viewport (1fr) + Splitter + Right Column (340px: Outliner 40% / Details 60%)
+ *   Row 4: Bottom Dock Splitter (5px)
+ *   Row 5: Bottom Dock (240px: Content Browser | Output Log | Message Log | Statistics)
+ *   Row 6: Status Bar (24px)
+ * Zero hex literals — strictly consumes CSS custom properties.
+ * ========================================================= */
+
+.app-shell {
+  display: grid;
+  grid-template-rows: 28px 44px minmax(0, 1fr) 5px var(--bottom-height, 240px) 24px;
+  width: 100%;
+  height: 100vh;
+  padding: 2px;
+  gap: 1px;
+  background: transparent;
+  overflow: hidden;
+  position: relative;
+}
+
+.app-shell.bottom-collapsed {
+  grid-template-rows: 28px 44px minmax(0, 1fr) 0px 28px 24px;
+}
+
+.app-shell.viewport-maximized {
+  grid-template-rows: 28px 44px minmax(0, 1fr) 0px 0px 24px;
+}
+
+.app-shell.viewport-maximized .workspace {
+  grid-template-columns: 1fr 0px 0px;
+}
+
+.app-shell.viewport-maximized .right-column,
+.app-shell.viewport-maximized #splitter-right,
+.app-shell.viewport-maximized #splitter-bottom,
+.app-shell.viewport-maximized .bottom-dock {
+  display: none !important;
+}
+
+/* Row 1: UE Menu Bar (28px) */
+.topbar.menu-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 8px;
+  background: var(--bg-panel-header);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xs);
+  min-height: 28px;
+  height: 28px;
+  z-index: 60;
+}
+
+/* Row 2: UE Main Toolbar (44px) */
+.toolbar.main-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 8px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xs);
+  min-height: 44px;
+  height: 44px;
+  z-index: 50;
+}
+
+/* Row 3: Workspace = Viewport + Right Column */
+.workspace {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 5px var(--right-width, 340px);
+  min-height: 0;
+  min-width: 0;
+  gap: 1px;
+  position: relative;
+}
+
+.workspace.right-collapsed {
+  grid-template-columns: minmax(0, 1fr) 0px 34px;
+}
+
+/* Right Column: World Outliner (40%) + Splitter + Details / AI Builder (60%) */
+.right-column {
+  display: grid;
+  grid-template-rows: var(--outliner-ratio, 40fr) 5px var(--details-ratio, 60fr);
+  min-height: 0;
+  min-width: 0;
+  gap: 1px;
+}
+
+.workspace.right-collapsed .right-column {
+  display: flex;
+  flex-direction: column;
+}
+
+.workspace.right-collapsed .right-column > :not(#panel-inspector) {
+  display: none;
+}
+
+.workspace.right-collapsed #panel-inspector {
+  flex: 1;
+}
+
+/* Shared Panel Surface */
+.panel {
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  box-shadow: var(--shadow-panel);
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+  transition: border-color var(--transition-fast);
+}
+
+.panel:focus-within {
+  border-color: var(--border-strong);
+}
+
+.panel.collapsed .panel-body,
+.panel.collapsed .search-box,
+.panel.collapsed .zone-bar,
+.panel.collapsed .root-dropzone,
+.panel.collapsed .outliner-columns,
+.panel.collapsed .outliner-footer,
+.panel.collapsed .inspector-tabs,
+.panel.collapsed .right-mode-tabs,
+.panel.collapsed .right-subpane,
+.panel.collapsed .details-sticky-bar,
+.panel.collapsed .assets-shell,
+.panel.collapsed .cb-topbar,
+.panel.collapsed .cb-footer {
+  display: none;
+}
+
+.panel.collapsed .panel-header {
+  writing-mode: vertical-rl;
+  transform: rotate(180deg);
+  height: 100%;
+  justify-content: flex-end;
+  padding: 10px 6px;
+  border-bottom: none;
+}
+
+/* Resize Splitters */
+.splitter-v {
+  cursor: col-resize;
+  border-radius: var(--radius-xs);
+  transition: background var(--transition-fast);
+  background: transparent;
+}
+
+.splitter-h {
+  cursor: row-resize;
+  border-radius: var(--radius-xs);
+  transition: background var(--transition-fast);
+  background: transparent;
+}
+
+.splitter-v:hover,
+.splitter-h:hover,
+.splitter-v.dragging,
+.splitter-h.dragging {
+  background: var(--accent);
+}
+
+/* Row 5: Bottom Dock (Content Browser / Output Log / Message Log / Statistics) */
+.bottom-dock {
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  box-shadow: var(--shadow-panel);
+  display: flex;
+  flex-direction: column;
+  min-height: 28px;
+  height: 100%;
+  overflow: hidden;
+}
+
+.bottom-dock.collapsed {
+  height: 28px;
+}
+
+.bottom-dock.collapsed .bottom-content {
+  display: none;
+}
+
+/* Row 6: Status Bar (24px) */
+.status-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  height: 24px;
+  min-height: 24px;
+  padding: 0 8px;
+  background: var(--bg-panel-header);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xs);
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+/* Mobile / Narrow < 1100px: merge Outliner + Details into tabs so Viewport stays roomy */
+.right-mobile-tabs {
+  display: none;
+  grid-template-columns: 1fr 1fr;
+  gap: 3px;
+  padding: 4px;
+  background: var(--bg-panel-header);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  flex-shrink: 0;
+}
+
+@media (max-width: 1099px) {
+  .workspace {
+    grid-template-columns: minmax(0, 1fr) 5px minmax(240px, 280px);
+  }
+
+  .right-column {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .right-mobile-tabs {
+    display: grid;
+  }
+
+  #splitter-right-h {
+    display: none;
+  }
+
+  .right-column[data-mobile-pane="outliner"] #panel-inspector {
+    display: none;
+  }
+
+  .right-column[data-mobile-pane="outliner"] #panel-hierarchy {
+    flex: 1;
+  }
+
+  .right-column[data-mobile-pane="details"] #panel-hierarchy {
+    display: none;
+  }
+
+  .right-column[data-mobile-pane="details"] #panel-inspector {
+    flex: 1;
+  }
+
+  .topbar.menu-bar,
+  .toolbar.main-toolbar,
+  .bottom-dock,
+  .status-bar {
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .topbar.menu-bar {
+    overflow: hidden;
+  }
+
+  .toolbar.main-toolbar {
+    overflow-x: auto;
+    overflow-y: hidden;
+    scrollbar-width: none;
+  }
+
+  .toolbar.main-toolbar .ue-toolbar-group {
+    flex-shrink: 0;
+  }
+
+  .toolbar.main-toolbar::-webkit-scrollbar {
+    display: none;
+  }
+
+  .status-bar {
+    overflow: hidden;
+  }
+
+  .status-cmd-form input {
+    width: 120px;
+  }
+}
+
+/* Compact vertical proportions on 720p laptop viewports so Outliner list stays spacious */
+@media (max-height: 820px) and (min-width: 1100px) {
+  .app-shell:not(.bottom-collapsed):not(.viewport-maximized) {
+    grid-template-rows: 28px 44px minmax(0, 1fr) 5px clamp(140px, min(var(--bottom-height, 240px), 21vh), 240px) 24px;
+  }
+
+  .right-column {
+    grid-template-rows: minmax(248px, var(--outliner-ratio, 45fr)) 5px minmax(180px, var(--details-ratio, 55fr));
+  }
+}
+
+

@@ -1,0 +1,6 @@
+{
+  "name": "T-BEAT STUDIO — AI World Builder",
+  "description": "3D World Editor with Phase 1–5 AI World Builder, Asset Catalog, deterministic spatial scatter, ghost preview, atomic transaction apply, and provenance tracking.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

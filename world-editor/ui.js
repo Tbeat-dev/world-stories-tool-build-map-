@@ -1,0 +1,4054 @@
+/**
+ * UI Module — T-BEAT STUDIO (Phase 1–5)
+ * Strictly reads from WorldState and dispatches Commands through CommandManager.
+ * Includes Phase 5 AI World Builder panel, Asset Catalog modal, Ghost Preview controls,
+ * Provenance badges, and Prompt History (all rendered safely via textContent).
+ */
+
+import * as THREE from 'three';
+import {
+  AddAssetCommand,
+  ApplyBuildPlanCommand,
+  ArrayPlacementCommand,
+  AssignObjectMaterialCommand,
+  ChangeObjectZoneCommand,
+  CreateBuildingCommand,
+  CreateLightCommand,
+  CreateMaterialCommand,
+  CreateObjectCommand,
+  CreatePrefabCommand,
+  CreateSpawnPointCommand,
+  CreateTerrainCommand,
+  CreateTriggerCommand,
+  CreateZoneCommand,
+  DeleteBuildPlanObjectsCommand,
+  DeleteLightCommand,
+  DeleteMaterialCommand,
+  DeleteObjectsCommand,
+  DeletePrefabCommand,
+  DeleteSpawnPointCommand,
+  DeleteTerrainCommand,
+  DeleteTriggerCommand,
+  DeleteZoneCommand,
+  DuplicateObjectCommand,
+  DuplicateZoneCommand,
+  GroupObjectsCommand,
+  InstantiatePrefabCommand,
+  PasteObjectsCommand,
+  RemoveAssetCommand,
+  RemoveAssetInstancesCommand,
+  ReparentObjectCommand,
+  RestoreCheckpointCommand,
+  SnapToTerrainCommand,
+  UngroupObjectCommand,
+  UpdateAssetCatalogCommand,
+  UpdateLightCommand,
+  UpdateObjectCollisionCommand,
+  UpdateObjectCommand,
+  UpdatePrefabCommand,
+  UpdateSpawnPointCommand,
+  UpdateTriggerCommand,
+  UpdateZoneCommand,
+  runWorldTransaction,
+} from './commands.js';
+import {
+  PLACEMENT_TYPES,
+  STARTER_PACK_ASSETS,
+  computeAssetCatalogFromBox,
+  normalizeAssetCatalog,
+} from './ai/catalog.js';
+import {
+  AIWorldBuilderClient,
+  buildMockPlan,
+  sanitizeSecretText,
+} from './ai/llmClient.js';
+import { AIBuilderPreview } from './ai/preview.js';
+import { AISettingsController } from './ui/aiSettings.js';
+import {
+  collectZoneReplaceTargets,
+  isAiObject,
+  isEditedAiObject,
+} from './ai/provenance.js';
+import { expandBuildPlan } from './ai/scatter.js';
+import {
+  generateUniqueAssetName,
+  scanFolderForAssets,
+  stripExtension,
+} from './folderImport.js';
+import {
+  atomicSaveProject,
+  checkCrashRecovery,
+  deletePhysicalFileFromDirectoryHandle,
+  downloadWorldJSON,
+  isPhysicalDeleteSupported,
+  listCheckpoints,
+  parseAndValidateWorldJSONAsync,
+  saveAssetBundleToIDB,
+  saveCheckpoint,
+  saveFolderAssetsToIDB,
+  setCleanExitFlag,
+  writeAutoSave,
+} from './storage.js';
+import { ICONS, STRINGS } from './strings.js';
+import { ThumbnailManager } from './thumbnails.js';
+import { validateWorld } from './validation.js';
+import { ContentBrowserController } from './ui/contentBrowser.js';
+import { DetailsController } from './ui/details.js';
+import { LayoutManager } from './ui/layout.js';
+import { MenuBarController } from './ui/menus.js';
+import { OutlinerController } from './ui/outliner.js';
+import { ViewportUIController } from './ui/viewportUI.js';
+
+function formatNum(value) {
+  return Number.isFinite(value) ? Number(value.toFixed(4)) : 0;
+}
+
+export class EditorUI {
+  constructor({ worldState, commandManager, viewport, runSelfTests }) {
+    this.worldState = worldState;
+    this.commandManager = commandManager;
+    this.viewport = viewport;
+    this.runSelfTests = runSelfTests;
+
+    this.selectedAssetId = worldState.getAssets()[0]?.assetId || null;
+    this.selectedWorldEntity = null; // { kind: 'light'|'spawn'|'trigger'|'terrain', id }
+    this.searchQuery = '';
+    this.filterType = 'all';
+    this.filterZone = 'all';
+    this.filterAsset = 'all';
+    this.assetSearchQuery = '';
+    this.assetTypeFilter = 'all';
+    this.assetSort = 'recent';
+    this.assetViewMode = 'grid'; // 'grid' | 'list'
+    this.inspectorTab = 'all'; // 'all' | 'transform' | 'material'
+    this.rightPanelTab = 'inspector'; // 'inspector' | 'ai-builder'
+    this.transformLocked = false;
+    this.clipboard = null;
+    this._lastClickedHierarchyId = null;
+    this._grantedDirHandle = null;
+    this._autoSaveTimer = null;
+    this._autoSaveDebounce = null;
+
+    this.collapsedTreeNodes = new Set();
+
+    this._draggedObjectId = null;
+    this._draggedAssetId = null;
+    this._toastTimer = null;
+    this._ctxTargetObjectId = null;
+    this._lastCamQuatKey = '';
+    this._fpsFrames = 0;
+    this._fpsLastTime = performance.now();
+    this._currentFps = 60;
+
+    // Phase 5 AI Builder state
+    this.aiSeed = Math.floor(10000 + Math.random() * 89999);
+    this.aiClient = new AIWorldBuilderClient({
+      onUsage: (u) => {
+        this.logConsole(
+          'info',
+          `Gemini (${u.model}, ${u.schemaMode}): ${u.promptTokens} in / ${u.candidateTokens} out tokens${
+            u.truncated ? ' [MAX_TOKENS]' : ''
+          }.`
+        );
+        this.aiSettings?.syncFromClient();
+      },
+      onStateChange: () => {
+        this.aiSettings?.syncFromClient();
+      },
+    });
+    this.aiPreview = new AIBuilderPreview({ viewport, worldState });
+    this._aiGenerating = false;
+    this._aiLastError = '';
+    this._aiLastErrorMeta = null;
+    this._measuredAssets = new Set();
+
+    this.thumbnailManager = new ThumbnailManager({ viewport, worldState });
+
+    this.layoutManager = new LayoutManager({ ui: this });
+    this.menuBar = new MenuBarController({ ui: this });
+    this.outliner = new OutlinerController({ ui: this });
+    this.details = new DetailsController({ ui: this });
+    this.contentBrowser = new ContentBrowserController({ ui: this });
+    this.viewportUI = new ViewportUIController({ ui: this });
+    this.aiSettings = new AISettingsController({ ui: this });
+    this.accordionState = this.details.accordionState;
+
+    this._cacheElements();
+    this._decorateIcons();
+    this.layoutManager.init();
+    this.menuBar.init();
+    this.outliner.init();
+    this.details.init();
+    this.contentBrowser.init();
+    this.viewportUI.init();
+    this._bindSplittersAndCollapse();
+    this._bindToolbar();
+    this._bindViewportControls();
+    this._bindKeyboard();
+    this._bindHierarchySearchAndDrop();
+    this._bindContextMenu();
+    this._bindBottomTabs();
+    this._bindAiBuilder();
+    this._setupAssetObserver();
+    this._subscribeState();
+    this._startPerfMonitor();
+
+    this.viewport.onAssetLoadStateChanged = () => {
+      this.renderAssets();
+    };
+
+    this.viewport.onAssetGeometryLoaded = (assetId, boxSize) => {
+      if (this._measuredAssets.has(assetId)) return;
+      this._measuredAssets.add(assetId);
+      const asset = this.worldState.getAsset(assetId);
+      if (!asset) return;
+      const isDefaultSize =
+        Array.isArray(asset.size) &&
+        asset.size[0] === 2 &&
+        asset.size[1] === 2 &&
+        asset.size[2] === 2;
+      if (isDefaultSize) {
+        const computed = computeAssetCatalogFromBox(boxSize);
+        this.worldState._patchAsset(assetId, computed);
+      }
+    };
+
+    this.viewport.onCameraTick = (quat) => {
+      this._fpsFrames += 1;
+      this._updateAxisGizmo(quat);
+    };
+
+    this.viewport.onAssetLoadError = ({ asset, error }) => {
+      this.showToast(error.message, true);
+      this.logConsole('error', error.message);
+      this.openModal({
+        title: `Không thể tải Asset "${asset.name}"`,
+        bodyHtml: `Asset <strong>${this._escape(asset.name)}</strong> (<code>${this._escape(asset.assetId)}</code>, path: <code>${this._escape(asset.path)}</code>) tải thất bại:<br/><br/><span style="color:var(--danger);">${this._escape(error.message)}</span><br/><br/>Không tạo cây mẫu thay thế. Bạn có muốn dùng hộp đỏ <strong>MODEL LOAD FAILED</strong> làm placeholder tạm thời không?`,
+        actions: [
+          {
+            label: 'Dùng Placeholder đỏ',
+            className: 'danger',
+            onClick: () => {
+              this.closeModal();
+              this.viewport.markAssetUsePlaceholder(asset.assetId, true);
+            },
+          },
+          {
+            label: 'Đóng',
+            onClick: () => this.closeModal(),
+          },
+        ],
+      });
+    };
+
+    this.renderAll();
+    this._initPhase3Persistence();
+  }
+
+  _cacheElements() {
+    this.el = {
+      appShell: document.getElementById('app-shell'),
+      workspace: document.getElementById('workspace'),
+      rightColumn: document.getElementById('right-column'),
+      centerStack: document.getElementById('center-stack'),
+      panelHierarchy: document.getElementById('panel-hierarchy'),
+      panelInspector: document.getElementById('panel-inspector'),
+      panelAssets: document.getElementById('panel-assets'),
+      splitterLeft: document.getElementById('splitter-left'),
+      splitterRight: document.getElementById('splitter-right'),
+      splitterAssets: document.getElementById('splitter-assets'),
+      btnCollapseHierarchy: document.getElementById('btn-collapse-hierarchy'),
+      btnCollapseInspector: document.getElementById('btn-collapse-inspector'),
+      btnCollapseAssets: document.getElementById('btn-collapse-assets'),
+
+      dirtyDot: document.getElementById('dirty-dot'),
+      dirtyIndicator: document.getElementById('dirty-indicator'),
+      autoSaveStatus: document.getElementById('autosave-status'),
+      btnModeSelect: document.getElementById('btn-mode-select'),
+      btnModeTranslate: document.getElementById('btn-mode-translate'),
+      btnModeRotate: document.getElementById('btn-mode-rotate'),
+      btnModeScale: document.getElementById('btn-mode-scale'),
+      btnAddObject: document.getElementById('btn-add-object'),
+      btnArrayPlacement: document.getElementById('btn-array-placement'),
+      btnGroup: document.getElementById('btn-group'),
+      btnUngroup: document.getElementById('btn-ungroup'),
+      btnOpenAiBuilder: document.getElementById('btn-open-ai-builder'),
+      createEntitySelect: document.getElementById('create-entity-select'),
+      btnMaterialsMgr: document.getElementById('btn-materials-mgr'),
+      btnPrefabsMgr: document.getElementById('btn-prefabs-mgr'),
+      btnTerrainBrush: document.getElementById('btn-terrain-brush'),
+      btnSnapTerrain: document.getElementById('btn-snap-terrain'),
+      btnToggleCollision: document.getElementById('btn-toggle-collision'),
+      terrainBrushBar: document.getElementById('terrain-brush-bar'),
+      brushModeSelect: document.getElementById('brush-mode-select'),
+      brushRadiusInput: document.getElementById('brush-radius-input'),
+      brushStrengthInput: document.getElementById('brush-strength-input'),
+      btnDuplicate: document.getElementById('btn-duplicate'),
+      btnDelete: document.getElementById('btn-delete'),
+      btnUndo: document.getElementById('btn-undo'),
+      btnRedo: document.getElementById('btn-redo'),
+      btnSave: document.getElementById('btn-save'),
+      btnCheckpoints: document.getElementById('btn-checkpoints'),
+      btnExportJson: document.getElementById('btn-export-json'),
+      btnLoad: document.getElementById('btn-load'),
+      inputLoadJson: document.getElementById('input-load-json'),
+      btnFocusObject: document.getElementById('btn-focus-object'),
+      btnToggleGrid: document.getElementById('btn-toggle-grid'),
+      btnToggleAxis: document.getElementById('btn-toggle-axis'),
+      btnFullscreenViewport: document.getElementById('btn-fullscreen-viewport'),
+      btnRunSelfTest: document.getElementById('btn-run-selftest'),
+      btnBottomSelfTest: document.getElementById('btn-bottom-selftest'),
+      btnRunGame: document.getElementById('btn-run-game'),
+      btnAxisX: document.getElementById('btn-axis-x'),
+      btnAxisY: document.getElementById('btn-axis-y'),
+      btnAxisZ: document.getElementById('btn-axis-z'),
+      statusZoneName: document.getElementById('status-zone-name'),
+      statusObjectsCount: document.getElementById('status-objects-count'),
+      statusInstancedCount: document.getElementById('status-instanced-count'),
+      statusFpsVal: document.getElementById('status-fps-val'),
+
+      cameraSelect: document.getElementById('viewport-camera-select'),
+      shadingSelect: document.getElementById('viewport-shading-select'),
+      axisSvg: document.getElementById('viewport-axis-svg'),
+      viewportHud: document.getElementById('viewport-hud'),
+
+      hierarchyCount: document.getElementById('hierarchy-count'),
+      zoneActiveSelect: document.getElementById('zone-active-select'),
+      btnAddZone: document.getElementById('btn-add-zone'),
+      btnEditZone: document.getElementById('btn-edit-zone'),
+      btnDupZone: document.getElementById('btn-dup-zone'),
+      btnDelZone: document.getElementById('btn-del-zone'),
+      hierarchySearch: document.getElementById('hierarchy-search'),
+      filterType: document.getElementById('filter-type'),
+      filterZone: document.getElementById('filter-zone'),
+      filterAsset: document.getElementById('filter-asset'),
+      rootDropzone: document.getElementById('root-dropzone'),
+      hierarchyList: document.getElementById('hierarchy-list'),
+      contextMenu: document.getElementById('hierarchy-context-menu'),
+      ctxDuplicate: document.getElementById('ctx-duplicate'),
+      ctxRename: document.getElementById('ctx-rename'),
+      ctxDelete: document.getElementById('ctx-delete'),
+
+      btnImportGlb: document.getElementById('btn-import-glb'),
+      inputImportGlb: document.getElementById('input-import-glb'),
+      btnImportFolder: document.getElementById('btn-import-folder'),
+      inputImportFolder: document.getElementById('input-import-folder'),
+      assetSearch: document.getElementById('asset-search'),
+      assetTypeFilter: document.getElementById('asset-type-filter'),
+      assetSortSelect: document.getElementById('asset-sort-select'),
+      btnAssetViewGrid: document.getElementById('btn-asset-view-grid'),
+      btnAssetViewList: document.getElementById('btn-asset-view-list'),
+      assetCount: document.getElementById('asset-count'),
+      catCountAll: document.getElementById('cat-count-all'),
+      catCountModels: document.getElementById('cat-count-models'),
+      assetList: document.getElementById('asset-list'),
+
+      rightPanelTitle: document.getElementById('right-panel-title'),
+      btnTabInspector: document.getElementById('btn-tab-inspector'),
+      btnTabAiBuilder: document.getElementById('btn-tab-ai-builder'),
+      rightPaneInspector: document.getElementById('right-pane-inspector'),
+      rightPaneAi: document.getElementById('right-pane-ai'),
+
+      inspectorHeaderEdit: document.getElementById('inspector-header-edit'),
+      inspectorNameHeader: document.getElementById('inspector-name-header'),
+      btnInspectorLock: document.getElementById('btn-inspector-lock'),
+      inspectorTabs: document.getElementById('inspector-tabs'),
+      inspectorBody: document.getElementById('inspector-body'),
+
+      aiPromptInput: document.getElementById('ai-prompt-input'),
+      aiSampleChips: document.getElementById('ai-sample-chips'),
+      aiTargetMode: document.getElementById('ai-target-mode'),
+      aiTargetZoneRow: document.getElementById('ai-target-zone-row'),
+      aiTargetZone: document.getElementById('ai-target-zone'),
+      aiSeedInput: document.getElementById('ai-seed-input'),
+      btnAiRandomSeed: document.getElementById('btn-ai-random-seed'),
+      btnAiGenerate: document.getElementById('btn-ai-generate'),
+      btnAiCancel: document.getElementById('btn-ai-cancel'),
+      btnAiMockPlan: document.getElementById('btn-ai-mock-plan'),
+      btnAiLoadPack: document.getElementById('btn-ai-load-pack'),
+      aiPlanPreviewHost: document.getElementById('ai-plan-preview'),
+      aiHistoryCount: document.getElementById('ai-history-count'),
+      aiHistoryList: document.getElementById('ai-history-list'),
+
+      bottomDock: document.getElementById('bottom-dock'),
+      btnToggleBottom: document.getElementById('btn-toggle-bottom'),
+      problemsBadge: document.getElementById('problems-badge'),
+      problemsList: document.getElementById('problems-list'),
+      perfStats: document.getElementById('perf-stats'),
+      consoleLogList: document.getElementById('console-log-list'),
+      selfTestDrawer: document.getElementById('selftest-drawer'),
+      selfTestSummary: document.getElementById('selftest-summary'),
+      selfTestResults: document.getElementById('selftest-results'),
+      btnCloseSelfTest: document.getElementById('btn-close-selftest'),
+
+      statusToast: document.getElementById('status-toast'),
+      modalBackdrop: document.getElementById('modal-backdrop'),
+      modalTitle: document.getElementById('modal-title'),
+      modalBody: document.getElementById('modal-body'),
+      modalActions: document.getElementById('modal-actions'),
+    };
+  }
+
+  _setBtnContent(btn, iconSvg, text = '') {
+    if (!btn) return;
+    btn.innerHTML = text ? `${iconSvg}<span>${text}</span>` : iconSvg;
+  }
+
+  _decorateIcons() {
+    this._setBtnContent(this.el.btnModeSelect, ICONS.select, STRINGS.tools.select);
+    this._setBtnContent(this.el.btnModeTranslate, ICONS.move, STRINGS.tools.move);
+    this._setBtnContent(this.el.btnModeRotate, ICONS.rotate, STRINGS.tools.rotate);
+    this._setBtnContent(this.el.btnModeScale, ICONS.scale, STRINGS.tools.scale);
+
+    this._setBtnContent(this.el.btnAddObject, ICONS.plus, STRINGS.tools.addObject);
+    this._setBtnContent(this.el.btnArrayPlacement, ICONS.grid, STRINGS.tools.arrayPlacement);
+    this._setBtnContent(this.el.btnGroup, ICONS.cube, STRINGS.tools.group);
+    this._setBtnContent(this.el.btnUngroup, ICONS.scale, STRINGS.tools.ungroup);
+    this._setBtnContent(this.el.btnOpenAiBuilder, ICONS.sparkle, STRINGS.tools.aiBuilder);
+    this._setBtnContent(this.el.btnUndo, ICONS.undo);
+    this._setBtnContent(this.el.btnRedo, ICONS.redo);
+    this._setBtnContent(this.el.btnDuplicate, ICONS.duplicate, STRINGS.tools.duplicate);
+    this._setBtnContent(this.el.btnDelete, ICONS.trash, STRINGS.tools.delete);
+    this._setBtnContent(this.el.btnSave, ICONS.save, STRINGS.tools.save);
+
+    this._setBtnContent(this.el.btnFocusObject, ICONS.focus);
+    this._setBtnContent(this.el.btnToggleGrid, ICONS.grid);
+    this._setBtnContent(this.el.btnToggleAxis, ICONS.axis);
+    this._setBtnContent(this.el.btnFullscreenViewport, ICONS.maximize);
+    this._setBtnContent(this.el.btnRunSelfTest, ICONS.check, STRINGS.tools.selfTest);
+    this._setBtnContent(this.el.btnBottomSelfTest, ICONS.check, STRINGS.tools.selfTest);
+
+    this._setBtnContent(this.el.btnImportGlb, ICONS.plus, 'Import GLB');
+    this._setBtnContent(this.el.btnImportFolder, ICONS.open, 'Import Folder');
+    this._setBtnContent(this.el.btnAssetViewGrid, ICONS.grid);
+    this._setBtnContent(this.el.btnAssetViewList, ICONS.list);
+    this._setBtnContent(this.el.btnInspectorLock, ICONS.lock);
+  }
+
+  _bindSplittersAndCollapse() {
+    this.el.btnCollapseHierarchy?.addEventListener('click', () => {
+      const collapsed = this.el.panelHierarchy?.classList.toggle('collapsed');
+      if (this.el.btnCollapseHierarchy) {
+        this.el.btnCollapseHierarchy.textContent = collapsed ? '▸' : '▾';
+      }
+      if (this.el.rightColumn) {
+        if (collapsed) {
+          this.el.rightColumn.style.setProperty('--outliner-ratio', '30px');
+          this.el.rightColumn.style.setProperty('--details-ratio', '1fr');
+        } else {
+          this.layoutManager?._apply();
+        }
+      }
+      setTimeout(() => this.viewport.resize(), 20);
+    });
+
+    this.el.btnCollapseInspector?.addEventListener('click', () => {
+      if (window.innerWidth <= 1099) {
+        const nextPane =
+          this.el.rightColumn?.dataset.mobilePane === 'details' ? 'outliner' : 'details';
+        this.layoutManager?.setMobileRightPane(nextPane);
+      } else {
+        const collapsed = this.el.workspace?.classList.toggle('right-collapsed');
+        this.el.panelInspector?.classList.toggle('collapsed', Boolean(collapsed));
+        if (this.el.btnCollapseInspector) {
+          this.el.btnCollapseInspector.textContent = collapsed ? '«' : '»';
+        }
+      }
+      setTimeout(() => this.viewport.resize(), 20);
+    });
+  }
+
+  _subscribeState() {
+    this.worldState.subscribe((eventType) => {
+      if (eventType === 'world:changed') {
+        this.renderHierarchy();
+        this.renderAssets();
+        this.renderInspector();
+        this.renderToolbar();
+        this.renderProblems();
+        this.renderAiZoneOptions();
+        this.renderAiHistory();
+        this._updateHud();
+        this._scheduleAutoSaveDebounce();
+      } else if (eventType === 'selection:changed') {
+        this.renderHierarchy();
+        this.renderInspector();
+        this.renderToolbar();
+      } else if (eventType === 'assets:changed') {
+        this._ensureValidSelectedAsset();
+        this.thumbnailManager.pruneRemovedAssets(
+          this.worldState.getAssets().map((a) => a.assetId)
+        );
+        this.renderAssets();
+        this.renderToolbar();
+        this.renderProblems();
+        this._scheduleAutoSaveDebounce();
+      } else if (eventType === 'history:changed') {
+        this.renderToolbar();
+      } else if (eventType === 'zone:active-changed') {
+        this.renderHierarchy();
+        this.renderAiZoneOptions();
+      }
+    });
+  }
+
+  _initPhase3Persistence() {
+    this._autoSaveTimer = setInterval(() => {
+      if (this.commandManager.isDirty) {
+        this.triggerAutoSaveNow().catch(() => {});
+      }
+    }, 30000);
+
+    const markClean = () => {
+      setCleanExitFlag(true).catch(() => {});
+    };
+    window.addEventListener('pagehide', markClean);
+    window.addEventListener('beforeunload', markClean);
+
+    this.runStartupCrashRecoveryCheck().catch((err) => {
+      console.warn('[CrashRecovery]', err);
+    });
+  }
+
+  _scheduleAutoSaveDebounce() {
+    clearTimeout(this._autoSaveDebounce);
+    if (!this.commandManager.isDirty) return;
+    this._autoSaveDebounce = setTimeout(() => {
+      if (this.commandManager.isDirty) {
+        this.triggerAutoSaveNow().catch(() => {});
+      }
+    }, 2500);
+  }
+
+  _updateSavedTimeLabel(timestampMs) {
+    if (!this.el.autoSaveStatus || !timestampMs) return;
+    const d = new Date(timestampMs);
+    const hh = String(d.getHours()).padStart(2, '0');
+    const mm = String(d.getMinutes()).padStart(2, '0');
+    this.el.autoSaveStatus.textContent = `Đã lưu lúc ${hh}:${mm}`;
+  }
+
+  async triggerAutoSaveNow() {
+    if (!this.commandManager.isDirty) return { ok: false, skipped: true };
+    const res = await writeAutoSave(this.worldState);
+    if (res.ok) {
+      this._updateSavedTimeLabel(res.updatedAt);
+    }
+    return res;
+  }
+
+  async performAtomicSave({ simulateError = false } = {}) {
+    try {
+      const result = await atomicSaveProject(this.worldState, { simulateError });
+      if (!result.ok) {
+        this.showValidationErrorsModal('Không thể Save (Atomic Save)', result.errors);
+        return result;
+      }
+      this.commandManager.markSaved();
+      this._updateSavedTimeLabel(result.savedAt);
+      this.logConsole(
+        'info',
+        `Atomic Save thành công (checksum: ${result.manifest.checksum.slice(0, 12)}...).`
+      );
+      this.showToast('Đã lưu Project an toàn vào IndexedDB.');
+      return result;
+    } catch (err) {
+      this.showToast(`Save thất bại: ${err.message}`, true);
+      this.openModal({
+        title: 'Atomic Save thất bại — Bản cũ vẫn an toàn',
+        bodyHtml: `Quá trình lưu gặp sự cố: <span style="color:var(--danger);">${this._escape(err.message)}</span>.<br/><br/>Bản Save chính trước đó trong IndexedDB vẫn được giữ nguyên vẹn.`,
+        actions: [
+          {
+            label: 'Thử lại',
+            className: 'primary',
+            onClick: () => {
+              this.closeModal();
+              this.performAtomicSave();
+            },
+          },
+          { label: 'Đóng', onClick: () => this.closeModal() },
+        ],
+      });
+      return { ok: false, errors: [err.message] };
+    }
+  }
+
+  async runStartupCrashRecoveryCheck() {
+    const check = await checkCrashRecovery();
+    await setCleanExitFlag(false);
+    if (!check.needsRecovery || !check.autosave) {
+      return false;
+    }
+
+    const savedTime = new Date(check.autosave.updatedAt).toLocaleString('vi-VN');
+    const objCount = check.autosave.worldData?.objects?.length ?? 0;
+
+    this.openModal({
+      title: 'Khôi phục phiên gần nhất?',
+      bodyHtml: `Phiên làm việc trước không đóng bình thường. Tìm thấy bản Auto Save mới hơn lưu lúc <strong>${this._escape(savedTime)}</strong> (${objCount} Object).<br/><br/>Bạn có muốn khôi phục không?`,
+      actions: [
+        {
+          label: 'Khôi phục',
+          className: 'primary',
+          onClick: () => {
+            this.closeModal();
+            this.worldState.replaceWorldData(check.autosave.worldData, {
+              reason: 'crash-recovery',
+            });
+            this.commandManager.clearHistory({ markClean: false });
+            this._updateSavedTimeLabel(check.autosave.updatedAt);
+            this.showToast('Đã khôi phục phiên Auto Save gần nhất.');
+          },
+        },
+        {
+          label: 'Bỏ qua',
+          onClick: () => this.closeModal(),
+        },
+      ],
+    });
+    return true;
+  }
+
+  async openCheckpointsModal() {
+    const renderBodyAndOpen = async () => {
+      const list = await listCheckpoints();
+      const rowsHtml =
+        list.length === 0
+          ? '<div style="color:var(--text-faint);font-size:12px;">Chưa có Checkpoint nào.</div>'
+          : `<div class="scan-list">${[...list]
+              .reverse()
+              .map(
+                (cp) =>
+                  `<div class="scan-item" style="justify-content:space-between;align-items:center;">
+                    <div>
+                      <strong>${this._escape(cp.name)}</strong>
+                      <div style="color:var(--text-faint);font-size:11px;">${new Date(cp.createdAt).toLocaleString('vi-VN')} • ${cp.objectCount} Object</div>
+                    </div>
+                    <button type="button" class="primary cp-restore-btn" data-cp-id="${this._escape(cp.checkpointId)}">Khôi phục</button>
+                  </div>`
+              )
+              .join('')}</div>`;
+
+      this.openModal({
+        title: `Checkpoints (${list.length}/10)`,
+        bodyHtml: `
+          <div class="field-row" style="display:flex;gap:6px;">
+            <input id="modal-cp-name" type="text" placeholder="Tên Checkpoint (vd: Trước khi xóa Zone)..." />
+            <button id="modal-cp-create" class="primary" type="button">Lưu Checkpoint</button>
+          </div>
+          <div class="field-label" style="margin-top:8px;">Danh sách Checkpoint (tối đa 10, tự xóa cũ nhất):</div>
+          ${rowsHtml}
+        `,
+        actions: [{ label: 'Đóng', onClick: () => this.closeModal() }],
+      });
+
+      document
+        .getElementById('modal-cp-create')
+        ?.addEventListener('click', async () => {
+          const name = document.getElementById('modal-cp-name')?.value || '';
+          const res = await saveCheckpoint(this.worldState, name);
+          if (!res.ok) {
+            this.showValidationErrorsModal('Không thể lưu Checkpoint', res.errors);
+            return;
+          }
+          this.showToast(`Đã lưu Checkpoint "${res.checkpoint.name}".`);
+          await renderBodyAndOpen();
+        });
+
+      document.querySelectorAll('.cp-restore-btn').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const cp = list.find((c) => c.checkpointId === btn.dataset.cpId);
+          if (!cp) return;
+          this.closeModal();
+          this.commandManager.execute(
+            new RestoreCheckpointCommand({
+              checkpointData: cp.worldData,
+              checkpointName: cp.name,
+            })
+          );
+          this.showToast(`Đã khôi phục Checkpoint "${cp.name}" (có thể Undo).`);
+        });
+      });
+    };
+
+    await renderBodyAndOpen();
+  }
+
+  _ensureValidSelectedAsset() {
+    const assets = this.worldState.getAssets();
+    if (!assets.some((a) => a.assetId === this.selectedAssetId)) {
+      this.selectedAssetId = assets[0]?.assetId || null;
+    }
+  }
+
+  duplicateSelection() {
+    const selection = this.worldState.getSelection();
+    if (selection.length === 0) return;
+    try {
+      this.commandManager.execute(
+        new DuplicateObjectCommand({ objectIds: selection })
+      );
+    } catch (err) {
+      this.showToast(err.message, true);
+    }
+  }
+
+  deleteSelection() {
+    const selection = this.worldState.getSelection();
+    if (selection.length === 0) return;
+    if (selection.length > 1) {
+      this.requestDeleteMultiple(selection);
+    } else {
+      this.requestDeleteObject(selection[0]);
+    }
+  }
+
+  snapSelectionToTerrain() {
+    const sel = this.worldState.getSelection();
+    if (sel.length === 0) {
+      this.showToast('Hãy chọn ít nhất 1 Object để Snap lên Terrain.', true);
+      return;
+    }
+    try {
+      this.commandManager.execute(new SnapToTerrainCommand({ objectIds: sel }));
+      this.showToast(`Đã Snap ${sel.length} Object lên Terrain.`);
+    } catch (err) {
+      this.showToast(err.message, true);
+    }
+  }
+
+  async exportWorldJson() {
+    const result = await downloadWorldJSON(this.worldState, 'world.json');
+    if (!result.ok) {
+      this.showValidationErrorsModal('Không thể Export world.json', result.errors);
+      return;
+    }
+    this.logConsole(
+      'info',
+      `Export world.json hợp lệ (checksum: ${result.manifest.checksum.slice(0, 12)}...).`
+    );
+    this.showToast('Đã xuất world.json kèm Manifest.');
+  }
+
+  runWorldValidationCheck() {
+    const check = validateWorld(this.worldState.serializeWorld());
+    if (!check.valid) {
+      this.openBottomTab('problems');
+      this.showValidationErrorsModal('World chưa sẵn sàng chạy thử', check.errors);
+      return false;
+    }
+    const spawns = this.worldState.getSpawnPoints();
+    const objCount = this.worldState.getObjects().length;
+    if (spawns.length > 0) {
+      this.selectWorldEntity('spawn', spawns[0].spawnId);
+    }
+    this.logConsole(
+      'info',
+      `Validate World OK: ${objCount} objects, ${spawns.length} spawn point(s), ${this.worldState.getZones().length} zone(s).`
+    );
+    this.showToast(
+      `World hợp lệ (${objCount} Object, ${spawns.length} Spawn Point) — sẵn sàng triển khai!`
+    );
+    return true;
+  }
+
+  _bindToolbar() {
+    this.el.btnAddObject?.addEventListener('click', () => {
+      const assetId =
+        this.selectedAssetId || this.worldState.getAssets()[0]?.assetId;
+      if (!assetId) {
+        this.showToast('Chưa có Asset nào trong Library.', true);
+        return;
+      }
+      try {
+        this.commandManager.execute(new CreateObjectCommand({ assetId }));
+        this.menuBar?.recordRecentAsset(assetId);
+      } catch (err) {
+        this.showToast(err.message, true);
+      }
+    });
+
+    this.el.btnArrayPlacement?.addEventListener('click', () => {
+      this.openArrayPlacementModal();
+    });
+
+    this.el.btnGroup?.addEventListener('click', () => {
+      this.groupSelection();
+    });
+
+    this.el.btnUngroup?.addEventListener('click', () => {
+      this.ungroupSelection();
+    });
+
+    this.el.btnOpenAiBuilder?.addEventListener('click', () => {
+      this.setRightPanelTab('ai-builder');
+    });
+
+    this.el.createEntitySelect?.addEventListener('change', () => {
+      const kind = this.el.createEntitySelect.value;
+      this.el.createEntitySelect.value = '';
+      if (!kind) return;
+      this.createPhase4Entity(kind);
+    });
+
+    this.el.btnMaterialsMgr?.addEventListener('click', () => {
+      this.openMaterialManagerModal();
+    });
+
+    this.el.btnPrefabsMgr?.addEventListener('click', () => {
+      this.openPrefabManagerModal();
+    });
+
+    this.el.btnToggleCollision?.addEventListener('click', () => {
+      this.viewportUI?.toggleCollisionVisible();
+    });
+
+    this.el.btnTerrainBrush?.addEventListener('click', () => {
+      this.toggleTerrainBrushMode();
+    });
+
+    const syncBrushInputs = () => {
+      const enabled = this.viewport._brushConfig?.enabled || false;
+      this.viewport.setTerrainBrushConfig({
+        enabled,
+        mode: this.el.brushModeSelect?.value || 'raise',
+        radius: Number(this.el.brushRadiusInput?.value) || 6,
+        strength: Number(this.el.brushStrengthInput?.value) || 0.6,
+      });
+    };
+    this.el.brushModeSelect?.addEventListener('change', syncBrushInputs);
+    this.el.brushRadiusInput?.addEventListener('change', syncBrushInputs);
+    this.el.brushStrengthInput?.addEventListener('change', syncBrushInputs);
+
+    this.el.btnSnapTerrain?.addEventListener('click', () => {
+      this.snapSelectionToTerrain();
+    });
+
+    this.el.btnDuplicate?.addEventListener('click', () => {
+      this.duplicateSelection();
+    });
+
+    this.el.btnDelete?.addEventListener('click', () => {
+      this.deleteSelection();
+    });
+
+    this.el.btnUndo?.addEventListener('click', () => {
+      this.commandManager.undo();
+    });
+
+    this.el.btnRedo?.addEventListener('click', () => {
+      this.commandManager.redo();
+    });
+
+    const setGizmo = (mode) => {
+      this.viewport.setGizmoMode(mode);
+      this.el.btnModeSelect?.classList.toggle('active', mode === 'select');
+      this.el.btnModeTranslate?.classList.toggle('active', mode === 'translate');
+      this.el.btnModeRotate?.classList.toggle('active', mode === 'rotate');
+      this.el.btnModeScale?.classList.toggle('active', mode === 'scale');
+    };
+
+    this.el.btnModeSelect?.addEventListener('click', () => setGizmo('select'));
+    this.el.btnModeTranslate?.addEventListener('click', () => setGizmo('translate'));
+    this.el.btnModeRotate?.addEventListener('click', () => setGizmo('rotate'));
+    this.el.btnModeScale?.addEventListener('click', () => setGizmo('scale'));
+    this._setGizmoUi = setGizmo;
+
+    // Validate World button -> validate WorldState & summarize playtest readiness
+    this.el.btnRunGame?.addEventListener('click', () => {
+      this.runWorldValidationCheck();
+    });
+
+    this.el.btnSave?.addEventListener('click', async () => {
+      await this.performAtomicSave();
+    });
+
+    this.el.btnCheckpoints?.addEventListener('click', async () => {
+      await this.openCheckpointsModal();
+    });
+
+    this.el.btnExportJson?.addEventListener('click', async () => {
+      await this.exportWorldJson();
+    });
+
+    this.el.btnLoad?.addEventListener('click', () => {
+      if (!this.el.inputLoadJson) return;
+      this.el.inputLoadJson.value = '';
+      this.el.inputLoadJson.click();
+    });
+
+    this.el.inputLoadJson?.addEventListener('change', async (e) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      const text = await file.text();
+      const result = await parseAndValidateWorldJSONAsync(text);
+      if (!result.ok) {
+        this.showValidationErrorsModal('Không thể Load world.json (Lỗi/Sai Manifest)', result.errors);
+        return;
+      }
+
+      const missingAssets = await this.viewport.resolveAssetsForLoad(
+        result.data.assets
+      );
+
+      if (missingAssets.length === 0) {
+        this.aiPreview.clear();
+        this.worldState.replaceWorldData(result.data);
+        this.commandManager.clearHistory({ markClean: true });
+        this.showToast(`Đã tải ${file.name} thành công.`);
+        return;
+      }
+
+      const missingListHtml = missingAssets
+        .map(
+          (a) =>
+            `<li><strong>${this._escape(a.name)}</strong> (${this._escape(a.assetId)}): <code>${this._escape(a.path)}</code></li>`
+        )
+        .join('');
+
+      this.openModal({
+        title: `Thiếu ${missingAssets.length} file Asset khi Load "${file.name}"`,
+        bodyHtml: `Các Asset sau chưa có file trong trình duyệt hoặc đường dẫn không truy cập được:<ul class="error-list">${missingListHtml}</ul><br/>Hãy chọn <strong>Import lại file</strong> cho từng Asset hoặc chỉ định dùng hộp đỏ <strong>MODEL LOAD FAILED</strong> (không dùng cây mẫu thay thế).`,
+        actions: [
+          {
+            label: `Import lại (${missingAssets[0].name})`,
+            className: 'primary',
+            onClick: () => {
+              this.closeModal();
+              this._reimportTargetAssetId = missingAssets[0].assetId;
+              this._pendingWorldLoad = { fileName: file.name, data: result.data };
+              this.el.inputImportGlb.value = '';
+              this.el.inputImportGlb.click();
+            },
+          },
+          {
+            label: 'Dùng Placeholder đỏ (MODEL LOAD FAILED)',
+            className: 'danger',
+            onClick: () => {
+              this.closeModal();
+              for (const missing of missingAssets) {
+                this.viewport.markAssetUsePlaceholder(missing.assetId, true);
+              }
+              this.aiPreview.clear();
+              this.worldState.replaceWorldData(result.data);
+              this.commandManager.clearHistory({ markClean: true });
+              this.showToast(
+                `Đã tải ${file.name} với ${missingAssets.length} Asset dùng Placeholder đỏ.`,
+                true
+              );
+            },
+          },
+          {
+            label: 'Hủy',
+            onClick: () => this.closeModal(),
+          },
+        ],
+      });
+    });
+
+    this.el.btnImportGlb?.addEventListener('click', () => {
+      this._reimportTargetAssetId = null;
+      if (!this.el.inputImportGlb) return;
+      this.el.inputImportGlb.value = '';
+      this.el.inputImportGlb.click();
+    });
+
+    this.el.inputImportGlb?.addEventListener('change', async (e) => {
+      const files = e.target.files;
+      if (!files || files.length === 0) return;
+
+      const targetAssetId = this._reimportTargetAssetId || null;
+      this._reimportTargetAssetId = null;
+
+      const importResult = await this.importAssetFromFiles(files, {
+        targetAssetId,
+      });
+
+      if (importResult.ok && this._pendingWorldLoad) {
+        const pending = this._pendingWorldLoad;
+        this._pendingWorldLoad = null;
+        const stillMissing = await this.viewport.resolveAssetsForLoad(
+          pending.data.assets
+        );
+        if (stillMissing.length === 0) {
+          this.aiPreview.clear();
+          this.worldState.replaceWorldData(pending.data);
+          this.commandManager.clearHistory({ markClean: true });
+          this.showToast(`Đã tải ${pending.fileName} thành công.`);
+        }
+      }
+    });
+
+    this.el.btnImportFolder?.addEventListener('click', () => {
+      if (!this.el.inputImportFolder) return;
+      this.el.inputImportFolder.value = '';
+      this.el.inputImportFolder.click();
+    });
+
+    this.el.inputImportFolder?.addEventListener('change', async (e) => {
+      const files = e.target.files;
+      if (!files || files.length === 0) return;
+      await this.scanAndShowFolderImport(files);
+    });
+
+    this.el.assetSearch?.addEventListener('input', (e) => {
+      this.assetSearchQuery = e.target.value.trim().toLowerCase();
+      this.renderAssets();
+    });
+
+    this.el.assetTypeFilter?.addEventListener('change', (e) => {
+      this.assetTypeFilter = e.target.value;
+      this.renderAssets();
+    });
+
+    this.el.assetSortSelect?.addEventListener('change', (e) => {
+      this.assetSort = e.target.value;
+      this.renderAssets();
+    });
+
+    this.el.btnAssetViewGrid?.addEventListener('click', () => {
+      this.assetViewMode = 'grid';
+      this.el.btnAssetViewGrid.classList.add('active-toggle');
+      this.el.btnAssetViewList?.classList.remove('active-toggle');
+      this.renderAssets();
+    });
+
+    this.el.btnAssetViewList?.addEventListener('click', () => {
+      this.assetViewMode = 'list';
+      this.el.btnAssetViewList.classList.add('active-toggle');
+      this.el.btnAssetViewGrid?.classList.remove('active-toggle');
+      this.renderAssets();
+    });
+
+    this.triggerSelfTests = async () => {
+      this.openBottomTab('assets');
+      this.showToast('Đang chạy Self-Test (vui lòng đợi)...');
+      if (this.el.selfTestSummary) {
+        this.el.selfTestSummary.textContent = 'SELF-TEST: Đang chạy...';
+        this.el.selfTestSummary.style.color = 'var(--cyan)';
+      }
+      if (this.el.selfTestResults) {
+        this.el.selfTestResults.innerHTML = '';
+      }
+      const report = await this.runSelfTests();
+      this.openBottomTab('console');
+      this.renderSelfTestReport(report);
+      return report;
+    };
+
+    this.el.btnRunSelfTest?.addEventListener('click', () => this.triggerSelfTests());
+    this.el.btnBottomSelfTest?.addEventListener('click', () => this.triggerSelfTests());
+
+    this.el.btnCloseSelfTest?.addEventListener('click', () => {
+      this.layoutManager?.setBottomCollapsed(true);
+    });
+  }
+
+  _bindViewportControls() {
+    let gridOn = true;
+    let axisOn = true;
+
+    this.el.btnFocusObject?.addEventListener('click', () => {
+      this.viewport.focusSelection();
+    });
+
+    this.el.btnToggleGrid?.addEventListener('click', () => {
+      gridOn = !gridOn;
+      this.viewport.setGridVisible(gridOn);
+      this.el.btnToggleGrid.classList.toggle('active-toggle', gridOn);
+    });
+
+    this.el.btnToggleAxis?.addEventListener('click', () => {
+      axisOn = !axisOn;
+      this.viewport.setAxesVisible(axisOn);
+      this.el.btnToggleAxis.classList.toggle('active-toggle', axisOn);
+    });
+
+    this.el.btnFullscreenViewport?.addEventListener('click', () => {
+      this.layoutManager?.toggleMaximizeViewport();
+    });
+
+    this.el.cameraSelect?.addEventListener('change', (e) => {
+      this.viewportUI?.selectCameraPreset(e.target.value);
+    });
+
+    this.el.shadingSelect?.addEventListener('change', (e) => {
+      this.viewportUI?.selectShadingMode(e.target.value);
+    });
+
+    this.el.btnInspectorLock?.addEventListener('click', () => {
+      this.transformLocked = !this.transformLocked;
+      this.el.btnInspectorLock.classList.toggle('active-toggle', this.transformLocked);
+      this.renderInspector();
+    });
+
+    this.el.inspectorNameHeader?.addEventListener('change', () => {
+      const id = this.worldState.getSelectedObjectId();
+      if (!id) return;
+      try {
+        this.commandManager.execute(
+          new UpdateObjectCommand({
+            objectId: id,
+            patch: { name: this.el.inspectorNameHeader.value },
+          })
+        );
+      } catch (err) {
+        this.showToast(err.message, true);
+        this.renderInspector();
+      }
+    });
+
+    document.querySelectorAll('#inspector-tabs .inspector-tab').forEach((tab) => {
+      tab.addEventListener('click', () => {
+        if (tab.disabled) return;
+        document
+          .querySelectorAll('#inspector-tabs .inspector-tab')
+          .forEach((t) => t.classList.remove('active'));
+        tab.classList.add('active');
+        this.inspectorTab = tab.dataset.tab || 'all';
+        this.renderInspector();
+      });
+    });
+  }
+
+  // ==================== PHASE 5: AI WORLD BUILDER PANEL ====================
+
+  _bindAiBuilder() {
+    this.el.btnTabInspector?.addEventListener('click', () => {
+      this.setRightPanelTab('inspector');
+    });
+    this.el.btnTabAiBuilder?.addEventListener('click', () => {
+      this.setRightPanelTab('ai-builder');
+    });
+
+    if (this.el.aiSeedInput) {
+      this.el.aiSeedInput.value = String(this.aiSeed);
+      this.el.aiSeedInput.addEventListener('change', () => {
+        const val = Number.parseInt(this.el.aiSeedInput.value, 10);
+        this.aiSeed = Number.isFinite(val) && val > 0 ? val : 12345;
+        this.el.aiSeedInput.value = String(this.aiSeed);
+      });
+    }
+
+    this.el.btnAiRandomSeed?.addEventListener('click', () => {
+      this.aiSeed = Math.floor(10000 + Math.random() * 89999);
+      if (this.el.aiSeedInput) this.el.aiSeedInput.value = String(this.aiSeed);
+    });
+
+    this.el.aiTargetMode?.addEventListener('change', () => {
+      this.renderAiZoneOptions();
+    });
+
+    if (this.el.aiSampleChips) {
+      this.el.aiSampleChips.innerHTML = '';
+      for (const sample of STRINGS.aiBuilder.samplePrompts) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'ai-sample-chip';
+        btn.textContent = sample;
+        btn.addEventListener('click', () => {
+          if (this.el.aiPromptInput) {
+            this.el.aiPromptInput.value = sample;
+            this.el.aiPromptInput.focus();
+          }
+        });
+        this.el.aiSampleChips.appendChild(btn);
+      }
+    }
+
+    this.el.btnAiGenerate?.addEventListener('click', () => {
+      this.generateAiPlan();
+    });
+
+    this.el.btnAiCancel?.addEventListener('click', () => {
+      this.cancelAiRequest();
+    });
+
+    this.el.btnAiMockPlan?.addEventListener('click', () => {
+      this.generateMockAiPlan();
+    });
+
+    this.el.btnAiLoadPack?.addEventListener('click', () => {
+      const added = this.loadStarterAssetPack();
+      if (added > 0) {
+        this.showToast(`Đã nạp ${added} Asset GLB mẫu vào Library.`);
+      } else {
+        this.showToast('Tất cả Asset GLB mẫu đã có sẵn trong Library.');
+      }
+    });
+
+    this.aiSettings?.init();
+    this.renderAiZoneOptions();
+    this.renderAiPreviewCard();
+    this.renderAiHistory();
+  }
+
+  setRightPanelTab(tabName) {
+    this.rightPanelTab = tabName === 'ai-builder' ? 'ai-builder' : 'inspector';
+
+    if (window.innerWidth <= 1099) {
+      this.layoutManager?.setMobileRightPane('details');
+    } else if (
+      this.el.workspace?.classList.contains('right-collapsed') ||
+      this.el.panelInspector?.classList.contains('collapsed')
+    ) {
+      this.el.panelInspector?.classList.remove('collapsed');
+      this.el.workspace?.classList.remove('right-collapsed');
+      if (this.el.btnCollapseInspector) this.el.btnCollapseInspector.textContent = '»';
+      setTimeout(() => this.viewport.resize(), 20);
+    }
+
+    const isAi = this.rightPanelTab === 'ai-builder';
+    this.el.btnTabInspector?.classList.toggle('active', !isAi);
+    this.el.btnTabAiBuilder?.classList.toggle('active', isAi);
+    this.el.rightPaneInspector?.classList.toggle('active', !isAi);
+    this.el.rightPaneAi?.classList.toggle('active', isAi);
+
+    if (this.el.rightPanelTitle) {
+      this.el.rightPanelTitle.textContent = isAi ? STRINGS.panels.aiBuilder : 'Details';
+    }
+
+    if (isAi) {
+      this.renderAiZoneOptions();
+      this.renderAiPreviewCard();
+      this.renderAiHistory();
+    } else {
+      this.renderInspector();
+    }
+  }
+
+  selectWorldEntity(kind, id) {
+    this.selectedWorldEntity = kind && id ? { kind, id } : null;
+    if (this.worldState.getSelection().length > 0) {
+      this.worldState.setSelection([]);
+    } else {
+      this.renderHierarchy();
+      this.renderInspector();
+    }
+  }
+
+  loadStarterAssetPack({ markCleanIfPristine = false } = {}) {
+    const existingIds = new Set(this.worldState.getAssets().map((a) => a.assetId));
+    const toAdd = STARTER_PACK_ASSETS.filter((a) => !existingIds.has(a.assetId));
+    if (toAdd.length === 0) return 0;
+
+    const isPristine =
+      markCleanIfPristine &&
+      !this.commandManager.isDirty &&
+      this.commandManager.undoStack.length === 0 &&
+      this.worldState.getObjects().length === 0;
+
+    if (isPristine) {
+      for (const item of toAdd) {
+        this.worldState._insertAsset(normalizeAssetCatalog(item));
+      }
+      this.worldState.emit('assets:changed', { reason: 'starter-pack-boot' });
+    } else {
+      runWorldTransaction(this.worldState, () => {
+        for (const item of toAdd) {
+          this.commandManager.execute(new AddAssetCommand(item));
+        }
+      });
+    }
+    return toAdd.length;
+  }
+
+  renderAiZoneOptions() {
+    const mode = this.el.aiTargetMode?.value || 'new_zone';
+    const needsExistingZone = mode === 'add_to_zone' || mode === 'replace_zone';
+    if (this.el.aiTargetZoneRow) {
+      this.el.aiTargetZoneRow.style.display = needsExistingZone ? 'block' : 'none';
+    }
+    if (!this.el.aiTargetZone) return;
+
+    const zones = this.worldState.getZones();
+    const prev = this.el.aiTargetZone.value;
+    this.el.aiTargetZone.innerHTML = '';
+    for (const z of zones) {
+      const opt = document.createElement('option');
+      opt.value = z.zoneId;
+      opt.textContent = `${z.name} (${z.zoneId})`;
+      this.el.aiTargetZone.appendChild(opt);
+    }
+    if (prev && zones.some((z) => z.zoneId === prev)) {
+      this.el.aiTargetZone.value = prev;
+    } else {
+      this.el.aiTargetZone.value = this.worldState.getActiveZoneId();
+    }
+  }
+
+  _getAiParamsFromUi() {
+    const prompt = (this.el.aiPromptInput?.value || '').trim();
+    const mode = this.el.aiTargetMode?.value || 'new_zone';
+    const targetZoneId =
+      mode === 'new_zone'
+        ? null
+        : this.el.aiTargetZone?.value || this.worldState.getActiveZoneId();
+    const rawSeed = Number.parseInt(this.el.aiSeedInput?.value || '', 10);
+    const seed = Number.isFinite(rawSeed) && rawSeed > 0 ? rawSeed : this.aiSeed;
+    this.aiSeed = seed;
+    return { prompt, mode, targetZoneId, seed };
+  }
+
+  _previewValidatedPlan(
+    plan,
+    { prompt, mode, targetZoneId, source = 'ai', showErrorModal = true } = {}
+  ) {
+    const expanded = expandBuildPlan(plan, {
+      worldState: this.worldState,
+      targetMode: mode,
+      targetZoneId,
+    });
+
+    if (!expanded.ok) {
+      this._aiLastError = expanded.errors.join('; ');
+      this._aiLastErrorMeta = null;
+      this.renderAiPreviewCard();
+      if (showErrorModal) {
+        this.showValidationErrorsModal('Build Plan bị từ chối', expanded.errors);
+      }
+      return expanded;
+    }
+
+    this._aiLastError = '';
+    this._aiLastErrorMeta = null;
+    this.aiPreview.show(expanded, { prompt, source });
+    this.renderAiPreviewCard();
+    this.showToast(
+      `Đã tạo Preview (${expanded.stats.objectCount} Object, ${expanded.warnings.length} cảnh báo) — chưa ghi vào WorldState.`
+    );
+    return expanded;
+  }
+
+  _setAiBusyState(busy) {
+    this._aiGenerating = busy;
+    if (this.el.btnAiGenerate) {
+      this.el.btnAiGenerate.disabled = busy;
+      this.el.btnAiGenerate.textContent = busy ? 'Đang tạo...' : 'Generate';
+    }
+    if (this.el.btnAiCancel) {
+      this.el.btnAiCancel.hidden = !busy;
+    }
+  }
+
+  cancelAiRequest() {
+    if (!this._aiGenerating) return;
+    this.aiClient?.abortActive?.();
+    this._aiLastError = 'Đã hủy yêu cầu AI.';
+    this._aiLastErrorMeta = null;
+    this._setAiBusyState(false);
+    this.renderAiPreviewCard();
+    this.showToast('Đã hủy yêu cầu AI.');
+  }
+
+  async _runPlanWithOneShotRepair(reqCtx, { mode, targetZoneId, prompt, source }) {
+    let usedRepair = false;
+    let planResult;
+
+    try {
+      planResult = await this.aiClient.generatePlan(reqCtx);
+    } catch (err) {
+      const canRepairRaw =
+        (err?.code === 'INVALID_JSON' || err?.code === 'MAX_TOKENS_TRUNCATED') &&
+        typeof this.aiClient?.repairPlan === 'function';
+      if (!canRepairRaw) throw err;
+
+      usedRepair = true;
+      this.logConsole('warning', 'AI Builder: JSON lỗi hoặc bị cắt — chạy Repair Loop (1/1)...');
+      planResult = await this.aiClient.repairPlan(
+        {
+          ...reqCtx,
+          rawText: err.rawText || '',
+          truncated: Boolean(err.truncated),
+        },
+        [err.message]
+      );
+    }
+
+    const planSource = planResult?.isMock ? 'mock' : source;
+    let expanded = this._previewValidatedPlan(planResult.plan, {
+      prompt,
+      mode,
+      targetZoneId,
+      source: planSource,
+      showErrorModal: !(!usedRepair && typeof this.aiClient?.repairPlan === 'function'),
+    });
+
+    if (!expanded.ok && !usedRepair && typeof this.aiClient?.repairPlan === 'function') {
+      usedRepair = true;
+      this.logConsole(
+        'warning',
+        `AI Builder: Build Plan chưa đạt kiểm tra (${expanded.errors.join('; ')}) — chạy Repair Loop (1/1)...`
+      );
+      const repaired = await this.aiClient.repairPlan(
+        {
+          ...reqCtx,
+          invalidPlan: planResult.plan,
+        },
+        expanded.errors
+      );
+      expanded = this._previewValidatedPlan(repaired.plan, {
+        prompt,
+        mode,
+        targetZoneId,
+        source: repaired?.isMock ? 'mock' : planSource,
+        showErrorModal: true,
+      });
+    }
+
+    return expanded;
+  }
+
+  async generateAiPlan({ seedOverride = null } = {}) {
+    if (this._aiGenerating) return null;
+    const params = this._getAiParamsFromUi();
+    if (seedOverride !== null) {
+      params.seed = Number(seedOverride) || params.seed;
+      this.aiSeed = params.seed;
+      if (this.el.aiSeedInput) this.el.aiSeedInput.value = String(this.aiSeed);
+    }
+
+    if (!params.prompt) {
+      this.showToast('Hãy nhập mô tả cảnh 3D muốn dựng trước khi Generate.', true);
+      this.el.aiPromptInput?.focus();
+      return null;
+    }
+
+    if (this.worldState.getAssets().length === 0) {
+      this.showToast('Asset Library đang trống. Hãy nạp Pack GLB mẫu hoặc Import GLB.', true);
+      return null;
+    }
+
+    this._aiLastError = '';
+    this._aiLastErrorMeta = null;
+    this._setAiBusyState(true);
+    this.renderAiPreviewCard();
+
+    try {
+      const targetZone = params.targetZoneId
+        ? this.worldState.getZone(params.targetZoneId)
+        : null;
+      const reqCtx = {
+        prompt: params.prompt,
+        mode: params.mode,
+        targetZone,
+        worldSummary: this.worldState.getWorldSummary(),
+        assetCatalog: this.worldState.getAssetCatalog(),
+        seed: params.seed,
+      };
+      return await this._runPlanWithOneShotRepair(reqCtx, {
+        prompt: params.prompt,
+        mode: params.mode,
+        targetZoneId: params.targetZoneId,
+        source: this.aiClient?.provider === 'mock' ? 'mock' : 'ai',
+      });
+    } catch (err) {
+      const cleanMsg = sanitizeSecretText(
+        err?.message || 'Không gọi được AI World Builder.',
+        this.aiClient?.getApiKey?.() || ''
+      );
+      this._aiLastError = cleanMsg;
+      this._aiLastErrorMeta = {
+        code: err?.code || '',
+        openSettings: Boolean(err?.openSettings),
+        refreshModels: Boolean(err?.refreshModels),
+      };
+      this.logConsole('error', `AI Builder: ${cleanMsg}`);
+      if (err?.code !== 'USER_ABORT') {
+        this.showToast(cleanMsg, true);
+      }
+      this.aiSettings?.syncFromClient();
+      this.renderAiPreviewCard();
+      return null;
+    } finally {
+      this._setAiBusyState(false);
+    }
+  }
+
+  generateMockAiPlan({ seedOverride = null } = {}) {
+    const params = this._getAiParamsFromUi();
+    if (seedOverride !== null) {
+      params.seed = Number(seedOverride) || params.seed;
+      this.aiSeed = params.seed;
+      if (this.el.aiSeedInput) this.el.aiSeedInput.value = String(this.aiSeed);
+    }
+
+    try {
+      const targetZone = params.targetZoneId
+        ? this.worldState.getZone(params.targetZoneId)
+        : null;
+      const promptText = params.prompt || STRINGS.aiBuilder.samplePrompts[0];
+      if (this.el.aiPromptInput && !params.prompt) {
+        this.el.aiPromptInput.value = promptText;
+      }
+
+      const plan = buildMockPlan({
+        prompt: promptText,
+        mode: params.mode,
+        targetZone,
+        assetCatalog: this.worldState.getAssetCatalog(),
+        seed: params.seed,
+      });
+
+      return this._previewValidatedPlan(plan, {
+        prompt: promptText,
+        mode: params.mode,
+        targetZoneId: params.targetZoneId,
+        source: 'mock',
+      });
+    } catch (err) {
+      this.showToast(err.message, true);
+      return null;
+    }
+  }
+
+  async refineAiPlan(refineTextOverride = null) {
+    if (!this.aiPreview.hasPreview()) {
+      this.showToast('Cần có Preview hiện tại để Refine.', true);
+      return null;
+    }
+    const inputEl = document.getElementById('ai-refine-input');
+    const refineText = String(refineTextOverride ?? inputEl?.value ?? '').trim();
+    if (!refineText) {
+      this.showToast('Nhập yêu cầu tinh chỉnh trước khi bấm Refine.', true);
+      inputEl?.focus();
+      return null;
+    }
+
+    const currentPlan = this.aiPreview.getPlan();
+    const originalPrompt = this.aiPreview.getPrompt() || this.el.aiPromptInput?.value || '';
+    const params = this._getAiParamsFromUi();
+    const targetZone = params.targetZoneId
+      ? this.worldState.getZone(params.targetZoneId)
+      : null;
+
+    this._setAiBusyState(true);
+    const refineBtn = document.getElementById('btn-ai-refine');
+    if (refineBtn) {
+      refineBtn.disabled = true;
+      refineBtn.textContent = 'Đang sửa...';
+    }
+
+    try {
+      const reqCtx = {
+        prompt: originalPrompt,
+        mode: params.mode,
+        targetZone,
+        worldSummary: this.worldState.getWorldSummary(),
+        assetCatalog: this.worldState.getAssetCatalog(),
+        seed: params.seed,
+        currentPlan,
+        refineInstruction: refineText,
+      };
+      if (
+        this.aiPreview.currentSource === 'mock' &&
+        this.aiClient?.provider !== 'mock' &&
+        typeof this.aiClient?.hasApiKey === 'function' &&
+        !this.aiClient.hasApiKey()
+      ) {
+        const nextPlan = buildMockPlan(reqCtx);
+        return this._previewValidatedPlan(nextPlan, {
+          prompt: `${originalPrompt} | ${refineText}`,
+          mode: params.mode,
+          targetZoneId: params.targetZoneId,
+          source: 'mock',
+        });
+      }
+      return await this._runPlanWithOneShotRepair(reqCtx, {
+        prompt: `${originalPrompt} | ${refineText}`,
+        mode: params.mode,
+        targetZoneId: params.targetZoneId,
+        source: this.aiPreview.currentSource,
+      });
+    } catch (err) {
+      const cleanMsg = sanitizeSecretText(
+        err?.message || 'Refine thất bại.',
+        this.aiClient?.getApiKey?.() || ''
+      );
+      this._aiLastError = cleanMsg;
+      this._aiLastErrorMeta = {
+        code: err?.code || '',
+        openSettings: Boolean(err?.openSettings),
+      };
+      this.showToast(cleanMsg, true);
+      this.renderAiPreviewCard();
+      return null;
+    } finally {
+      this._setAiBusyState(false);
+      if (refineBtn) {
+        refineBtn.disabled = false;
+        refineBtn.textContent = 'Refine';
+      }
+    }
+  }
+
+  discardAiPreview() {
+    this.aiPreview.clear();
+    this._aiLastError = '';
+    this.renderAiPreviewCard();
+    this.showToast('Đã hủy Preview AI (WorldState không đổi).');
+  }
+
+  async regenerateAiPreview() {
+    const nextSeed = Math.floor(10000 + Math.random() * 89999);
+    if (this.aiPreview.currentSource === 'mock') {
+      return this.generateMockAiPlan({ seedOverride: nextSeed });
+    }
+    return this.generateAiPlan({ seedOverride: nextSeed });
+  }
+
+  applyAiPreview({ replaceEdited = false, simulateMidError = false } = {}) {
+    if (!this.aiPreview.hasPreview()) {
+      this.showToast('Chưa có Build Plan nào để Apply.', true);
+      return null;
+    }
+
+    const currentPlan = this.aiPreview.getPlan();
+    const prompt = this.aiPreview.getPrompt();
+    const mode = currentPlan?.target?.mode || this.el.aiTargetMode?.value || 'new_zone';
+    const targetZoneId =
+      mode === 'new_zone'
+        ? null
+        : currentPlan?.target?.zoneId ||
+          this.el.aiTargetZone?.value ||
+          this.worldState.getActiveZoneId();
+
+    const finalCheck = expandBuildPlan(currentPlan, {
+      worldState: this.worldState,
+      targetMode: mode,
+      targetZoneId,
+    });
+    if (!finalCheck.ok) {
+      this.showValidationErrorsModal('Build Plan không vượt qua kiểm tra cuối', finalCheck.errors);
+      return null;
+    }
+
+    if (mode === 'replace_zone' && !replaceEdited) {
+      const targets = collectZoneReplaceTargets(this.worldState, targetZoneId, {
+        includeEdited: false,
+      });
+      if (targets.editedCount > 0) {
+        this.openModal({
+          title: `Xác nhận Replace Zone (${targets.editedCount} AI Object đã chỉnh tay)`,
+          bodyHtml: `Zone đang có <strong>${targets.editedCount}</strong> Object do AI tạo nhưng đã được bạn chỉnh sửa tay (<code>edited: true</code>), cùng <strong>${targets.preservedUserCount}</strong> Object tự đặt.<br/><br/>Object tự đặt luôn được giữ nguyên. Bạn muốn xử lý các Object AI đã chỉnh tay như thế nào?`,
+          actions: [
+            {
+              label: 'Giữ Object đã chỉnh, chỉ thay phần chưa chỉnh',
+              className: 'primary',
+              onClick: () => {
+                this.closeModal();
+                this._executeApplyBuildPlan({
+                  expandedPlan: finalCheck,
+                  prompt,
+                  mode,
+                  targetZoneId,
+                  replaceEdited: false,
+                  preserveEdited: true,
+                  simulateMidError,
+                });
+              },
+            },
+            {
+              label: 'Thay thế cả AI Object đã chỉnh tay',
+              className: 'danger',
+              onClick: () => {
+                this.closeModal();
+                this._executeApplyBuildPlan({
+                  expandedPlan: finalCheck,
+                  prompt,
+                  mode,
+                  targetZoneId,
+                  replaceEdited: true,
+                  preserveEdited: false,
+                  simulateMidError,
+                });
+              },
+            },
+            { label: 'Hủy', onClick: () => this.closeModal() },
+          ],
+        });
+        return null;
+      }
+    }
+
+    return this._executeApplyBuildPlan({
+      expandedPlan: finalCheck,
+      prompt,
+      mode,
+      targetZoneId,
+      replaceEdited,
+      preserveEdited: false,
+      simulateMidError,
+    });
+  }
+
+  _executeApplyBuildPlan({
+    expandedPlan,
+    prompt,
+    mode,
+    targetZoneId,
+    replaceEdited,
+    preserveEdited = false,
+    simulateMidError,
+  }) {
+    try {
+      const summary = this.commandManager.execute(
+        new ApplyBuildPlanCommand({
+          expandedPlan,
+          prompt,
+          mode,
+          targetZoneId,
+          replaceEdited,
+          preserveEdited,
+          simulateMidError,
+        })
+      );
+      this.aiPreview.clear();
+      this.renderAiPreviewCard();
+      this.renderAiZoneOptions();
+      this.renderAiHistory();
+      this.showToast(
+        `Đã Apply AI Plan "${summary.planId}" (${summary.createdObjectIds.length} Object — 1 lần Undo để hoàn lại).`
+      );
+      this.logConsole(
+        'info',
+        `Apply AI Plan ${summary.planId} (seed ${summary.seed}): +${summary.createdObjectIds.length} objects.`
+      );
+      return summary;
+    } catch (err) {
+      this.showToast(`Apply thất bại (đã rollback an toàn): ${err.message}`, true);
+      return null;
+    }
+  }
+
+  renderAiPreviewCard() {
+    const host = this.el.aiPlanPreviewHost;
+    if (!host) return;
+    host.innerHTML = '';
+
+    if (this._aiLastError) {
+      const errBox = document.createElement('div');
+      errBox.className = 'ai-warning-box';
+      const errTitle = document.createElement('div');
+      errTitle.style.fontWeight = '700';
+      errTitle.textContent = 'Không thể tạo Plan từ AI:';
+      const errMsg = document.createElement('div');
+      errMsg.textContent = this._aiLastError;
+      const fallbackRow = document.createElement('div');
+      fallbackRow.className = 'ai-btn-row';
+      fallbackRow.style.marginTop = '6px';
+      if (this._aiLastErrorMeta?.openSettings) {
+        const settingsBtn = document.createElement('button');
+        settingsBtn.type = 'button';
+        settingsBtn.className = 'primary';
+        settingsBtn.textContent = 'Mở AI Settings';
+        settingsBtn.addEventListener('click', () => {
+          this.aiSettings?.openPanel();
+          document.getElementById('ai-settings-secret-input')?.focus();
+        });
+        fallbackRow.appendChild(settingsBtn);
+      }
+      const fallbackBtn = document.createElement('button');
+      fallbackBtn.type = 'button';
+      fallbackBtn.textContent = 'Dùng Plan mẫu ngay';
+      fallbackBtn.addEventListener('click', () => this.generateMockAiPlan());
+      fallbackRow.appendChild(fallbackBtn);
+      errBox.append(errTitle, errMsg, fallbackRow);
+      host.appendChild(errBox);
+    }
+
+    if (!this.aiPreview.hasPreview()) {
+      const empty = document.createElement('div');
+      empty.className = 'ai-section-card';
+      empty.style.color = 'var(--text-muted)';
+      empty.style.fontSize = '11px';
+      empty.textContent = STRINGS.aiBuilder.noPlanYet;
+      host.appendChild(empty);
+      return;
+    }
+
+    const expanded = this.aiPreview.getExpandedPlan();
+    const card = document.createElement('div');
+    card.className = 'ai-plan-card';
+
+    const title = document.createElement('div');
+    title.className = 'ai-section-title';
+    const sourceLabel =
+      this.aiPreview.currentSource === 'mock' ? 'Mock offline' : 'Gemini AI';
+    title.textContent = `Ghost Preview (${expanded.target.mode} • ${sourceLabel})`;
+
+    const summaryEl = document.createElement('div');
+    summaryEl.className = 'ai-plan-summary';
+    summaryEl.textContent = expanded.summary;
+
+    const statsEl = document.createElement('div');
+    statsEl.className = 'ai-plan-stats';
+    statsEl.textContent =
+      `Ops: ${expanded.stats.opCount} • Objects: ${expanded.stats.objectCount}` +
+      ` • Lights: ${expanded.stats.lightCount} • Spawns: ${expanded.stats.spawnCount}` +
+      ` • Seed: ${expanded.seed}`;
+
+    card.append(title, summaryEl, statsEl);
+
+    if (expanded.warnings && expanded.warnings.length > 0) {
+      const warnBox = document.createElement('div');
+      warnBox.className = 'ai-warning-box';
+      const warnHead = document.createElement('strong');
+      warnHead.textContent = `Cảnh báo (${expanded.warnings.length}):`;
+      const ul = document.createElement('ul');
+      for (const w of expanded.warnings) {
+        const li = document.createElement('li');
+        li.textContent = w;
+        ul.appendChild(li);
+      }
+      warnBox.append(warnHead, ul);
+      card.appendChild(warnBox);
+    }
+
+    const btnRow = document.createElement('div');
+    btnRow.className = 'ai-btn-row';
+
+    const applyBtn = document.createElement('button');
+    applyBtn.id = 'btn-ai-apply';
+    applyBtn.type = 'button';
+    applyBtn.className = 'primary';
+    applyBtn.textContent = 'Apply';
+    applyBtn.addEventListener('click', () => this.applyAiPreview());
+
+    const discardBtn = document.createElement('button');
+    discardBtn.id = 'btn-ai-discard';
+    discardBtn.type = 'button';
+    discardBtn.className = 'danger';
+    discardBtn.textContent = 'Discard';
+    discardBtn.addEventListener('click', () => this.discardAiPreview());
+
+    const regenBtn = document.createElement('button');
+    regenBtn.id = 'btn-ai-regenerate';
+    regenBtn.type = 'button';
+    regenBtn.textContent = 'Regenerate';
+    regenBtn.addEventListener('click', () => this.regenerateAiPreview());
+
+    btnRow.append(applyBtn, discardBtn, regenBtn);
+    card.appendChild(btnRow);
+
+    const refineWrap = document.createElement('div');
+    refineWrap.style.marginTop = '8px';
+    refineWrap.style.display = 'flex';
+    refineWrap.style.gap = '6px';
+
+    const refineInput = document.createElement('input');
+    refineInput.id = 'ai-refine-input';
+    refineInput.type = 'text';
+    refineInput.placeholder = STRINGS.aiBuilder.refinePlaceholder;
+    refineInput.style.flex = '1';
+
+    const refineBtn = document.createElement('button');
+    refineBtn.id = 'btn-ai-refine';
+    refineBtn.type = 'button';
+    refineBtn.textContent = 'Refine';
+    refineBtn.addEventListener('click', () => this.refineAiPlan());
+
+    refineWrap.append(refineInput, refineBtn);
+    card.appendChild(refineWrap);
+
+    host.appendChild(card);
+  }
+
+  renderAiHistory() {
+    const listEl = this.el.aiHistoryList;
+    if (!listEl) return;
+    const history = this.worldState.getPromptHistory();
+    if (this.el.aiHistoryCount) {
+      this.el.aiHistoryCount.textContent = String(history.length);
+    }
+
+    listEl.innerHTML = '';
+    if (history.length === 0) {
+      const empty = document.createElement('div');
+      empty.style.color = 'var(--text-faint)';
+      empty.style.fontSize = '11px';
+      empty.textContent = STRINGS.aiBuilder.historyEmpty;
+      listEl.appendChild(empty);
+      return;
+    }
+
+    for (const entry of history) {
+      const item = document.createElement('div');
+      item.className = 'ai-history-item';
+      item.dataset.planId = entry.planId;
+
+      const promptEl = document.createElement('div');
+      promptEl.className = 'ai-history-prompt';
+      promptEl.textContent = entry.prompt || entry.summary || entry.planId;
+
+      const metaEl = document.createElement('div');
+      metaEl.className = 'ai-history-meta';
+      const remainingCount = this.worldState
+        .getObjects()
+        .filter((o) => o.metadata?.generatedBy?.planId === entry.planId).length;
+      metaEl.textContent =
+        `${entry.planId} • Seed: ${entry.seed} • Mode: ${entry.mode} • Còn: ${remainingCount}/${entry.objectCount} obj`;
+
+      const actRow = document.createElement('div');
+      actRow.className = 'ai-btn-row';
+
+      const reuseBtn = document.createElement('button');
+      reuseBtn.type = 'button';
+      reuseBtn.textContent = 'Tái sử dụng';
+      reuseBtn.addEventListener('click', () => {
+        if (this.el.aiPromptInput) this.el.aiPromptInput.value = entry.prompt || '';
+        this.aiSeed = Number(entry.seed) || this.aiSeed;
+        if (this.el.aiSeedInput) this.el.aiSeedInput.value = String(this.aiSeed);
+        if (this.el.aiTargetMode && entry.mode) {
+          this.el.aiTargetMode.value = entry.mode;
+          this.renderAiZoneOptions();
+        }
+      });
+
+      const delPlanBtn = document.createElement('button');
+      delPlanBtn.type = 'button';
+      delPlanBtn.className = 'danger';
+      delPlanBtn.textContent = 'Xóa mọi Object của lần dựng này';
+      delPlanBtn.disabled = remainingCount === 0;
+      delPlanBtn.addEventListener('click', () => {
+        const count = this.commandManager.execute(
+          new DeleteBuildPlanObjectsCommand({ planId: entry.planId })
+        );
+        this.showToast(`Đã xóa ${count} Object thuộc ${entry.planId} (có thể Undo).`);
+      });
+
+      actRow.append(reuseBtn, delPlanBtn);
+      item.append(promptEl, metaEl, actRow);
+      listEl.appendChild(item);
+    }
+  }
+
+  openAssetCatalogModal(assetId) {
+    const asset = normalizeAssetCatalog(this.worldState.getAsset(assetId));
+    if (!asset || !asset.assetId) return;
+
+    const placementOpts = PLACEMENT_TYPES.map(
+      (p) => `<option value="${p}"${asset.placement === p ? ' selected' : ''}>${p}</option>`
+    ).join('');
+
+    this.openModal({
+      title: `Asset Catalog: ${asset.name} (${asset.assetId})`,
+      bodyHtml: `
+        <div class="field-row">
+          <label class="field-label">Bounding Box Size [W, H, D] (tự đo từ GLB)</label>
+          <div class="readonly-value">[${asset.size.join(', ')}]</div>
+        </div>
+        <div class="field-row">
+          <label class="field-label">Tags (phân tách bằng dấu phẩy)</label>
+          <input id="cat-tags" type="text" value="${this._escape((asset.tags || []).join(', '))}" />
+        </div>
+        <div class="form-grid-3 field-row">
+          <div>
+            <label class="field-label">Footprint Radius</label>
+            <input id="cat-radius" type="number" min="0.1" step="0.1" value="${asset.footprintRadius}" />
+          </div>
+          <div>
+            <label class="field-label">Default Scale</label>
+            <input id="cat-scale" type="number" min="0.05" step="0.05" value="${asset.defaultScale}" />
+          </div>
+          <div>
+            <label class="field-label">Placement</label>
+            <select id="cat-placement">${placementOpts}</select>
+          </div>
+        </div>
+      `,
+      actions: [
+        {
+          label: 'Lưu Catalog',
+          className: 'primary',
+          onClick: () => {
+            try {
+              const tags = document.getElementById('cat-tags')?.value || '';
+              const footprintRadius = Number(document.getElementById('cat-radius')?.value);
+              const defaultScale = Number(document.getElementById('cat-scale')?.value);
+              const placement = document.getElementById('cat-placement')?.value || 'ground';
+              this.commandManager.execute(
+                new UpdateAssetCatalogCommand({
+                  assetId,
+                  patch: { tags, footprintRadius, defaultScale, placement },
+                })
+              );
+              this.closeModal();
+              this.showToast(`Đã cập nhật Asset Catalog cho "${asset.name}".`);
+            } catch (err) {
+              this.showToast(err.message, true);
+            }
+          },
+        },
+        { label: 'Hủy', onClick: () => this.closeModal() },
+      ],
+    });
+  }
+
+  _updateAxisGizmo(cameraQuat) {
+    if (!this.el.axisSvg) return;
+    const key = `${cameraQuat.x.toFixed(3)},${cameraQuat.y.toFixed(3)},${cameraQuat.z.toFixed(3)},${cameraQuat.w.toFixed(3)}`;
+    if (key === this._lastCamQuatKey) return;
+    this._lastCamQuatKey = key;
+
+    const inv = cameraQuat.clone().invert();
+    const axes = [
+      { label: 'X', vec: new THREE.Vector3(1, 0, 0), color: 'var(--axis-x)' },
+      { label: 'Y', vec: new THREE.Vector3(0, 1, 0), color: 'var(--axis-y)' },
+      { label: 'Z', vec: new THREE.Vector3(0, 0, 1), color: 'var(--axis-z)' },
+    ];
+    for (const a of axes) {
+      a.vec.applyQuaternion(inv);
+    }
+    axes.sort((a, b) => a.vec.z - b.vec.z);
+
+    const len = 22;
+    this.el.axisSvg.innerHTML = axes
+      .map((a) => {
+        const x2 = (a.vec.x * len).toFixed(1);
+        const y2 = (-a.vec.y * len).toFixed(1);
+        const lx = (a.vec.x * (len + 7)).toFixed(1);
+        const ly = (-a.vec.y * (len + 7) + 3).toFixed(1);
+        return `<line x1="0" y1="0" x2="${x2}" y2="${y2}" stroke="${a.color}" stroke-width="2" stroke-linecap="round"/><text x="${lx}" y="${ly}" fill="${a.color}" font-size="9" font-weight="700" text-anchor="middle">${a.label}</text>`;
+      })
+      .join('');
+  }
+
+  _bindKeyboard() {
+    window.addEventListener('keydown', (e) => {
+      const ctrl = e.ctrlKey || e.metaKey;
+      const key = (e.key || '').toLowerCase();
+
+      if (ctrl && (e.code === 'Space' || e.key === ' ')) {
+        e.preventDefault();
+        this.contentBrowser?.toggleDrawer();
+        return;
+      }
+
+      if (e.key === 'Escape') {
+        if (this.el.modalBackdrop?.classList.contains('open')) {
+          this.closeModal();
+          return;
+        }
+        if (this.contentBrowser?.drawerOpen) {
+          this.contentBrowser.closeDrawer();
+          return;
+        }
+        if (this.menuBar?.openMenuKey || this.menuBar?.openPopoverId) {
+          this.menuBar.closeAll();
+          return;
+        }
+        const tag = e.target?.tagName?.toLowerCase();
+        if (tag !== 'input' && tag !== 'textarea' && tag !== 'select') {
+          this.worldState.setSelection([]);
+        }
+        return;
+      }
+
+      const tag = e.target?.tagName?.toLowerCase();
+      if (tag === 'input' || tag === 'textarea' || tag === 'select' || e.target?.isContentEditable) {
+        return;
+      }
+
+      if (e.key === 'F11') {
+        e.preventDefault();
+        this.layoutManager?.toggleMaximizeViewport();
+      } else if (e.key === 'F2') {
+        e.preventDefault();
+        const sel = this.worldState.getSelection();
+        if (sel.length === 1) this.outliner?.startInlineRename(sel[0]);
+      } else if (e.key === 'End') {
+        e.preventDefault();
+        this.menuBar?.snapSelectionToFloor();
+      } else if (ctrl && key === 'z' && !e.shiftKey) {
+        e.preventDefault();
+        this.commandManager.undo();
+      } else if ((ctrl && key === 'y') || (ctrl && e.shiftKey && key === 'z')) {
+        e.preventDefault();
+        this.commandManager.redo();
+      } else if (ctrl && key === 'c') {
+        e.preventDefault();
+        this.copySelection();
+      } else if (ctrl && key === 'v') {
+        e.preventDefault();
+        this.pasteSelection();
+      } else if (ctrl && key === 'd') {
+        e.preventDefault();
+        this.duplicateSelection();
+      } else if (ctrl && key === 's') {
+        e.preventDefault();
+        this.performAtomicSave();
+      } else if (ctrl && key === 'a') {
+        e.preventDefault();
+        this.worldState.setSelection(this.worldState.getObjects().map((o) => o.objectId));
+      } else if (!ctrl && !e.altKey && (e.code === 'Space' || e.key === ' ') && tag !== 'button') {
+        e.preventDefault();
+        const cur = this.viewport.getGizmoMode();
+        const order = ['translate', 'rotate', 'scale'];
+        const idx = order.indexOf(cur);
+        const next = order[(idx + 1) % order.length];
+        this._setGizmoUi(next);
+      } else if (!ctrl && !e.altKey && !this.viewport?._rmbDown && key === 'q') {
+        this._setGizmoUi('select');
+      } else if (!ctrl && !e.altKey && !this.viewport?._rmbDown && key === 'w') {
+        this._setGizmoUi('translate');
+      } else if (!ctrl && !e.altKey && !this.viewport?._rmbDown && key === 'e') {
+        this._setGizmoUi('rotate');
+      } else if (!ctrl && !e.altKey && !this.viewport?._rmbDown && key === 'r') {
+        this._setGizmoUi('scale');
+      } else if (!ctrl && !e.altKey && key === 'f') {
+        this.viewport.focusSelection();
+      } else if (!ctrl && !e.altKey && key === 'g') {
+        this.viewportUI?.toggleGameView();
+      } else if (e.key === 'Delete') {
+        this.deleteSelection();
+      }
+    });
+  }
+
+  _bindHierarchySearchAndDrop() {
+    this.el.hierarchySearch?.addEventListener('input', (e) => {
+      this.searchQuery = e.target.value.trim().toLowerCase();
+      this.renderHierarchy();
+    });
+
+    this.el.filterType?.addEventListener('change', (e) => {
+      this.filterType = e.target.value;
+      this.renderHierarchy();
+    });
+
+    this.el.filterZone?.addEventListener('change', (e) => {
+      this.filterZone = e.target.value;
+      this.renderHierarchy();
+    });
+
+    this.el.filterAsset?.addEventListener('change', (e) => {
+      this.filterAsset = e.target.value;
+      this.renderHierarchy();
+    });
+
+    this.el.zoneActiveSelect?.addEventListener('change', (e) => {
+      this.worldState.setActiveZoneId(e.target.value);
+    });
+
+    this.el.btnAddZone?.addEventListener('click', () => {
+      const created = this.commandManager.execute(new CreateZoneCommand());
+      this.showToast(`Đã tạo ${created.name} (${created.zoneId}).`);
+    });
+
+    this.el.btnEditZone?.addEventListener('click', () => {
+      this.openEditZoneModal(this.worldState.getActiveZoneId());
+    });
+
+    this.el.btnDupZone?.addEventListener('click', () => {
+      try {
+        const dup = this.commandManager.execute(
+          new DuplicateZoneCommand({ zoneId: this.worldState.getActiveZoneId() })
+        );
+        this.showToast(`Đã nhân bản thành ${dup.name} (${dup.zoneId}).`);
+      } catch (err) {
+        this.showToast(err.message, true);
+      }
+    });
+
+    this.el.btnDelZone?.addEventListener('click', () => {
+      this.requestDeleteZone(this.worldState.getActiveZoneId());
+    });
+
+    const dz = this.el.rootDropzone;
+    if (!dz) return;
+    dz.addEventListener('dragover', (e) => {
+      if (!this._draggedObjectId) return;
+      e.preventDefault();
+      dz.classList.add('drag-over');
+    });
+    dz.addEventListener('dragleave', () => {
+      dz.classList.remove('drag-over');
+    });
+    dz.addEventListener('drop', (e) => {
+      e.preventDefault();
+      dz.classList.remove('drag-over');
+      const draggedId = this._draggedObjectId;
+      this._draggedObjectId = null;
+      if (!draggedId) return;
+      try {
+        this.commandManager.execute(
+          new ReparentObjectCommand({ objectId: draggedId, newParentId: null })
+        );
+      } catch (err) {
+        this.showToast(err.message, true);
+      }
+    });
+  }
+
+  _bindContextMenu() {
+    const closeMenu = () => {
+      this.el.contextMenu?.classList.remove('open');
+      this._ctxTargetObjectId = null;
+    };
+    window.addEventListener('click', closeMenu);
+    window.addEventListener('blur', closeMenu);
+
+    this.el.ctxDuplicate?.addEventListener('click', () => {
+      const id = this._ctxTargetObjectId;
+      closeMenu();
+      if (!id) return;
+      this.commandManager.execute(new DuplicateObjectCommand({ objectId: id }));
+    });
+
+    this.el.ctxRename?.addEventListener('click', () => {
+      const id = this._ctxTargetObjectId;
+      closeMenu();
+      if (!id) return;
+      this.worldState.setSelection([id]);
+      this.outliner?.startInlineRename(id);
+    });
+
+    this.el.ctxDelete?.addEventListener('click', () => {
+      const id = this._ctxTargetObjectId;
+      closeMenu();
+      if (!id) return;
+      this.requestDeleteObject(id);
+    });
+  }
+
+  _bindBottomTabs() {
+    document.querySelectorAll('.bottom-tab-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        this.openBottomTab(btn.dataset.bottomTab);
+      });
+    });
+
+    this.el.btnToggleBottom?.addEventListener('click', () => {
+      const next = !this.layoutManager?.state.bottomCollapsed;
+      this.layoutManager?.setBottomCollapsed(next);
+    });
+  }
+
+  openBottomTab(tabName) {
+    this.layoutManager?.setBottomCollapsed(false);
+    document.querySelectorAll('.bottom-tab-btn').forEach((b) => {
+      b.classList.toggle('active', b.dataset.bottomTab === tabName);
+    });
+    document.querySelectorAll('.bottom-pane').forEach((p) => {
+      p.classList.toggle('active', p.id === `bottom-pane-${tabName}`);
+    });
+    if (tabName === 'problems') this.renderProblems();
+    if (tabName === 'performance') this.renderPerformance();
+    if (tabName === 'assets') this.renderAssets();
+    setTimeout(() => this.viewport.resize(), 20);
+  }
+
+  _setupAssetObserver() {
+    if (typeof IntersectionObserver === 'undefined') {
+      this._assetObserver = null;
+      return;
+    }
+    this._assetObserver = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (!entry.isIntersecting) continue;
+          const card = entry.target;
+          const assetId = card.dataset.assetId;
+          const asset = this.worldState.getAsset(assetId);
+          if (!asset) continue;
+          this._assetObserver.unobserve(card);
+
+          this.thumbnailManager.enqueue(asset, (dataUrl) => {
+            const img = card.querySelector('.asset-thumb-img');
+            const fallback = card.querySelector('.asset-thumb-placeholder');
+            if (img && fallback) {
+              img.src = dataUrl;
+              img.style.display = 'block';
+              fallback.style.display = 'none';
+            }
+          });
+        }
+      },
+      { root: this.el.assetList, threshold: 0.1 }
+    );
+  }
+
+  _startPerfMonitor() {
+    setInterval(() => {
+      const now = performance.now();
+      const dt = (now - this._fpsLastTime) / 1000;
+      if (dt > 0) {
+        this._currentFps = Math.round(this._fpsFrames / dt);
+      }
+      this._fpsFrames = 0;
+      this._fpsLastTime = now;
+      if (this.el.statusFpsVal) {
+        this.el.statusFpsVal.textContent = `FPS: ${this._currentFps}`;
+      }
+      if (
+        !this.el.bottomDock?.classList.contains('collapsed') &&
+        document.getElementById('bottom-pane-performance')?.classList.contains('active')
+      ) {
+        this.renderPerformance();
+      }
+    }, 1000);
+  }
+
+  logConsole(level, text) {
+    this.contentBrowser?.logConsole(level, text);
+  }
+
+  async importAssetFromFiles(files, { targetAssetId = null, silentModal = false } = {}) {
+    const fileList = Array.from(files || []);
+    if (fileList.length === 0) {
+      return { ok: false, error: 'Không có file nào được chọn.' };
+    }
+
+    const mainFile =
+      fileList.find((f) => /\.glb$/i.test(f.name)) ||
+      fileList.find((f) => /\.gltf$/i.test(f.name));
+    const displayName = mainFile ? mainFile.name : fileList[0].name;
+    const assetId = targetAssetId || this.worldState.generateAssetId();
+
+    try {
+      const loadedInfo = await this.viewport.importFilesAsAsset(assetId, fileList);
+      try {
+        await saveAssetBundleToIDB({
+          assetId,
+          mainFileName: loadedInfo.mainFileName,
+          files: fileList,
+        });
+      } catch (idbErr) {
+        console.warn('[UI] Không thể lưu asset vào IndexedDB:', idbErr);
+      }
+
+      if (!targetAssetId) {
+        const existingNames = new Set(
+          this.worldState.getAssets().map((a) => a.name)
+        );
+        const baseName = stripExtension(loadedInfo.mainFileName) || 'asset';
+        const uniqueName = generateUniqueAssetName(baseName, existingNames);
+        const catalogInfo = computeAssetCatalogFromBox(loadedInfo.boxSize);
+        this.commandManager.execute(
+          new AddAssetCommand({
+            assetId,
+            name: uniqueName,
+            path: loadedInfo.mainFileName,
+            size: catalogInfo.size,
+            footprintRadius: catalogInfo.footprintRadius,
+          })
+        );
+        this.selectedAssetId = assetId;
+        this.renderAssets();
+        this.showToast(
+          `Đã import "${uniqueName}" (${loadedInfo.meshCount} mesh, ${loadedInfo.vertexCount} vertices).`
+        );
+      } else {
+        this.viewport.markAssetUsePlaceholder(assetId, false);
+        this.showToast(`Đã khôi phục file cho Asset "${assetId}".`);
+      }
+
+      return { ok: true, assetId, ...loadedInfo };
+    } catch (err) {
+      const message = err?.message || `Lỗi tải "${displayName}".`;
+      this.showToast(message, true);
+      if (!silentModal) {
+        this.openModal({
+          title: `Import thất bại: "${displayName}"`,
+          bodyHtml: `Không thể load model <strong>${this._escape(displayName)}</strong>.<br/><br/><span style="color:var(--danger);">${this._escape(message)}</span><br/><br/>Asset <strong>không</strong> được thêm vào Library. Nếu import file <code>.gltf</code>, hãy chọn cùng lúc <code>.gltf</code> + <code>.bin</code> + texture.`,
+          actions: [
+            {
+              label: 'Đóng',
+              className: 'primary',
+              onClick: () => this.closeModal(),
+            },
+          ],
+        });
+      }
+      return { ok: false, error: message };
+    }
+  }
+
+  async scanFolderForImport(files, { onProgress = null } = {}) {
+    const existingNames = this.worldState.getAssets().map((a) => a.name);
+    return scanFolderForAssets(files, {
+      existingAssetNames: existingNames,
+      onProgress: (done, total, fileName) => {
+        this.showToast(`Đang quét ${done}/${total}: ${fileName}`);
+        if (onProgress) onProgress(done, total, fileName);
+      },
+    });
+  }
+
+  async commitFolderAssets(selectedOkAssets) {
+    if (!selectedOkAssets || selectedOkAssets.length === 0) {
+      return { importedAssetIds: [], savedSharedResourceKeys: [] };
+    }
+
+    const descriptors = [];
+    const existingNames = new Set(this.worldState.getAssets().map((a) => a.name));
+
+    for (const item of selectedOkAssets) {
+      const uniqueName = generateUniqueAssetName(item.name, existingNames);
+      descriptors.push({
+        assetId: '',
+        name: uniqueName,
+        path: item.path,
+        mainFileName: item.mainEntry.baseName,
+        mainPath: item.path,
+        mainFile: item.mainEntry.file,
+        mainEntry: item.mainEntry,
+        dependencies: item.dependencies || [],
+      });
+    }
+
+    const allocatedIds = new Set(this.worldState.getAssets().map((a) => a.assetId));
+    let seq = allocatedIds.size + 1;
+    for (const desc of descriptors) {
+      while (allocatedIds.has(`asset_${String(seq).padStart(4, '0')}`)) {
+        seq += 1;
+      }
+      desc.assetId = `asset_${String(seq).padStart(4, '0')}`;
+      allocatedIds.add(desc.assetId);
+    }
+
+    let idbResult = { savedAssetCount: 0, savedSharedResourceKeys: [] };
+    try {
+      idbResult = await saveFolderAssetsToIDB(descriptors);
+    } catch (err) {
+      console.warn('[UI] Không thể lưu folder assets vào IndexedDB:', err);
+    }
+
+    const importedAssetIds = [];
+    runWorldTransaction(this.worldState, () => {
+      for (const desc of descriptors) {
+        this.viewport.registerLazyFolderAssetBundle(desc.assetId, desc);
+        this.commandManager.execute(
+          new AddAssetCommand({
+            assetId: desc.assetId,
+            name: desc.name,
+            path: desc.path,
+          })
+        );
+        importedAssetIds.push(desc.assetId);
+      }
+    });
+
+    if (importedAssetIds.length > 0) {
+      this.selectedAssetId = importedAssetIds[0];
+    }
+    this.renderAssets();
+    this.showToast(
+      `Đã thêm ${importedAssetIds.length} Asset (Chưa nạp) vào Library (${idbResult.savedSharedResourceKeys.length} tài nguyên chia sẻ).`
+    );
+    return {
+      importedAssetIds,
+      savedSharedResourceKeys: idbResult.savedSharedResourceKeys,
+    };
+  }
+
+  async scanAndShowFolderImport(files) {
+    const report = await this.scanFolderForImport(files);
+
+    if (report.totalModels === 0) {
+      this.openModal({
+        title: 'Kết quả quét thư mục',
+        bodyHtml: `Không tìm thấy file <code>.gltf</code> hoặc <code>.glb</code> nào hợp lệ.<br/>Số file bị bỏ qua (FBX/OBJ): <strong>${report.ignoredCount}</strong>.`,
+        actions: [
+          {
+            label: 'Đóng',
+            className: 'primary',
+            onClick: () => this.closeModal(),
+          },
+        ],
+      });
+      return report;
+    }
+
+    const missingHtml =
+      report.missingAssets.length === 0
+        ? '<div style="color:var(--success);font-size:12px;">Không có Asset thiếu file.</div>'
+        : `<div class="scan-list">${report.missingAssets
+            .map(
+              (m) =>
+                `<div class="scan-item"><div><strong>${this._escape(m.name)}</strong> <span style="color:var(--text-muted)">(${this._escape(m.path)})</span><div style="color:var(--danger);">${m.missingItems.map((x) => this._escape(x)).join('; ')}</div></div></div>`
+            )
+            .join('')}</div>`;
+
+    const okHtml =
+      report.okAssets.length === 0
+        ? '<div style="color:var(--warning);font-size:12px;">Không có Asset OK nào để import.</div>'
+        : `<div class="scan-list" id="scan-ok-list">${report.okAssets
+            .map(
+              (ok, idx) =>
+                `<label class="scan-item" style="cursor:pointer;"><input type="checkbox" class="scan-ok-check" data-idx="${idx}" checked style="width:auto;" /><div><strong>${this._escape(ok.name)}</strong> <span style="color:var(--text-muted)">(${this._escape(ok.path)})</span>${
+                  ok.warnings.length > 0
+                    ? `<div style="color:var(--warning);">${ok.warnings.map((w) => this._escape(w)).join('; ')}</div>`
+                    : ''
+                }</div></label>`
+            )
+            .join('')}</div>`;
+
+    const actions = [];
+    if (report.okAssets.length > 0) {
+      actions.push({
+        label: `Import tất cả Asset OK (${report.okAssets.length})`,
+        className: 'primary',
+        onClick: async () => {
+          this.closeModal();
+          await this.commitFolderAssets(report.okAssets);
+        },
+      });
+      actions.push({
+        label: 'Import các Asset đã chọn',
+        onClick: async () => {
+          const checks = Array.from(
+            document.querySelectorAll('#scan-ok-list .scan-ok-check:checked')
+          );
+          const chosen = checks.map((c) => report.okAssets[Number(c.dataset.idx)]);
+          this.closeModal();
+          await this.commitFolderAssets(chosen);
+        },
+      });
+    }
+    actions.push({
+      label: 'Hủy',
+      onClick: () => this.closeModal(),
+    });
+
+    this.openModal({
+      title: 'Kết quả quét thư mục Asset',
+      bodyHtml: `
+        <div class="scan-summary-grid">
+          <div class="scan-stat">Tổng .gltf/.glb tìm thấy: <strong>${report.totalModels}</strong></div>
+          <div class="scan-stat">Asset OK: <strong style="color:var(--success)">${report.okAssets.length}</strong></div>
+          <div class="scan-stat">Asset thiếu file / lỗi: <strong style="color:var(--danger)">${report.missingAssets.length}</strong></div>
+          <div class="scan-stat">File bị bỏ qua (FBX/OBJ): <strong>${report.ignoredCount}</strong></div>
+        </div>
+        <div style="font-weight:600;margin-top:6px;">Asset OK (chọn để import — trạng thái Chưa nạp):</div>
+        ${okHtml}
+        <div style="font-weight:600;margin-top:10px;">Asset thiếu file / lỗi:</div>
+        ${missingHtml}
+      `,
+      actions,
+    });
+
+    return report;
+  }
+
+  groupSelection() {
+    const selection = this.worldState.getSelection();
+    if (selection.length === 0) return;
+    try {
+      const grp = this.commandManager.execute(
+        new GroupObjectsCommand({ objectIds: selection })
+      );
+      this.showToast(`Đã gom vào ${grp.name}.`);
+    } catch (err) {
+      this.showToast(err.message, true);
+    }
+  }
+
+  ungroupSelection() {
+    const selection = this.worldState.getSelection();
+    if (selection.length !== 1) return;
+    try {
+      this.commandManager.execute(
+        new UngroupObjectCommand({ groupId: selection[0] })
+      );
+      this.showToast('Đã Ungroup.');
+    } catch (err) {
+      this.showToast(err.message, true);
+    }
+  }
+
+  copySelection() {
+    const selection = this.worldState.getSelection();
+    if (selection.length === 0) return;
+    const picked = new Map();
+    for (const id of selection) {
+      const root = this.worldState.getObject(id);
+      if (!root) continue;
+      picked.set(root.objectId, root);
+      for (const desc of this.worldState.getDescendants(id)) {
+        picked.set(desc.objectId, desc);
+      }
+    }
+    this.clipboard = [...picked.values()];
+    this.showToast(`Đã copy ${this.clipboard.length} mục vào clipboard.`);
+  }
+
+  pasteSelection(targetZoneId = null) {
+    if (!this.clipboard || this.clipboard.length === 0) return;
+    try {
+      const pasted = this.commandManager.execute(
+        new PasteObjectsCommand({
+          snapshots: this.clipboard,
+          targetZoneId: targetZoneId || this.worldState.getActiveZoneId(),
+        })
+      );
+      this.showToast(`Đã dán ${pasted.length} mục vào Zone.`);
+    } catch (err) {
+      this.showToast(err.message, true);
+    }
+  }
+
+  requestDeleteMultiple(objectIds) {
+    this.openModal({
+      title: `Xóa ${objectIds.length} Object đang chọn`,
+      bodyHtml: `Bạn có chắc muốn xóa <strong>${objectIds.length}</strong> Object/Group đã chọn (bao gồm Children của chúng)?`,
+      actions: [
+        {
+          label: 'Xóa tất cả',
+          className: 'danger',
+          onClick: () => {
+            this.closeModal();
+            this.commandManager.execute(
+              new DeleteObjectsCommand({ objectIds, mode: 'delete-subtree' })
+            );
+          },
+        },
+        {
+          label: 'Hủy',
+          onClick: () => this.closeModal(),
+        },
+      ],
+    });
+  }
+
+  requestDeleteZone(zoneId) {
+    const zones = this.worldState.getZones();
+    if (zones.length <= 1) {
+      this.showToast('Không thể xóa Zone cuối cùng của World.', true);
+      return;
+    }
+    const zone = this.worldState.getZone(zoneId);
+    if (!zone) return;
+
+    const objs = this.worldState.getObjectsInZone(zoneId);
+    const lights = this.worldState.getLightsInZone(zoneId);
+    const spawns = this.worldState.getSpawnPointsInZone(zoneId);
+    const triggers = this.worldState.getTriggersInZone(zoneId);
+    const terrains = this.worldState.getTerrainsInZone(zoneId);
+    const totalEntities =
+      objs.length + lights.length + spawns.length + triggers.length + terrains.length;
+
+    if (totalEntities === 0) {
+      this.openModal({
+        title: `Xóa "${zone.name}"`,
+        bodyHtml: `Zone <strong>${this._escape(zone.name)}</strong> đang trống. Bạn có muốn xóa Zone này không?`,
+        actions: [
+          {
+            label: 'Xóa Zone',
+            className: 'danger',
+            onClick: () => {
+              this.closeModal();
+              this.commandManager.execute(
+                new DeleteZoneCommand({ zoneId, mode: 'delete-objects' })
+              );
+            },
+          },
+          { label: 'Hủy', onClick: () => this.closeModal() },
+        ],
+      });
+      return;
+    }
+
+    const otherZones = zones.filter((z) => z.zoneId !== zoneId);
+    const zoneOpts = otherZones
+      .map(
+        (z) =>
+          `<option value="${this._escape(z.zoneId)}">${this._escape(z.name)} (${this._escape(z.zoneId)})</option>`
+      )
+      .join('');
+    const listItems = [
+      ...objs.map(
+        (o) =>
+          `<div class="scan-item"><span>${this._escape(o.name)}</span> <span style="color:var(--text-faint)">(${this._escape(o.objectId)} • ${o.type})</span></div>`
+      ),
+      ...spawns.map(
+        (s) =>
+          `<div class="scan-item"><span>${this._escape(s.name)}</span> <span style="color:var(--text-faint)">(${this._escape(s.spawnId)} • Spawn Point)</span></div>`
+      ),
+      ...lights.map(
+        (l) =>
+          `<div class="scan-item"><span>${this._escape(l.name)}</span> <span style="color:var(--text-faint)">(${this._escape(l.lightId)} • Light:${l.kind})</span></div>`
+      ),
+      ...triggers.map(
+        (t) =>
+          `<div class="scan-item"><span>${this._escape(t.name)}</span> <span style="color:var(--text-faint)">(${this._escape(t.triggerId)} • Trigger)</span></div>`
+      ),
+      ...terrains.map(
+        (tr) =>
+          `<div class="scan-item"><span>${this._escape(tr.name)}</span> <span style="color:var(--text-faint)">(${this._escape(tr.terrainId)} • Terrain)</span></div>`
+      ),
+    ];
+    const listHtml = listItems.join('');
+
+    this.openModal({
+      title: `Xóa "${zone.name}" (${objs.length} Object, ${spawns.length} Spawn, ${lights.length} Light, ${triggers.length} Trigger, ${terrains.length} Terrain)`,
+      bodyHtml: `
+        <div>Danh sách thành phần bên trong Zone <strong>${this._escape(zone.name)}</strong>:</div>
+        <div class="scan-list">${listHtml}</div>
+        <div style="margin-top:10px;">
+          <label class="field-label">Zone đích nếu chọn chuyển sang Zone khác:</label>
+          <select id="modal-target-zone">${zoneOpts}</select>
+        </div>
+      `,
+      actions: [
+        {
+          label: 'Chuyển Object sang Zone khác',
+          className: 'primary',
+          onClick: () => {
+            const targetZoneId =
+              document.getElementById('modal-target-zone')?.value ||
+              otherZones[0].zoneId;
+            this.closeModal();
+            this.commandManager.execute(
+              new DeleteZoneCommand({ zoneId, mode: 'move-objects', targetZoneId })
+            );
+          },
+        },
+        {
+          label: 'Xóa Object cùng Zone',
+          className: 'danger',
+          onClick: () => {
+            this.closeModal();
+            this.commandManager.execute(
+              new DeleteZoneCommand({ zoneId, mode: 'delete-objects' })
+            );
+          },
+        },
+        { label: 'Hủy', onClick: () => this.closeModal() },
+      ],
+    });
+  }
+
+  openEditZoneModal(zoneId) {
+    const zone = this.worldState.getZone(zoneId);
+    if (!zone) return;
+
+    this.openModal({
+      title: `Chỉnh sửa Zone: ${zone.name} (${zone.zoneId})`,
+      bodyHtml: `
+        <div class="field-row">
+          <label class="field-label">Tên Zone</label>
+          <input id="modal-zone-name" type="text" value="${this._escape(zone.name)}" />
+        </div>
+        <div class="field-row">
+          <label class="field-label">Bounds Min (X, Y, Z)</label>
+          <div class="form-grid-3">
+            <input id="modal-zmin-x" type="number" value="${zone.bounds.min[0]}" />
+            <input id="modal-zmin-y" type="number" value="${zone.bounds.min[1]}" />
+            <input id="modal-zmin-z" type="number" value="${zone.bounds.min[2]}" />
+          </div>
+        </div>
+        <div class="field-row">
+          <label class="field-label">Bounds Max (X, Y, Z)</label>
+          <div class="form-grid-3">
+            <input id="modal-zmax-x" type="number" value="${zone.bounds.max[0]}" />
+            <input id="modal-zmax-y" type="number" value="${zone.bounds.max[1]}" />
+            <input id="modal-zmax-z" type="number" value="${zone.bounds.max[2]}" />
+          </div>
+        </div>
+      `,
+      actions: [
+        {
+          label: 'Lưu Zone',
+          className: 'primary',
+          onClick: () => {
+            const name = document.getElementById('modal-zone-name').value;
+            const bounds = {
+              min: [
+                Number(document.getElementById('modal-zmin-x').value),
+                Number(document.getElementById('modal-zmin-y').value),
+                Number(document.getElementById('modal-zmin-z').value),
+              ],
+              max: [
+                Number(document.getElementById('modal-zmax-x').value),
+                Number(document.getElementById('modal-zmax-y').value),
+                Number(document.getElementById('modal-zmax-z').value),
+              ],
+            };
+            try {
+              this.commandManager.execute(
+                new UpdateZoneCommand({ zoneId, patch: { name, bounds } })
+              );
+              this.closeModal();
+              this.showToast(`Đã cập nhật ${name}.`);
+            } catch (err) {
+              this.showToast(err.message, true);
+            }
+          },
+        },
+        { label: 'Hủy', onClick: () => this.closeModal() },
+      ],
+    });
+  }
+
+  openArrayPlacementModal() {
+    const assets = this.worldState.getAssets();
+    if (assets.length === 0) {
+      this.showToast('Chưa có Asset nào trong Library.', true);
+      return;
+    }
+    const defaultAsset = this.selectedAssetId || assets[0].assetId;
+    const assetOpts = assets
+      .map(
+        (a) =>
+          `<option value="${this._escape(a.assetId)}" ${
+            a.assetId === defaultAsset ? 'selected' : ''
+          }>${this._escape(a.name)} (${this._escape(a.assetId)})</option>`
+      )
+      .join('');
+
+    this.openModal({
+      title: 'Array Placement',
+      bodyHtml: `
+        <div class="field-row">
+          <label class="field-label">Asset</label>
+          <select id="modal-arr-asset">${assetOpts}</select>
+        </div>
+        <div class="form-grid-3 field-row">
+          <div>
+            <label class="field-label">Số lượng (N)</label>
+            <input id="modal-arr-count" type="number" min="1" max="1000" value="5" />
+          </div>
+          <div>
+            <label class="field-label">Khoảng cách X</label>
+            <input id="modal-arr-sx" type="number" step="0.5" value="3" />
+          </div>
+          <div>
+            <label class="field-label">Khoảng cách Z</label>
+            <input id="modal-arr-sz" type="number" step="0.5" value="0" />
+          </div>
+        </div>
+        <div class="field-row">
+          <label class="field-label">Vị trí gốc (X, Y, Z)</label>
+          <div class="form-grid-3">
+            <input id="modal-arr-bx" type="number" step="0.5" value="0" />
+            <input id="modal-arr-by" type="number" step="0.5" value="0" />
+            <input id="modal-arr-bz" type="number" step="0.5" value="0" />
+          </div>
+        </div>
+      `,
+      actions: [
+        {
+          label: 'Tạo Array',
+          className: 'primary',
+          onClick: () => {
+            const assetId = document.getElementById('modal-arr-asset').value;
+            const count = Number(document.getElementById('modal-arr-count').value);
+            const spacingX = Number(document.getElementById('modal-arr-sx').value);
+            const spacingZ = Number(document.getElementById('modal-arr-sz').value);
+            const basePosition = [
+              Number(document.getElementById('modal-arr-bx').value),
+              Number(document.getElementById('modal-arr-by').value),
+              Number(document.getElementById('modal-arr-bz').value),
+            ];
+            try {
+              this.commandManager.execute(
+                new ArrayPlacementCommand({
+                  assetId,
+                  zoneId: this.worldState.getActiveZoneId(),
+                  count,
+                  spacingX,
+                  spacingZ,
+                  basePosition,
+                })
+              );
+              this.closeModal();
+              this.showToast(`Đã tạo ${count} Instance bằng Array Placement.`);
+            } catch (err) {
+              this.showToast(err.message, true);
+            }
+          },
+        },
+        { label: 'Hủy', onClick: () => this.closeModal() },
+      ],
+    });
+  }
+
+  requestDeleteObject(objectId) {
+    const obj = this.worldState.getObject(objectId);
+    if (!obj) return;
+    const children = this.worldState.getChildren(objectId);
+
+    if (children.length === 0) {
+      this.commandManager.execute(
+        new DeleteObjectsCommand({ objectId, mode: 'delete-subtree' })
+      );
+      return;
+    }
+
+    this.openModal({
+      title: `Xóa "${obj.name}" có ${children.length} Children`,
+      bodyHtml: `Object <strong>${this._escape(obj.name)}</strong> đang có <strong>${children.length}</strong> Object con trực tiếp. Bạn muốn xử lý Children như thế nào?`,
+      actions: [
+        {
+          label: 'Xóa cả Children',
+          className: 'danger',
+          onClick: () => {
+            this.closeModal();
+            this.commandManager.execute(
+              new DeleteObjectsCommand({ objectId, mode: 'delete-subtree' })
+            );
+          },
+        },
+        {
+          label: 'Giữ Children chuyển lên Root',
+          className: 'primary',
+          onClick: () => {
+            this.closeModal();
+            this.commandManager.execute(
+              new DeleteObjectsCommand({ objectId, mode: 'keep-children' })
+            );
+          },
+        },
+        {
+          label: 'Hủy',
+          onClick: () => this.closeModal(),
+        },
+      ],
+    });
+  }
+
+  requestRemoveAsset(assetId) {
+    const asset = this.worldState.getAsset(assetId);
+    if (!asset) return;
+    const instances = this.worldState.getInstancesByAsset(assetId);
+    const usageCount = instances.length;
+    const supportsPhysical = isPhysicalDeleteSupported();
+
+    const refListHtml =
+      usageCount === 0
+        ? '<div style="color:var(--success);font-size:12px;">Hiện không có Instance nào đang sử dụng Asset này.</div>'
+        : `<div class="scan-list">${instances
+            .map(
+              (o) =>
+                `<div class="scan-item"><span>${this._escape(o.name)}</span> <span class="tree-meta">(${this._escape(o.objectId)})</span></div>`
+            )
+            .join('')}</div>`;
+
+    const actions = [];
+
+    if (usageCount > 0) {
+      actions.push({
+        label: `Remove from World (${usageCount})`,
+        onClick: () => {
+          this.closeModal();
+          this.commandManager.execute(
+            new RemoveAssetInstancesCommand({ assetId })
+          );
+          this.showToast(
+            `Mức A: Đã gỡ ${usageCount} Instance khỏi World (Asset vẫn giữ trong Library).`
+          );
+        },
+      });
+      actions.push({
+        label: 'Remove All Instances',
+        className: 'danger',
+        onClick: () => {
+          this.closeModal();
+          this.commandManager.execute(
+            new RemoveAssetCommand({ assetId, removeInstances: true })
+          );
+          this.thumbnailManager.removeFromCache(assetId);
+          this.showToast(
+            `Mức A+B: Đã xóa ${usageCount} Instance và gỡ Asset "${asset.name}" khỏi Library.`
+          );
+        },
+      });
+    } else {
+      actions.push({
+        label: 'Remove from Library',
+        className: 'danger',
+        onClick: () => {
+          this.closeModal();
+          this.commandManager.execute(
+            new RemoveAssetCommand({ assetId, removeInstances: false })
+          );
+          this.thumbnailManager.removeFromCache(assetId);
+          this.showToast(`Mức B: Đã gỡ Asset "${asset.name}" khỏi Library.`);
+        },
+      });
+    }
+
+    if (supportsPhysical) {
+      actions.push({
+        label: this._grantedDirHandle
+          ? 'Delete Physical File (Level C)'
+          : 'Cấp quyền thư mục (Level C)',
+        className: 'danger',
+        onClick: async () => {
+          if (!this._grantedDirHandle) {
+            try {
+              this._grantedDirHandle = await window.showDirectoryPicker({
+                mode: 'readwrite',
+              });
+              this.showToast('Đã cấp quyền thư mục. Bấm lại để xóa file vật lý.');
+              this.requestRemoveAsset(assetId);
+            } catch {
+              this.showToast('Chưa cấp quyền thư mục.', true);
+            }
+            return;
+          }
+          this.openModal({
+            title: `CẢNH BÁO MỨC C (Bước 1/2): Xóa file vật lý "${asset.path}"`,
+            bodyHtml: `File <code>${this._escape(asset.path)}</code> sẽ bị <strong>XÓA VĨNH VIỄN khỏi ổ đĩa</strong>.<br/>Số Instance đang tham chiếu: <strong>${usageCount}</strong>${refListHtml}`,
+            actions: [
+              {
+                label: 'Tiếp tục xác nhận (Bước 2/2)',
+                className: 'danger',
+                onClick: () => {
+                  this.openModal({
+                    title: `XÁC NHẬN LẦN CUỐI (Bước 2/2): Xóa "${asset.path}"?`,
+                    bodyHtml: `Hành động này không thể hoàn tác bằng Ctrl+Z. Xác nhận xóa file vật lý <code>${this._escape(asset.path)}</code>?`,
+                    actions: [
+                      {
+                        label: 'XÓA FILE VẬT LÝ',
+                        className: 'danger',
+                        onClick: async () => {
+                          this.closeModal();
+                          try {
+                            await deletePhysicalFileFromDirectoryHandle(
+                              this._grantedDirHandle,
+                              asset.path
+                            );
+                            if (usageCount > 0) {
+                              this.commandManager.execute(
+                                new RemoveAssetCommand({
+                                  assetId,
+                                  removeInstances: true,
+                                })
+                              );
+                            } else {
+                              this.commandManager.execute(
+                                new RemoveAssetCommand({
+                                  assetId,
+                                  removeInstances: false,
+                                })
+                              );
+                            }
+                            this.thumbnailManager.removeFromCache(assetId);
+                            this.showToast(`Đã xóa file vật lý "${asset.path}".`);
+                          } catch (err) {
+                            this.showToast(
+                              `Không thể xóa file vật lý: ${err.message}`,
+                              true
+                            );
+                          }
+                        },
+                      },
+                      { label: 'Hủy', onClick: () => this.closeModal() },
+                    ],
+                  });
+                },
+              },
+              { label: 'Hủy', onClick: () => this.closeModal() },
+            ],
+          });
+        },
+      });
+    }
+
+    actions.push({
+      label: 'Cancel',
+      onClick: () => this.closeModal(),
+    });
+
+    this.openModal({
+      title:
+        usageCount > 0
+          ? `Xóa Asset "${asset.name}" (đang dùng bởi ${usageCount} Instance)`
+          : `Gỡ Asset "${asset.name}"`,
+      bodyHtml: `
+        <div>Chọn mức độ xóa (độc lập nhau — xóa Instance không tự động xóa Asset hay file):</div>
+        <div style="margin-top:8px;"><strong>Danh sách tham chiếu (${usageCount}):</strong></div>
+        ${refListHtml}
+      `,
+      actions,
+    });
+  }
+
+  showValidationErrorsModal(title, errors) {
+    const items = errors
+      .map((err) => `<li>${this._escape(err)}</li>`)
+      .join('');
+    this.openModal({
+      title,
+      bodyHtml: `Phát hiện lỗi toàn vẹn dữ liệu:<ul class="error-list">${items}</ul>`,
+      actions: [
+        {
+          label: 'Đóng',
+          className: 'primary',
+          onClick: () => this.closeModal(),
+        },
+      ],
+    });
+  }
+
+  openModal({ title, bodyHtml, actions }) {
+    this.el.modalTitle.textContent = title;
+    this.el.modalBody.innerHTML = bodyHtml;
+    this.el.modalActions.innerHTML = '';
+    for (const act of actions) {
+      const btn = document.createElement('button');
+      btn.textContent = act.label;
+      if (act.className) btn.className = act.className;
+      btn.addEventListener('click', act.onClick);
+      this.el.modalActions.appendChild(btn);
+    }
+    this.el.modalBackdrop.classList.add('open');
+  }
+
+  closeModal() {
+    this.el.modalBackdrop.classList.remove('open');
+  }
+
+  showToast(message, isError = false, durationMs = 4000) {
+    const toast = this.el.statusToast;
+    toast.textContent = message;
+    toast.classList.toggle('error', Boolean(isError));
+    toast.classList.add('visible');
+    clearTimeout(this._toastTimer);
+    this._toastTimer = setTimeout(() => {
+      toast.classList.remove('visible');
+    }, durationMs);
+  }
+
+  renderAll() {
+    this.renderToolbar();
+    this.renderHierarchy();
+    this.renderAssets();
+    this.renderInspector();
+    this.renderAiZoneOptions();
+    this.renderAiPreviewCard();
+    this.renderAiHistory();
+    this.renderProblems();
+    this.renderPerformance();
+    this._updateHud();
+  }
+
+  renderToolbar() {
+    const status = this.commandManager.getStatus();
+    const selection = this.worldState.getSelection();
+    const hasSelection = selection.length > 0;
+    const hasAssets = this.worldState.getAssets().length > 0;
+    const singleObj =
+      selection.length === 1 ? this.worldState.getObject(selection[0]) : null;
+    const selectedObjects = selection
+      .map((id) => this.worldState.getObject(id))
+      .filter(Boolean);
+    const sameZoneSelected =
+      selectedObjects.length > 0 &&
+      selectedObjects.every((o) => o.zoneId === selectedObjects[0].zoneId);
+
+    this.el.dirtyDot?.classList.toggle('visible', status.isDirty);
+    if (this.el.dirtyIndicator) {
+      this.el.dirtyIndicator.textContent = status.isDirty ? STRINGS.dirtyLabel : '';
+    }
+    this.menuBar?.updateDirtyIndicators(status.isDirty);
+    document.title = status.isDirty
+      ? `${STRINGS.brandTitle} — ${STRINGS.projectName} *`
+      : `${STRINGS.brandTitle} — ${STRINGS.tabs.worldEditor}`;
+
+    if (this.el.btnAddObject) this.el.btnAddObject.disabled = !hasAssets;
+    if (this.el.btnArrayPlacement) this.el.btnArrayPlacement.disabled = !hasAssets;
+    if (this.el.btnGroup) this.el.btnGroup.disabled = !sameZoneSelected;
+    if (this.el.btnUngroup) this.el.btnUngroup.disabled = !(singleObj && singleObj.type === 'group');
+    if (this.el.btnDuplicate) this.el.btnDuplicate.disabled = !hasSelection;
+    if (this.el.btnDelete) this.el.btnDelete.disabled = !hasSelection;
+    if (this.el.btnUndo) this.el.btnUndo.disabled = !status.canUndo;
+    if (this.el.btnRedo) this.el.btnRedo.disabled = !status.canRedo;
+  }
+
+  getFilteredHierarchyObjects() {
+    const objects = this.worldState.getObjects();
+    const query = this.searchQuery;
+    const typeFilter = this.filterType;
+    const zoneFilter = this.filterZone;
+    const assetFilter = this.filterAsset;
+
+    const hasActiveFilter =
+      Boolean(query) ||
+      typeFilter !== 'all' ||
+      zoneFilter !== 'all' ||
+      assetFilter !== 'all';
+
+    if (!hasActiveFilter) {
+      return { objects, hasActiveFilter: false, matchedIds: null, visibleIds: null };
+    }
+
+    const matchedIds = new Set();
+    const visibleIds = new Set();
+    const byId = new Map(objects.map((o) => [o.objectId, o]));
+
+    for (const obj of objects) {
+      const matchQuery =
+        !query ||
+        obj.name.toLowerCase().includes(query) ||
+        obj.objectId.toLowerCase().includes(query);
+      const matchType =
+        typeFilter === 'all' || (obj.type || 'object') === typeFilter;
+      const matchZone = zoneFilter === 'all' || obj.zoneId === zoneFilter;
+      const matchAsset =
+        assetFilter === 'all' || obj.assetId === assetFilter;
+
+      if (matchQuery && matchType && matchZone && matchAsset) {
+        matchedIds.add(obj.objectId);
+        let cur = obj;
+        const seen = new Set();
+        while (cur && !seen.has(cur.objectId)) {
+          seen.add(cur.objectId);
+          visibleIds.add(cur.objectId);
+          cur = cur.parentId ? byId.get(cur.parentId) : null;
+        }
+      }
+    }
+
+    return { objects, hasActiveFilter: true, matchedIds, visibleIds };
+  }
+
+  renderHierarchy() {
+    this.outliner?.render();
+    this.viewportUI?.updateEmptyHint();
+  }
+
+  _renderWorldEntitiesSection(listEl) {
+    const lights = this.worldState.getLights();
+    const spawns = this.worldState.getSpawnPoints();
+    const triggers = this.worldState.getTriggers();
+    const terrains = this.worldState.getTerrains();
+    const filterZone = this.filterZone;
+    const items = [];
+    for (const l of lights) {
+      if (filterZone === 'all' || l.zoneId === filterZone) {
+        items.push({ kind: 'light', id: l.lightId, name: l.name, badge: `LIGHT:${l.kind}`, zoneId: l.zoneId });
+      }
+    }
+    for (const s of spawns) {
+      if (filterZone === 'all' || s.zoneId === filterZone) {
+        items.push({ kind: 'spawn', id: s.spawnId, name: s.name, badge: 'SPAWN', zoneId: s.zoneId });
+      }
+    }
+    for (const t of triggers) {
+      if (filterZone === 'all' || t.zoneId === filterZone) {
+        items.push({ kind: 'trigger', id: t.triggerId, name: t.name, badge: 'TRIGGER', zoneId: t.zoneId });
+      }
+    }
+    for (const tr of terrains) {
+      if (filterZone === 'all' || tr.zoneId === filterZone) {
+        items.push({ kind: 'terrain', id: tr.terrainId, name: tr.name, badge: 'TERRAIN', zoneId: tr.zoneId });
+      }
+    }
+    if (items.length === 0) return;
+
+    const hdr = document.createElement('div');
+    hdr.className = 'entity-section-header';
+    hdr.textContent = `World Entities (${items.length})`;
+    listEl.appendChild(hdr);
+
+    for (const item of items) {
+      const row = document.createElement('div');
+      row.className = 'world-entity-row';
+      if (
+        this.selectedWorldEntity &&
+        this.selectedWorldEntity.kind === item.kind &&
+        this.selectedWorldEntity.id === item.id
+      ) {
+        row.classList.add('selected');
+      }
+      row.dataset.entityKind = item.kind;
+      row.dataset.entityId = item.id;
+      row.innerHTML = `<span class="entity-kind-pill">${item.badge}</span><span class="tree-name">${this._escape(item.name)}</span><span class="tree-meta">${this._escape(item.id)}</span>`;
+      row.addEventListener('click', () => {
+        this.selectedWorldEntity = { kind: item.kind, id: item.id };
+        if (this.worldState.getSelection().length > 0) {
+          this.worldState.setSelection([]);
+        } else {
+          this.renderHierarchy();
+          this.renderInspector();
+        }
+      });
+      listEl.appendChild(row);
+    }
+  }
+
+  renderAssets() {
+    this.contentBrowser?.renderAssets();
+  }
+
+  renderInspector() {
+    this.details?.render();
+  }
+
+  renderProblems() {
+    if (!this.el.problemsList) return;
+    const validation = validateWorld(this.worldState.serializeWorld());
+    const count = validation.errors.length + validation.warnings.length;
+    if (this.el.problemsBadge) {
+      this.el.problemsBadge.textContent = String(count);
+      this.el.problemsBadge.className =
+        validation.errors.length > 0 ? 'badge error' : 'badge';
+    }
+    this.contentBrowser?.updateProblemsBadge(validation.errors.length, count);
+
+    const list = this.el.problemsList;
+    list.innerHTML = '';
+    if (count === 0) {
+      const clean = document.createElement('div');
+      clean.style.color = 'var(--success)';
+      clean.textContent = STRINGS.empty.problemsClean;
+      list.appendChild(clean);
+      return;
+    }
+
+    const addItem = (severity, text) => {
+      const row = document.createElement('div');
+      row.className = `problem-row ${severity}`;
+      row.textContent = `[${severity.toUpperCase()}] ${text}`;
+      const match = text.match(/obj_\d+/);
+      if (match) {
+        row.title = `Bấm để chọn ${match[0]}`;
+        row.addEventListener('click', () => {
+          if (this.worldState.hasObject(match[0])) {
+            this.worldState.setSelection([match[0]]);
+          }
+        });
+      }
+      list.appendChild(row);
+    };
+
+    for (const err of validation.errors) addItem('error', err);
+    for (const warn of validation.warnings) addItem('warning', warn);
+  }
+
+  renderPerformance() {
+    if (!this.el.perfStats) return;
+    const stats = this.viewport.getSceneStats();
+    const objCount = this.worldState.getObjects().length;
+    const heapMb =
+      performance && performance.memory
+        ? `${(performance.memory.usedJSHeapSize / (1024 * 1024)).toFixed(1)} MB`
+        : 'N/A';
+
+    const items = [
+      { label: 'FPS', val: `${this._currentFps}` },
+      { label: 'Objects', val: `${objCount}` },
+      { label: 'Instanced', val: `${stats.instancedInstanceCount || 0}` },
+      { label: 'Geometries', val: `${stats.geometries}` },
+      { label: 'Textures', val: `${stats.textures}` },
+      { label: 'JS Heap', val: heapMb },
+    ];
+
+    this.el.perfStats.innerHTML = items
+      .map(
+        (i) =>
+          `<div class="perf-card"><div class="perf-label">${i.label}</div><div class="perf-val">${i.val}</div></div>`
+      )
+      .join('');
+  }
+
+  renderSelfTestReport(report) {
+    this.openBottomTab('console');
+    this.el.selfTestSummary.textContent = `SELF-TEST: ${report.passed}/${report.total} PASS`;
+    this.el.selfTestSummary.style.color =
+      report.passed === report.total ? 'var(--success)' : 'var(--danger)';
+
+    this.el.selfTestResults.innerHTML = '';
+    for (const item of report.results) {
+      const row = document.createElement('div');
+      row.className = 'test-row';
+
+      const badge = document.createElement('span');
+      badge.className = `test-status ${item.pass ? 'pass' : 'fail'}`;
+      badge.textContent = item.pass ? 'PASS' : 'FAIL';
+
+      const text = document.createElement('span');
+      text.textContent = `${item.id}. ${item.name}${item.detail ? ` — ${item.detail}` : ''}`;
+
+      row.append(badge, text);
+      this.el.selfTestResults.appendChild(row);
+    }
+  }
+
+  _updateHud() {
+    const stats = this.viewport.getSceneStats();
+    const objCount = this.worldState.getObjects().length;
+    const instCount = stats.instancedInstanceCount || 0;
+    const instSuffix = instCount > 0 ? ` | Instanced: ${instCount}` : '';
+    this.el.viewportHud.textContent = `Objects: ${objCount}${instSuffix} | Geos: ${stats.geometries} | Textures: ${stats.textures} | W/E/R: Gizmo`;
+    const activeZone = this.worldState.getZone(this.worldState.getActiveZoneId());
+    if (this.el.statusZoneName) {
+      this.el.statusZoneName.textContent = `Scene: ${activeZone?.name || 'Zone_001'}`;
+    }
+    if (this.el.statusObjectsCount) {
+      this.el.statusObjectsCount.textContent = `Objects: ${objCount}`;
+    }
+    if (this.el.statusInstancedCount) {
+      this.el.statusInstancedCount.textContent = `Instanced: ${instCount}`;
+    }
+  }
+
+  _buildPhase4ObjectSection(obj) {
+    const isContainer = obj.type === 'group' || obj.type === 'building';
+    if (obj.type === 'group' && !obj.prefabRef) return null;
+
+    return this._buildAccordion('phase4-props', 'Material, Collision & Prefab', (accBody) => {
+      if (obj.type === 'building') {
+        const bRow = document.createElement('div');
+        bRow.className = 'field-row';
+        bRow.innerHTML = `
+          <label class="field-label">Building Metadata</label>
+          <div style="display:flex;gap:6px;">
+            <input id="insp-bldg-floors" type="number" min="1" step="1" value="${Number(obj.metadata?.floors ?? 1)}" style="width:68px;" title="Số tầng" />
+            <input id="insp-bldg-tag" type="text" value="${this._escape(obj.metadata?.tag ?? 'Building')}" placeholder="Tag" style="flex:1;" />
+          </div>
+        `;
+        accBody.appendChild(bRow);
+        const fInput = bRow.querySelector('#insp-bldg-floors');
+        const tInput = bRow.querySelector('#insp-bldg-tag');
+        const commitMeta = () => {
+          this.commandManager.execute(
+            new UpdateObjectCommand({
+              objectId: obj.objectId,
+              patch: {
+                metadata: {
+                  floors: Math.max(1, Number.parseInt(fInput.value, 10) || 1),
+                  tag: tInput.value.trim() || 'Building',
+                },
+              },
+            })
+          );
+        };
+        fInput.addEventListener('change', commitMeta);
+        tInput.addEventListener('change', commitMeta);
+      }
+
+      if (!isContainer) {
+        const mats = this.worldState.getMaterials();
+        const matRow = document.createElement('div');
+        matRow.className = 'field-row';
+        const matSelOpts = [
+          `<option value="">Mặc định Asset (null)</option>`,
+          ...mats.map(
+            (m) =>
+              `<option value="${this._escape(m.materialId)}"${obj.materialRef === m.materialId ? ' selected' : ''}>${this._escape(m.name)} (${this._escape(m.color)})</option>`
+          ),
+        ].join('');
+        matRow.innerHTML = `
+          <label class="field-label">Material Override</label>
+          <div style="display:flex;gap:4px;">
+            <select id="insp-mat-select" style="flex:1;">${matSelOpts}</select>
+            <button id="insp-mat-mgr-btn" type="button">Quản lý</button>
+          </div>
+        `;
+        accBody.appendChild(matRow);
+        const matSelect = matRow.querySelector('#insp-mat-select');
+        matSelect.addEventListener('change', () => {
+          this.commandManager.execute(
+            new AssignObjectMaterialCommand({
+              objectId: obj.objectId,
+              materialRef: matSelect.value || null,
+            })
+          );
+        });
+        matRow.querySelector('#insp-mat-mgr-btn').addEventListener('click', () => {
+          this.openMaterialManagerModal();
+        });
+
+        const col = obj.collision || { type: 'box', size: [1, 1, 1] };
+        const colRow = document.createElement('div');
+        colRow.className = 'field-row';
+        colRow.innerHTML = `
+          <label class="field-label">Collision</label>
+          <div style="display:flex;gap:6px;align-items:center;">
+            <select id="insp-col-type" style="width:92px;">
+              <option value="box"${col.type === 'box' ? ' selected' : ''}>Box</option>
+              <option value="none"${col.type === 'none' ? ' selected' : ''}>None</option>
+            </select>
+            <span class="readonly-value" style="flex:1;">[${(col.size || [0, 0, 0]).join(', ')}]</span>
+          </div>
+        `;
+        accBody.appendChild(colRow);
+        colRow.querySelector('#insp-col-type').addEventListener('change', (e) => {
+          this.commandManager.execute(
+            new UpdateObjectCollisionCommand({
+              objectId: obj.objectId,
+              type: e.target.value,
+            })
+          );
+        });
+      }
+
+      if (obj.prefabRef?.prefabId) {
+        const pf = this.worldState.getPrefab(obj.prefabRef.prefabId);
+        const pfRow = document.createElement('div');
+        pfRow.className = 'field-row';
+        pfRow.innerHTML = `
+          <label class="field-label">Prefab Link</label>
+          <div style="display:flex;gap:4px;align-items:center;">
+            <span class="readonly-value" style="flex:1;">${this._escape(pf?.name || obj.prefabRef.prefabId)}</span>
+            <button id="insp-edit-prefab" type="button">Edit</button>
+          </div>
+        `;
+        accBody.appendChild(pfRow);
+        pfRow.querySelector('#insp-edit-prefab').addEventListener('click', () => {
+          this.openEditPrefabModal(obj.prefabRef.prefabId);
+        });
+      }
+    });
+  }
+
+  renderWorldEntityInspector(body) {
+    const ref = this.selectedWorldEntity;
+    if (!ref) return false;
+    let entity = null;
+    if (ref.kind === 'light') entity = this.worldState.getLight(ref.id);
+    else if (ref.kind === 'spawn') entity = this.worldState.getSpawnPoint(ref.id);
+    else if (ref.kind === 'trigger') entity = this.worldState.getTrigger(ref.id);
+    else if (ref.kind === 'terrain') entity = this.worldState.getTerrain(ref.id);
+    if (!entity) {
+      this.selectedWorldEntity = null;
+      return false;
+    }
+
+    if (this.el.inspectorHeaderEdit) this.el.inspectorHeaderEdit.style.display = 'none';
+    if (this.el.btnInspectorLock) this.el.btnInspectorLock.style.display = 'none';
+    if (this.el.inspectorTabs) this.el.inspectorTabs.style.display = 'none';
+
+    const zones = this.worldState.getZones();
+    const zoneOpts = zones
+      .map(
+        (z) =>
+          `<option value="${this._escape(z.zoneId)}"${z.zoneId === entity.zoneId ? ' selected' : ''}>${this._escape(z.name)} (${z.zoneId})</option>`
+      )
+      .join('');
+
+    let fieldsHtml = '';
+    if (ref.kind === 'light') {
+      fieldsHtml = `
+        <div class="field-row"><label class="field-label">Kind</label>
+          <select id="we-light-kind">
+            <option value="directional"${entity.kind === 'directional' ? ' selected' : ''}>directional</option>
+            <option value="point"${entity.kind === 'point' ? ' selected' : ''}>point</option>
+            <option value="ambient"${entity.kind === 'ambient' ? ' selected' : ''}>ambient</option>
+          </select>
+        </div>
+        <div class="field-row"><label class="field-label">Color & Intensity</label>
+          <div style="display:flex;gap:6px;">
+            <input id="we-light-color" type="color" value="${this._escape(entity.color || '#fff4d6')}" style="width:48px;padding:2px;" />
+            <input id="we-light-intensity" type="number" min="0" step="0.1" value="${entity.intensity}" style="flex:1;" />
+          </div>
+        </div>
+        <div class="field-row"><label class="field-label">Position (X, Y, Z)</label>
+          <div class="vec3-grid">
+            <input id="we-px" type="number" step="0.5" value="${entity.position[0]}" />
+            <input id="we-py" type="number" step="0.5" value="${entity.position[1]}" />
+            <input id="we-pz" type="number" step="0.5" value="${entity.position[2]}" />
+          </div>
+        </div>
+      `;
+    } else if (ref.kind === 'spawn') {
+      fieldsHtml = `
+        <div class="field-row"><label class="field-label">Tag</label>
+          <input id="we-spawn-tag" type="text" value="${this._escape(entity.tag || 'PlayerStart')}" />
+        </div>
+        <div class="field-row"><label class="field-label">Position (X, Y, Z)</label>
+          <div class="vec3-grid">
+            <input id="we-px" type="number" step="0.5" value="${entity.position[0]}" />
+            <input id="we-py" type="number" step="0.5" value="${entity.position[1]}" />
+            <input id="we-pz" type="number" step="0.5" value="${entity.position[2]}" />
+          </div>
+        </div>
+        <div class="field-row"><label class="field-label">Rotation (X, Y, Z)</label>
+          <div class="vec3-grid">
+            <input id="we-rx" type="number" step="5" value="${entity.rotation[0]}" />
+            <input id="we-ry" type="number" step="5" value="${entity.rotation[1]}" />
+            <input id="we-rz" type="number" step="5" value="${entity.rotation[2]}" />
+          </div>
+        </div>
+      `;
+    } else if (ref.kind === 'trigger') {
+      fieldsHtml = `
+        <div class="field-row"><label class="field-label">Bounds Min (X, Y, Z)</label>
+          <div class="vec3-grid">
+            <input id="we-minx" type="number" step="1" value="${entity.bounds.min[0]}" />
+            <input id="we-miny" type="number" step="1" value="${entity.bounds.min[1]}" />
+            <input id="we-minz" type="number" step="1" value="${entity.bounds.min[2]}" />
+          </div>
+        </div>
+        <div class="field-row"><label class="field-label">Bounds Max (X, Y, Z)</label>
+          <div class="vec3-grid">
+            <input id="we-maxx" type="number" step="1" value="${entity.bounds.max[0]}" />
+            <input id="we-maxy" type="number" step="1" value="${entity.bounds.max[1]}" />
+            <input id="we-maxz" type="number" step="1" value="${entity.bounds.max[2]}" />
+          </div>
+        </div>
+        <div class="field-row"><label class="field-label">onEnter Event</label>
+          <input id="we-onenter" type="text" value="${this._escape(entity.onEnter || '')}" />
+        </div>
+        <div class="field-row"><label class="field-label">onExit Event</label>
+          <input id="we-onexit" type="text" value="${this._escape(entity.onExit || '')}" />
+        </div>
+      `;
+    } else if (ref.kind === 'terrain') {
+      fieldsHtml = `
+        <div class="field-row"><label class="field-label">Dimensions</label>
+          <div class="readonly-value">${entity.width} × ${entity.depth} (${entity.resolution}×${entity.resolution} grid)</div>
+        </div>
+        <div class="field-row"><label class="field-label">RLE Segments</label>
+          <div class="readonly-value">${entity.heights.length / 2} compressed runs</div>
+        </div>
+      `;
+    }
+
+    body.innerHTML = `
+      <div class="accordion-group">
+        <div class="accordion-header"><span>${ref.kind.toUpperCase()} — ${this._escape(ref.id)}</span></div>
+        <div class="accordion-body">
+          <div class="field-row"><label class="field-label">Name</label>
+            <input id="we-name" type="text" value="${this._escape(entity.name)}" />
+          </div>
+          <div class="field-row"><label class="field-label">Zone</label>
+            <select id="we-zone">${zoneOpts}</select>
+          </div>
+          ${fieldsHtml}
+          <div style="display:flex;gap:6px;margin-top:10px;">
+            <button id="we-apply-btn" class="primary" type="button" style="flex:1;">Áp dụng</button>
+            <button id="we-del-btn" class="danger" type="button">Xóa</button>
+          </div>
+        </div>
+      </div>
+    `;
+
+    body.querySelector('#we-apply-btn')?.addEventListener('click', () => {
+      try {
+        const name = body.querySelector('#we-name').value.trim();
+        const zoneId = body.querySelector('#we-zone').value;
+        if (ref.kind === 'light') {
+          this.commandManager.execute(
+            new UpdateLightCommand({
+              lightId: ref.id,
+              patch: {
+                name,
+                zoneId,
+                kind: body.querySelector('#we-light-kind').value,
+                color: body.querySelector('#we-light-color').value,
+                intensity: Number(body.querySelector('#we-light-intensity').value),
+                position: [
+                  Number(body.querySelector('#we-px').value),
+                  Number(body.querySelector('#we-py').value),
+                  Number(body.querySelector('#we-pz').value),
+                ],
+              },
+            })
+          );
+        } else if (ref.kind === 'spawn') {
+          this.commandManager.execute(
+            new UpdateSpawnPointCommand({
+              spawnId: ref.id,
+              patch: {
+                name,
+                zoneId,
+                tag: body.querySelector('#we-spawn-tag').value,
+                position: [
+                  Number(body.querySelector('#we-px').value),
+                  Number(body.querySelector('#we-py').value),
+                  Number(body.querySelector('#we-pz').value),
+                ],
+                rotation: [
+                  Number(body.querySelector('#we-rx').value),
+                  Number(body.querySelector('#we-ry').value),
+                  Number(body.querySelector('#we-rz').value),
+                ],
+              },
+            })
+          );
+        } else if (ref.kind === 'trigger') {
+          this.commandManager.execute(
+            new UpdateTriggerCommand({
+              triggerId: ref.id,
+              patch: {
+                name,
+                zoneId,
+                bounds: {
+                  min: [
+                    Number(body.querySelector('#we-minx').value),
+                    Number(body.querySelector('#we-miny').value),
+                    Number(body.querySelector('#we-minz').value),
+                  ],
+                  max: [
+                    Number(body.querySelector('#we-maxx').value),
+                    Number(body.querySelector('#we-maxy').value),
+                    Number(body.querySelector('#we-maxz').value),
+                  ],
+                },
+                onEnter: body.querySelector('#we-onenter').value,
+                onExit: body.querySelector('#we-onexit').value,
+              },
+            })
+          );
+        }
+        this.showToast(`Đã cập nhật ${ref.id}.`);
+      } catch (err) {
+        this.showToast(err.message, true);
+      }
+    });
+
+    body.querySelector('#we-del-btn')?.addEventListener('click', () => {
+      if (ref.kind === 'light') this.commandManager.execute(new DeleteLightCommand({ lightId: ref.id }));
+      else if (ref.kind === 'spawn') this.commandManager.execute(new DeleteSpawnPointCommand({ spawnId: ref.id }));
+      else if (ref.kind === 'trigger') this.commandManager.execute(new DeleteTriggerCommand({ triggerId: ref.id }));
+      else if (ref.kind === 'terrain') this.commandManager.execute(new DeleteTerrainCommand({ terrainId: ref.id }));
+      this.selectedWorldEntity = null;
+      this.renderHierarchy();
+      this.renderInspector();
+    });
+
+    return true;
+  }
+
+  createPhase4Entity(kind) {
+    try {
+      if (kind === 'building') {
+        const b = this.commandManager.execute(new CreateBuildingCommand({ floors: 2, tag: 'Building' }));
+        this.showToast(`Đã tạo Building "${b.name}".`);
+        return;
+      }
+      if (kind.startsWith('light-')) {
+        const lightKind = kind.replace('light-', '');
+        const created = this.commandManager.execute(new CreateLightCommand({ kind: lightKind }));
+        this.selectedWorldEntity = { kind: 'light', id: created.lightId };
+      } else if (kind === 'spawn') {
+        const created = this.commandManager.execute(new CreateSpawnPointCommand());
+        this.selectedWorldEntity = { kind: 'spawn', id: created.spawnId };
+      } else if (kind === 'trigger') {
+        const created = this.commandManager.execute(new CreateTriggerCommand());
+        this.selectedWorldEntity = { kind: 'trigger', id: created.triggerId };
+      } else if (kind === 'terrain') {
+        const created = this.commandManager.execute(new CreateTerrainCommand({ width: 80, depth: 80, resolution: 33 }));
+        this.selectedWorldEntity = { kind: 'terrain', id: created.terrainId };
+      }
+      this.worldState.setSelection([]);
+      this.renderHierarchy();
+      this.renderInspector();
+    } catch (err) {
+      this.showToast(err.message, true);
+    }
+  }
+
+  toggleTerrainBrushMode() {
+    const next = !this.el.btnTerrainBrush?.classList.contains('active');
+    if (next && this.worldState.getTerrains().length === 0) {
+      this.commandManager.execute(new CreateTerrainCommand({ width: 80, depth: 80, resolution: 33 }));
+      this.showToast('Đã tự tạo Terrain 80×80 trong Zone hiện tại.');
+    }
+    this.el.btnTerrainBrush?.classList.toggle('active', next);
+    if (this.el.terrainBrushBar) {
+      this.el.terrainBrushBar.style.display = next ? 'inline-flex' : 'none';
+    }
+    this.viewport.setTerrainBrushConfig({
+      enabled: next,
+      mode: this.el.brushModeSelect?.value || 'raise',
+      radius: Number(this.el.brushRadiusInput?.value) || 6,
+      strength: Number(this.el.brushStrengthInput?.value) || 0.6,
+    });
+  }
+
+  openMaterialManagerModal() {
+    const renderModal = () => {
+      const mats = this.worldState.getMaterials();
+      const sel = this.worldState.getSelection();
+      const listHtml = mats.length === 0
+        ? '<div style="color:var(--text-faint);font-size:12px;">Chưa có Material nào.</div>'
+        : mats.map((m) => {
+            const count = this.worldState.getObjectsByMaterial(m.materialId).length;
+            return `
+              <div class="scan-item" style="align-items:center;justify-content:space-between;gap:8px;">
+                <div style="display:flex;align-items:center;gap:6px;flex:1;">
+                  <span class="color-swatch-box" style="background:${this._escape(m.color)};"></span>
+                  <strong>${this._escape(m.name)}</strong>
+                  <span class="tree-meta">R:${m.roughness} M:${m.metalness} • Used:${count}</span>
+                </div>
+                <div style="display:flex;gap:4px;">
+                  <button type="button" class="mat-apply-btn" data-mat-id="${this._escape(m.materialId)}">Gán</button>
+                  <button type="button" class="mat-del-btn danger" data-mat-id="${this._escape(m.materialId)}">Xóa</button>
+                </div>
+              </div>
+            `;
+          }).join('');
+
+      this.openModal({
+        title: `Material Manager (${mats.length})`,
+        bodyHtml: `
+          <div style="display:grid;grid-template-columns:1fr auto 70px 70px auto;gap:6px;align-items:end;margin-bottom:10px;">
+            <div><label class="field-label">Tên</label><input id="mm-name" type="text" placeholder="StoneMat" /></div>
+            <div><label class="field-label">Color</label><input id="mm-color" type="color" value="#3dd6ff" style="width:42px;padding:2px;" /></div>
+            <div><label class="field-label">Rough</label><input id="mm-rough" type="number" min="0" max="1" step="0.05" value="0.5" /></div>
+            <div><label class="field-label">Metal</label><input id="mm-metal" type="number" min="0" max="1" step="0.05" value="0.2" /></div>
+            <button id="mm-create-btn" class="primary" type="button">+ Tạo</button>
+          </div>
+          <div class="scan-list">${listHtml}</div>
+        `,
+        actions: [{ label: 'Đóng', onClick: () => this.closeModal() }],
+      });
+
+      document.getElementById('mm-create-btn')?.addEventListener('click', () => {
+        try {
+          this.commandManager.execute(
+            new CreateMaterialCommand({
+              name: document.getElementById('mm-name').value || null,
+              color: document.getElementById('mm-color').value,
+              roughness: Number(document.getElementById('mm-rough').value),
+              metalness: Number(document.getElementById('mm-metal').value),
+            })
+          );
+          renderModal();
+        } catch (err) {
+          this.showToast(err.message, true);
+        }
+      });
+
+      document.querySelectorAll('.mat-apply-btn').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          if (sel.length === 0) {
+            this.showToast('Hãy chọn ít nhất 1 Object để gán Material.', true);
+            return;
+          }
+          this.commandManager.execute(
+            new AssignObjectMaterialCommand({
+              objectIds: sel,
+              materialRef: btn.dataset.matId,
+            })
+          );
+          this.showToast(`Đã gán Material cho ${sel.length} Object.`);
+          renderModal();
+        });
+      });
+
+      document.querySelectorAll('.mat-del-btn').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          this.requestDeleteMaterial(btn.dataset.matId);
+        });
+      });
+    };
+    renderModal();
+  }
+
+  requestDeleteMaterial(materialId) {
+    const mat = this.worldState.getMaterial(materialId);
+    if (!mat) return;
+    const users = this.worldState.getObjectsByMaterial(materialId);
+    if (users.length === 0) {
+      this.commandManager.execute(new DeleteMaterialCommand({ materialId, mode: 'block' }));
+      this.openMaterialManagerModal();
+      return;
+    }
+
+    const others = this.worldState.getMaterials().filter((m) => m.materialId !== materialId);
+    const opts = [
+      '<option value="">Mặc định Asset (Gỡ override)</option>',
+      ...others.map((m) => `<option value="${this._escape(m.materialId)}">${this._escape(m.name)}</option>`),
+    ].join('');
+
+    this.openModal({
+      title: `Material "${mat.name}" đang được ${users.length} Object dùng`,
+      bodyHtml: `
+        <div>Chọn Material thay thế cho ${users.length} Object trước khi xóa:</div>
+        <select id="mm-replace-sel" style="margin-top:8px;">${opts}</select>
+      `,
+      actions: [
+        {
+          label: 'Replace & Delete',
+          className: 'danger',
+          onClick: () => {
+            const rep = document.getElementById('mm-replace-sel').value || null;
+            this.commandManager.execute(
+              new DeleteMaterialCommand({
+                materialId,
+                mode: 'replace',
+                replacementMaterialId: rep,
+              })
+            );
+            this.openMaterialManagerModal();
+          },
+        },
+        { label: 'Cancel', onClick: () => this.openMaterialManagerModal() },
+      ],
+    });
+  }
+
+  openPrefabManagerModal() {
+    const renderModal = () => {
+      const prefabs = this.worldState.getPrefabs();
+      const sel = this.worldState.getSelection();
+      const listHtml = prefabs.length === 0
+        ? '<div style="color:var(--text-faint);font-size:12px;">Chưa có Prefab nào.</div>'
+        : prefabs.map((pf) => {
+            const count = this.worldState.getObjectsByPrefab(pf.prefabId).length;
+            return `
+              <div class="scan-item" style="align-items:center;justify-content:space-between;gap:8px;">
+                <div><strong>${this._escape(pf.name)}</strong> <span class="tree-meta">(${pf.nodes.length} nodes • Linked: ${count})</span></div>
+                <div style="display:flex;gap:4px;">
+                  <button type="button" class="pf-inst-btn primary" data-pf-id="${this._escape(pf.prefabId)}">Đặt</button>
+                  <button type="button" class="pf-edit-btn" data-pf-id="${this._escape(pf.prefabId)}">Sửa</button>
+                  <button type="button" class="pf-del-btn danger" data-pf-id="${this._escape(pf.prefabId)}">Xóa</button>
+                </div>
+              </div>
+            `;
+          }).join('');
+
+      this.openModal({
+        title: `Prefab Manager (${prefabs.length})`,
+        bodyHtml: `
+          <div style="display:flex;gap:6px;margin-bottom:10px;">
+            <input id="pf-new-name" type="text" placeholder="Tên Prefab mới..." style="flex:1;" />
+            <button id="pf-create-btn" class="primary" type="button">+ Tạo từ Selection (${sel.length})</button>
+          </div>
+          <div class="scan-list">${listHtml}</div>
+        `,
+        actions: [{ label: 'Đóng', onClick: () => this.closeModal() }],
+      });
+
+      document.getElementById('pf-create-btn')?.addEventListener('click', () => {
+        try {
+          this.commandManager.execute(
+            new CreatePrefabCommand({
+              name: document.getElementById('pf-new-name').value || null,
+              objectIds: sel,
+            })
+          );
+          renderModal();
+        } catch (err) {
+          this.showToast(err.message, true);
+        }
+      });
+
+      document.querySelectorAll('.pf-inst-btn').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          this.commandManager.execute(
+            new InstantiatePrefabCommand({ prefabId: btn.dataset.pfId })
+          );
+          this.closeModal();
+        });
+      });
+
+      document.querySelectorAll('.pf-edit-btn').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          this.openEditPrefabModal(btn.dataset.pfId);
+        });
+      });
+
+      document.querySelectorAll('.pf-del-btn').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          this.requestDeletePrefab(btn.dataset.pfId);
+        });
+      });
+    };
+    renderModal();
+  }
+
+  openEditPrefabModal(prefabId) {
+    const pf = this.worldState.getPrefab(prefabId);
+    if (!pf) return;
+    const assets = this.worldState.getAssets();
+    const assetOpts = assets
+      .map((a) => `<option value="${this._escape(a.assetId)}">${this._escape(a.name)}</option>`)
+      .join('');
+
+    this.openModal({
+      title: `Chỉnh sửa Prefab "${pf.name}"`,
+      bodyHtml: `
+        <div class="field-row"><label class="field-label">Tên Prefab</label>
+          <input id="pf-edit-name" type="text" value="${this._escape(pf.name)}" />
+        </div>
+        <div class="field-row"><label class="field-label">Thêm node con vào Prefab (Asset):</label>
+          <div style="display:flex;gap:6px;">
+            <select id="pf-add-asset" style="flex:1;">${assetOpts}</select>
+            <input id="pf-add-x" type="number" step="1" value="2" style="width:60px;" title="Offset X" />
+          </div>
+          <label class="checkbox-row" style="margin-top:6px;">
+            <input id="pf-do-add-node" type="checkbox" /> <span>Thêm node con này khi lưu</span>
+          </label>
+        </div>
+      `,
+      actions: [
+        {
+          label: 'Cập nhật tất cả Instance',
+          className: 'primary',
+          onClick: () => this._commitEditPrefab(prefabId, 'update-instances'),
+        },
+        {
+          label: 'Chỉ Prefab',
+          onClick: () => this._commitEditPrefab(prefabId, 'prefab-only'),
+        },
+        { label: 'Hủy', onClick: () => this.openPrefabManagerModal() },
+      ],
+    });
+  }
+
+  _commitEditPrefab(prefabId, mode) {
+    const pf = this.worldState.getPrefab(prefabId);
+    if (!pf) return;
+    const nextNodes = JSON.parse(JSON.stringify(pf.nodes));
+    const doAdd = document.getElementById('pf-do-add-node')?.checked;
+    if (doAdd) {
+      const assetId = document.getElementById('pf-add-asset')?.value;
+      const offsetX = Number(document.getElementById('pf-add-x')?.value) || 2;
+      const rootNode = nextNodes.find((n) => !n.parentLocalId) || nextNodes[0];
+      nextNodes.push({
+        localId: `n_${Date.now()}_${nextNodes.length + 1}`,
+        parentLocalId: rootNode.localId,
+        type: 'object',
+        name: 'PrefabChild',
+        assetId,
+        transform: { position: [offsetX, 0, 0], rotation: [0, 0, 0], scale: [1, 1, 1] },
+        collision: { type: 'box', size: [1, 1, 1] },
+        metadata: {},
+      });
+    }
+    this.commandManager.execute(
+      new UpdatePrefabCommand({
+        prefabId,
+        name: document.getElementById('pf-edit-name')?.value || pf.name,
+        nodes: nextNodes,
+        mode,
+      })
+    );
+    this.closeModal();
+    this.showToast(`Đã cập nhật Prefab (${mode}).`);
+  }
+
+  requestDeletePrefab(prefabId) {
+    const pf = this.worldState.getPrefab(prefabId);
+    if (!pf) return;
+    const linked = this.worldState.getObjectsByPrefab(prefabId);
+    if (linked.length === 0) {
+      this.commandManager.execute(new DeletePrefabCommand({ prefabId, mode: 'block' }));
+      this.openPrefabManagerModal();
+      return;
+    }
+
+    this.openModal({
+      title: `Prefab "${pf.name}" đang được dùng (${linked.length} node)`,
+      bodyHtml: 'Bạn muốn gỡ liên kết (Unpack) giữ lại các Object trong World hay hủy?',
+      actions: [
+        {
+          label: 'Unpack & Delete Prefab',
+          className: 'danger',
+          onClick: () => {
+            this.commandManager.execute(new DeletePrefabCommand({ prefabId, mode: 'unpack' }));
+            this.openPrefabManagerModal();
+          },
+        },
+        { label: 'Cancel', onClick: () => this.openPrefabManagerModal() },
+      ],
+    });
+  }
+
+  _escape(str) {
+    return String(str)
+      .replaceAll('&', '&amp;')
+      .replaceAll('<', '&lt;')
+      .replaceAll('>', '&gt;')
+      .replaceAll('"', '&quot;');
+  }
+}

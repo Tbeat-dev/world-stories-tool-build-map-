@@ -16,9 +16,17 @@ import {
 } from './ai/provenance.js';
 import { PLACEMENT_TYPES } from './ai/catalog.js';
 import {
+  getDefaultGeneratorParams,
+  validateGeneratorOp,
+} from './ai/generators/registry.js';
+import { validate as validateEnvironmentParams } from './ai/generators/environment.js';
+import { getHeightAt } from './ai/generators/heightQuery.js';
+import {
+  PROCEDURAL_OBJECT_TYPES,
   createDefaultCollision,
   createDefaultTransform,
   deepClone,
+  isProceduralType,
 } from './state.js';
 import { validateTransform, validateWorld, validateZoneBounds } from './validation.js';
 
@@ -303,6 +311,10 @@ export class CommandManager {
 
 function isContainerType(type) {
   return type === 'group' || type === 'building';
+}
+
+function isProceduralObjType(type) {
+  return isProceduralType(type);
 }
 
 export function computeCollisionBoxSize(baseSize, rotationDeg, scale) {
@@ -831,11 +843,13 @@ export class DuplicateObjectCommand {
               : src.type === 'group'
               ? worldState.generateGroupName()
               : worldState.generateObjectName();
+          const isCont = isContainerType(src.type);
+          const isProc = isProceduralObjType(src.type) || Boolean(src.generator);
           const cloned = {
             objectId: newId,
-            type: isContainerType(src.type) ? src.type : 'object',
+            type: isCont ? src.type : isProc ? src.type : 'object',
             name: newName,
-            assetId: isContainerType(src.type) ? null : src.assetId,
+            assetId: isCont || isProc ? null : src.assetId,
             zoneId: src.zoneId,
             parentId: newParentId,
             materialRef: src.materialRef ?? null,
@@ -843,6 +857,8 @@ export class DuplicateObjectCommand {
             collision: src.collision ? deepClone(src.collision) : null,
             transform: deepClone(src.transform),
             visible: src.visible,
+            ...(src.generator ? { generator: deepClone(src.generator) } : {}),
+            ...(Array.isArray(src.edits) && src.edits.length > 0 ? { edits: deepClone(src.edits) } : {}),
             metadata: deepClone(src.metadata || {}),
           };
           this._createdSnapshots.push(cloned);
@@ -1838,16 +1854,18 @@ export class PasteObjectsCommand {
           this._rootNewIds.push(newId);
         }
 
+        const isCont = isContainerType(src.type);
+        const isProc = isProceduralObjType(src.type) || Boolean(src.generator);
         const cloned = {
           objectId: newId,
-          type: isContainerType(src.type) ? src.type : 'object',
+          type: isCont ? src.type : isProc ? src.type : 'object',
           name:
             src.type === 'building'
               ? worldState.generateBuildingName()
               : src.type === 'group'
               ? worldState.generateGroupName()
               : worldState.generateObjectName(),
-          assetId: isContainerType(src.type) ? null : src.assetId,
+          assetId: isCont || isProc ? null : src.assetId,
           zoneId,
           parentId: isRootInClipboard ? null : idMap.get(src.parentId) ?? null,
           materialRef: src.materialRef ?? null,
@@ -1855,6 +1873,8 @@ export class PasteObjectsCommand {
           collision: src.collision ? deepClone(src.collision) : null,
           transform: tf,
           visible: Boolean(src.visible),
+          ...(src.generator ? { generator: deepClone(src.generator) } : {}),
+          ...(Array.isArray(src.edits) && src.edits.length > 0 ? { edits: deepClone(src.edits) } : {}),
           metadata: deepClone(src.metadata || {}),
         };
         this._createdSnapshots.push(cloned);
@@ -3684,6 +3704,7 @@ export class ApplyBuildPlanCommand {
       }
 
       const createdObjectIds = [];
+      const createdProceduralIds = [];
       const createdLightIds = [];
       const createdSpawnIds = [];
       const createdTriggerIds = [];
@@ -3691,6 +3712,66 @@ export class ApplyBuildPlanCommand {
       let assignedMaterialCount = 0;
       const tempIdMap = new Map();
       const objRoleById = new Map();
+
+      // Phase 5 Smart Generate: Apply environment, pending terrainEdits, and procedural objects
+      if (this.expandedPlan.environment) {
+        worldState._setEnvironment({
+          ...deepClone(this.expandedPlan.environment),
+          metadata: deepClone(provenanceMeta),
+        });
+      }
+
+      for (const te of this.expandedPlan.terrainEdits || []) {
+        const targetTerrain = worldState.getObject(te.targetObjectId);
+        if (targetTerrain) {
+          const nextEdits = [
+            ...(Array.isArray(targetTerrain.edits) ? targetTerrain.edits : []),
+            deepClone(te.edit),
+          ];
+          worldState._patchObject(targetTerrain.objectId, { edits: nextEdits });
+        }
+      }
+
+      const proceduralToCreate = this.expandedPlan.proceduralObjects || [];
+      for (const proc of proceduralToCreate) {
+        const objectId = worldState.generateObjectId();
+        const pos = Array.isArray(proc.position) ? proc.position : [0, 0, 0];
+        const rot = Array.isArray(proc.rotation) ? proc.rotation : [0, 0, 0];
+        const scale = Array.isArray(proc.scale) ? proc.scale : [1, 1, 1];
+        const col =
+          proc.type === 'primitive'
+            ? createDefaultCollision(
+                computeCollisionBoxSize(proc.generator?.params?.size || [1, 1, 1], rot, scale)
+              )
+            : { type: 'none', size: [0, 0, 0] };
+        const snap = {
+          objectId,
+          type: proc.type,
+          name: proc.name || worldState.generateObjectName(),
+          assetId: null,
+          zoneId: resolvedZoneId,
+          parentId: null,
+          materialRef: null,
+          prefabRef: null,
+          collision: col,
+          transform: {
+            position: [...pos],
+            rotation: [...rot],
+            scale: [...scale],
+          },
+          visible: true,
+          generator: deepClone(proc.generator),
+          ...(Array.isArray(proc.edits) && proc.edits.length > 0 ? { edits: deepClone(proc.edits) } : {}),
+          metadata: {
+            ...deepClone(provenanceMeta),
+            ...(proc.snapped ? { snapped: true } : {}),
+          },
+        };
+        worldState._insertObject(snap);
+        createdObjectIds.push(objectId);
+        createdProceduralIds.push(objectId);
+      }
+
       const objectsToCreate = this.expandedPlan.objects || [];
       const halfIdx = Math.max(1, Math.floor(objectsToCreate.length / 2));
 
@@ -3729,6 +3810,7 @@ export class ApplyBuildPlanCommand {
             visible: true,
             metadata: {
               ...deepClone(provenanceMeta),
+              ...(item.snapped ? { snapped: true } : {}),
               ...(item.type === 'building'
                 ? {
                     floors: Math.max(1, Number(item.floors) || 1),
@@ -3758,7 +3840,10 @@ export class ApplyBuildPlanCommand {
               scale: [...scale],
             },
             visible: true,
-            metadata: deepClone(provenanceMeta),
+            metadata: {
+              ...deepClone(provenanceMeta),
+              ...(item.snapped ? { snapped: true } : {}),
+            },
           };
         }
         worldState._insertObject(snap);
@@ -3859,7 +3944,14 @@ export class ApplyBuildPlanCommand {
 
         const targetNameLow = mOp.targetName ? mOp.targetName.toLowerCase() : '';
         for (const obj of candidates) {
-          if (!obj || obj.type === 'building' || obj.type === 'group') continue;
+          if (
+            !obj ||
+            obj.type === 'building' ||
+            obj.type === 'group' ||
+            isProceduralObjType(obj.type)
+          ) {
+            continue;
+          }
           if (!hasSelector && !createdSet.has(obj.objectId)) continue;
           if (
             hasTargets &&
@@ -3894,10 +3986,12 @@ export class ApplyBuildPlanCommand {
         mode: this.mode,
         zoneId: resolvedZoneId,
         createdObjectIds,
+        createdProceduralIds,
         createdLightIds,
         createdSpawnIds,
         createdTriggerIds,
         createdMaterialIds,
+        environmentApplied: Boolean(this.expandedPlan.environment),
         objectCount: createdObjectIds.length,
         createdAt: Date.now(),
       });
@@ -3911,11 +4005,13 @@ export class ApplyBuildPlanCommand {
         zoneId: resolvedZoneId,
         createdZoneId,
         createdObjectIds,
+        createdProceduralIds,
         createdLightIds,
         createdSpawnIds,
         createdTriggerIds,
         createdMaterialIds,
         assignedMaterialCount,
+        environmentApplied: Boolean(this.expandedPlan.environment),
       };
 
       worldState.emit('world:changed', {
@@ -3981,6 +4077,10 @@ export class DeleteBuildPlanObjectsCommand {
           worldState._removeTriggerById(t.triggerId);
         }
       }
+      const env = worldState.getEnvironment ? worldState.getEnvironment() : null;
+      if (env?.metadata?.generatedBy?.planId === this.planId) {
+        worldState._setEnvironment(null);
+      }
       if (this.removeHistoryEntry) {
         worldState._setPromptHistory(
           worldState.getPromptHistory().filter((h) => h.planId !== this.planId)
@@ -4002,5 +4102,359 @@ export class DeleteBuildPlanObjectsCommand {
       selection: this._beforeSelection || [],
       reason: 'undo-delete-ai-plan',
     });
+  }
+}
+
+// ============================================================================
+// PHASE 5 SMART GENERATE COMMANDS
+// ============================================================================
+
+export class CreateProceduralObjectCommand {
+  constructor({
+    generatorType,
+    params = {},
+    seed = null,
+    name = null,
+    zoneId = null,
+    transform = null,
+    metadata = null,
+  }) {
+    this.label = `Quick Add ${String(generatorType || 'Procedural')}`;
+    this.generatorType = String(generatorType || 'ground').trim().toLowerCase();
+    this.params = deepClone(params || {});
+    this.seed = seed ?? 12345;
+    this.name = name;
+    this.zoneId = zoneId ?? null;
+    this.transform = transform ? deepClone(transform) : null;
+    this.metadata = metadata ? deepClone(metadata) : {};
+    this._snapshot = null;
+    this._prevSelection = null;
+  }
+
+  execute(worldState) {
+    if (!PROCEDURAL_OBJECT_TYPES.includes(this.generatorType)) {
+      throw new Error(`Procedural generator "${this.generatorType}" không được hỗ trợ cho Object.`);
+    }
+    const targetZoneId = this.zoneId || worldState.getActiveZoneId();
+    if (!worldState.hasZone(targetZoneId)) {
+      throw new Error(`Zone "${targetZoneId}" không tồn tại.`);
+    }
+
+    if (!this._snapshot) {
+      const zone = worldState.getZone(targetZoneId);
+      const zoneW = Math.max(16, (zone.bounds.max[0] - zone.bounds.min[0]));
+      const zoneD = Math.max(16, (zone.bounds.max[2] - zone.bounds.min[2]));
+      const zoneCx = (zone.bounds.min[0] + zone.bounds.max[0]) * 0.5;
+      const zoneCz = (zone.bounds.min[2] + zone.bounds.max[2]) * 0.5;
+
+      const defaultsOverride = { ...this.params };
+      if ((this.generatorType === 'ground' || this.generatorType === 'terrain') && !defaultsOverride.size) {
+        defaultsOverride.size = [zoneW, zoneD];
+      }
+      if ((this.generatorType === 'ground' || this.generatorType === 'terrain' || this.generatorType === 'water') && !defaultsOverride.center) {
+        defaultsOverride.center = [zoneCx, zoneCz];
+      }
+
+      const genSpec = getDefaultGeneratorParams(this.generatorType, defaultsOverride, this.seed);
+      const objectId = worldState.generateObjectId();
+      const labelMap = {
+        ground: 'Ground',
+        terrain: 'Terrain',
+        water: 'Water',
+        path: 'Path',
+        primitive: 'Primitive',
+      };
+      const defaultName = `${labelMap[this.generatorType] || 'Procedural'}_${objectId.replace('obj_', '')}`;
+      const tf = this.transform
+        ? deepClone(this.transform)
+        : this.generatorType === 'primitive'
+        ? {
+            position: [...(genSpec.params.position || [0, 0, 0])],
+            rotation: [...(genSpec.params.rotation || [0, 0, 0])],
+            scale: [1, 1, 1],
+          }
+        : createDefaultTransform();
+
+      const col =
+        this.generatorType === 'primitive'
+          ? createDefaultCollision(
+              computeCollisionBoxSize(genSpec.params.size || [1, 1, 1], tf.rotation, tf.scale)
+            )
+          : { type: 'none', size: [0, 0, 0] };
+
+      this._snapshot = {
+        objectId,
+        type: this.generatorType,
+        name:
+          typeof this.name === 'string' && this.name.trim()
+            ? this.name.trim()
+            : defaultName,
+        assetId: null,
+        zoneId: targetZoneId,
+        parentId: null,
+        materialRef: null,
+        prefabRef: null,
+        collision: col,
+        transform: tf,
+        visible: true,
+        generator: genSpec,
+        metadata: deepClone(this.metadata || {}),
+      };
+    }
+
+    this._prevSelection = worldState.getSelection();
+    worldState._insertObject(this._snapshot);
+    worldState.emit('world:changed', {
+      reason: 'create-procedural',
+      objectIds: [this._snapshot.objectId],
+    });
+    worldState.setSelection([this._snapshot.objectId]);
+    return deepClone(this._snapshot);
+  }
+
+  undo(worldState) {
+    if (!this._snapshot) return;
+    worldState._removeObjectsByIds(new Set([this._snapshot.objectId]));
+    worldState.emit('world:changed', {
+      reason: 'undo-create-procedural',
+      objectIds: [this._snapshot.objectId],
+    });
+    worldState.setSelection(this._prevSelection || []);
+  }
+}
+
+export class UpdateProceduralParamsCommand {
+  constructor({
+    objectId,
+    paramsPatch = null,
+    seed = undefined,
+    edits = undefined,
+    resetToDefaults = false,
+    label = 'Update Procedural Params',
+  }) {
+    this.label = label;
+    this.objectId = objectId;
+    this.paramsPatch = paramsPatch ? deepClone(paramsPatch) : null;
+    this.seed = seed;
+    this.edits = edits;
+    this.resetToDefaults = Boolean(resetToDefaults);
+    this._before = null;
+    this._after = null;
+  }
+
+  execute(worldState) {
+    const cur = worldState.getObject(this.objectId);
+    if (!cur || !cur.generator) {
+      throw new Error(`Procedural object "${this.objectId}" không tồn tại.`);
+    }
+
+    if (!this._before) {
+      this._before = {
+        generator: deepClone(cur.generator),
+        edits: Array.isArray(cur.edits) ? deepClone(cur.edits) : [],
+        transform: deepClone(cur.transform),
+        collision: cur.collision ? deepClone(cur.collision) : null,
+        metadata: deepClone(cur.metadata || {}),
+      };
+
+      let nextGenerator;
+      if (this.resetToDefaults) {
+        const prevCenter = cur.generator.params?.center;
+        const prevSize = cur.generator.params?.size;
+        const overrides = {};
+        if (Array.isArray(prevCenter)) overrides.center = prevCenter;
+        if (Array.isArray(prevSize) && (cur.type === 'ground' || cur.type === 'terrain')) {
+          overrides.size = prevSize;
+        }
+        nextGenerator = getDefaultGeneratorParams(
+          cur.generator.type,
+          overrides,
+          this.seed ?? cur.generator.seed ?? 12345
+        );
+      } else {
+        const mergedParams = {
+          ...deepClone(cur.generator.params || {}),
+          ...(this.paramsPatch || {}),
+        };
+        if (
+          this.paramsPatch?.noise &&
+          typeof this.paramsPatch.noise === 'object' &&
+          cur.generator.params?.noise
+        ) {
+          mergedParams.noise = {
+            ...cur.generator.params.noise,
+            ...this.paramsPatch.noise,
+          };
+        }
+        const nextSeed =
+          this.seed !== undefined
+            ? Number(this.seed) || 12345
+            : mergedParams.seed ?? cur.generator.seed ?? 12345;
+        mergedParams.seed = nextSeed;
+        const validated = validateGeneratorOp(
+          { generator: cur.generator.type, seed: nextSeed, params: mergedParams },
+          nextSeed
+        );
+        if (!validated.ok) {
+          throw new Error(validated.error || 'Tham số generator không hợp lệ.');
+        }
+        nextGenerator = {
+          type: validated.generatorType,
+          version: validated.version,
+          seed: validated.seed,
+          params: validated.params,
+        };
+      }
+
+      const nextEdits =
+        this.edits !== undefined
+          ? deepClone(this.edits)
+          : Array.isArray(cur.edits)
+          ? deepClone(cur.edits)
+          : [];
+
+      const nextMeta =
+        isAiObject(cur) && !cur.metadata.generatedBy.edited
+          ? markMetadataEdited(cur.metadata)
+          : deepClone(cur.metadata || {});
+
+      this._after = {
+        generator: nextGenerator,
+        edits: nextEdits,
+        metadata: nextMeta,
+      };
+      if (nextGenerator.type === 'primitive') {
+        this._after.collision = createDefaultCollision(
+          computeCollisionBoxSize(
+            nextGenerator.params.size || [1, 1, 1],
+            cur.transform.rotation,
+            cur.transform.scale
+          )
+        );
+      }
+    }
+
+    worldState._patchObject(this.objectId, this._after);
+    worldState.emit('world:changed', {
+      reason: 'update-procedural',
+      objectIds: [this.objectId],
+    });
+    return worldState.getObject(this.objectId);
+  }
+
+  undo(worldState) {
+    if (!this._before) return;
+    worldState._patchObject(this.objectId, this._before);
+    worldState.emit('world:changed', {
+      reason: 'undo-update-procedural',
+      objectIds: [this.objectId],
+    });
+  }
+}
+
+export class ResnapToSurfaceCommand {
+  constructor({ zoneId = null, objectIds = null, onlySnapped = true } = {}) {
+    this.label = 'Re-snap Objects to Surface';
+    this.zoneId = zoneId ?? null;
+    this.objectIds = Array.isArray(objectIds) ? [...objectIds] : null;
+    this.onlySnapped = Boolean(onlySnapped);
+    this._changes = null;
+  }
+
+  execute(worldState) {
+    const resolvedZoneId = this.zoneId || worldState.getActiveZoneId();
+    if (!worldState.hasZone(resolvedZoneId)) {
+      throw new Error(`Zone "${resolvedZoneId}" không tồn tại.`);
+    }
+
+    return runWorldTransaction(worldState, () => {
+      if (!this._changes) {
+        this._changes = [];
+        const zoneObjs = worldState.getObjectsInZone(resolvedZoneId);
+        const targetSet = this.objectIds ? new Set(this.objectIds) : null;
+        for (const obj of zoneObjs) {
+          if (
+            obj.type === 'terrain' ||
+            obj.type === 'ground' ||
+            obj.type === 'water' ||
+            obj.type === 'path' ||
+            obj.type === 'group'
+          ) {
+            continue;
+          }
+          // Skip children inside buildings/groups (moving root building moves its parts cleanly)
+          if (obj.parentId) continue;
+          if (targetSet && !targetSet.has(obj.objectId)) continue;
+          if (!targetSet && this.onlySnapped && !obj.metadata?.snapped) continue;
+
+          const x = obj.transform.position[0];
+          const z = obj.transform.position[2];
+          const nextY = round4(getHeightAt(x, z, worldState, resolvedZoneId));
+          if (Math.abs(nextY - obj.transform.position[1]) < 1e-4) continue;
+
+          this._changes.push({
+            objectId: obj.objectId,
+            prevTransform: deepClone(obj.transform),
+            nextTransform: {
+              ...deepClone(obj.transform),
+              position: [x, nextY, z],
+            },
+          });
+        }
+      }
+
+      for (const ch of this._changes) {
+        worldState._patchObject(ch.objectId, { transform: ch.nextTransform });
+      }
+      worldState.emit('world:changed', {
+        reason: 'resnap-to-surface',
+        objectIds: this._changes.map((c) => c.objectId),
+      });
+      return this._changes.length;
+    });
+  }
+
+  undo(worldState) {
+    if (!this._changes) return;
+    for (const ch of this._changes) {
+      worldState._patchObject(ch.objectId, { transform: ch.prevTransform });
+    }
+    worldState.emit('world:changed', {
+      reason: 'undo-resnap-to-surface',
+      objectIds: this._changes.map((c) => c.objectId),
+    });
+  }
+}
+
+export class SetEnvironmentCommand {
+  constructor({ environment = null } = {}) {
+    this.label = environment ? 'Set Environment' : 'Reset Environment';
+    this.nextEnv = environment ? deepClone(environment) : null;
+    this._beforeEnv = undefined;
+    this._afterEnv = undefined;
+  }
+
+  execute(worldState) {
+    if (this._beforeEnv === undefined) {
+      this._beforeEnv = worldState.getEnvironment();
+      if (this.nextEnv) {
+        const { params } = validateEnvironmentParams(this.nextEnv);
+        this._afterEnv = {
+          ...params,
+          ...(this.nextEnv.metadata ? { metadata: deepClone(this.nextEnv.metadata) } : {}),
+        };
+      } else {
+        this._afterEnv = null;
+      }
+    }
+
+    worldState._setEnvironment(this._afterEnv);
+    worldState.emit('world:changed', { reason: 'set-environment' });
+    return worldState.getEnvironment();
+  }
+
+  undo(worldState) {
+    worldState._setEnvironment(this._beforeEnv);
+    worldState.emit('world:changed', { reason: 'undo-set-environment' });
   }
 }

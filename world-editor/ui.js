@@ -96,7 +96,7 @@ import {
   setCleanExitFlag,
   writeAutoSave,
 } from './storage.js';
-import { ICONS, STRINGS } from './strings.js';
+import { ICONS, STRINGS, resolveCssVarHex } from './strings.js';
 import { ThumbnailManager } from './thumbnails.js';
 import { validateWorld } from './validation.js';
 import { ContentBrowserController } from './ui/contentBrowser.js';
@@ -104,7 +104,16 @@ import { DetailsController } from './ui/details.js';
 import { LayoutManager } from './ui/layout.js';
 import { MenuBarController } from './ui/menus.js';
 import { OutlinerController } from './ui/outliner.js';
+import { TooltipController } from './ui/tooltip.js';
 import { ViewportUIController } from './ui/viewportUI.js';
+import { isProceduralObject } from './state.js';
+import {
+  DEFAULT_SMART_GENERATE_CONFIG,
+  getAllowedGeneratorTypes,
+  normalizeSmartGenerateConfig,
+} from './ai/generators/registry.js';
+
+const SMART_GEN_STORAGE_KEY = 'tbeat_ai_smart_gen_v1';
 
 function formatNum(value) {
   return Number.isFinite(value) ? Number(value.toFixed(4)) : 0;
@@ -169,6 +178,7 @@ export class EditorUI {
     this._aiLastError = '';
     this._aiLastErrorMeta = null;
     this._measuredAssets = new Set();
+    this.smartGenerateConfig = this._loadSmartGenerateConfig();
 
     this.thumbnailManager = new ThumbnailManager({ viewport, worldState });
 
@@ -183,6 +193,8 @@ export class EditorUI {
 
     this._cacheElements();
     this._decorateIcons();
+    this.tooltip = new TooltipController();
+    this.tooltip.init();
     this.layoutManager.init();
     this.dockManager = this.layoutManager.dockManager;
     this.menuBar.init();
@@ -278,6 +290,12 @@ export class EditorUI {
       btnModeRotate: document.getElementById('btn-mode-rotate'),
       btnModeScale: document.getElementById('btn-mode-scale'),
       btnAddObject: document.getElementById('btn-add-object'),
+      btnQuickAdd: document.getElementById('btn-quick-add'),
+      btnModesMenu: document.getElementById('btn-modes-menu'),
+      btnSettingsMenu: document.getElementById('btn-settings-menu'),
+      btnUePlay: document.getElementById('btn-ue-play'),
+      btnUePause: document.getElementById('btn-ue-pause'),
+      btnUeStop: document.getElementById('btn-ue-stop'),
       btnArrayPlacement: document.getElementById('btn-array-placement'),
       btnGroup: document.getElementById('btn-group'),
       btnUngroup: document.getElementById('btn-ungroup'),
@@ -301,6 +319,14 @@ export class EditorUI {
       btnExportJson: document.getElementById('btn-export-json'),
       btnLoad: document.getElementById('btn-load'),
       inputLoadJson: document.getElementById('input-load-json'),
+      btnVpOptions: document.getElementById('btn-vp-options'),
+      btnVpCamera: document.getElementById('btn-vp-camera'),
+      btnVpLit: document.getElementById('btn-vp-lit'),
+      btnVpShow: document.getElementById('btn-vp-show'),
+      btnGizmoSpace: document.getElementById('btn-gizmo-space'),
+      btnSnapGrid: document.getElementById('btn-snap-grid'),
+      btnSnapRot: document.getElementById('btn-snap-rot'),
+      btnSnapScale: document.getElementById('btn-snap-scale'),
       btnFocusObject: document.getElementById('btn-focus-object'),
       btnToggleGrid: document.getElementById('btn-toggle-grid'),
       btnToggleAxis: document.getElementById('btn-toggle-axis'),
@@ -315,6 +341,10 @@ export class EditorUI {
       statusObjectsCount: document.getElementById('status-objects-count'),
       statusInstancedCount: document.getElementById('status-instanced-count'),
       statusFpsVal: document.getElementById('status-fps-val'),
+      btnContentDrawer: document.getElementById('btn-content-drawer'),
+      statusProblemsBtn: document.getElementById('status-problems-btn'),
+      btnDrawerDock: document.getElementById('btn-drawer-dock'),
+      btnDrawerClose: document.getElementById('btn-drawer-close'),
 
       cameraSelect: document.getElementById('viewport-camera-select'),
       shadingSelect: document.getElementById('viewport-shading-select'),
@@ -338,6 +368,10 @@ export class EditorUI {
       ctxRename: document.getElementById('ctx-rename'),
       ctxDelete: document.getElementById('ctx-delete'),
 
+      btnCbImport: document.getElementById('btn-cb-import'),
+      btnCbBack: document.getElementById('btn-cb-back'),
+      btnCbForward: document.getElementById('btn-cb-forward'),
+      btnCbViewOptions: document.getElementById('btn-cb-view-options'),
       btnImportGlb: document.getElementById('btn-import-glb'),
       inputImportGlb: document.getElementById('input-import-glb'),
       btnImportFolder: document.getElementById('btn-import-folder'),
@@ -370,11 +404,18 @@ export class EditorUI {
 
       aiPromptInput: document.getElementById('ai-prompt-input'),
       aiSampleChips: document.getElementById('ai-sample-chips'),
+      aiSmartGenEnabled: document.getElementById('ai-smart-gen-enabled'),
+      aiSmartGenGroups: document.getElementById('ai-smart-gen-groups'),
+      aiSmartGenStatus: document.getElementById('ai-smart-gen-status'),
       aiTargetMode: document.getElementById('ai-target-mode'),
       aiTargetZoneRow: document.getElementById('ai-target-zone-row'),
       aiTargetZone: document.getElementById('ai-target-zone'),
       aiSeedInput: document.getElementById('ai-seed-input'),
       btnAiRandomSeed: document.getElementById('btn-ai-random-seed'),
+      btnAiToggleKey: document.getElementById('btn-ai-toggle-key'),
+      btnAiClearKey: document.getElementById('btn-ai-clear-key'),
+      btnAiTestConn: document.getElementById('btn-ai-test-conn'),
+      btnAiRefreshModels: document.getElementById('btn-ai-refresh-models'),
       btnAiGenerate: document.getElementById('btn-ai-generate'),
       btnAiCancel: document.getElementById('btn-ai-cancel'),
       btnAiMockPlan: document.getElementById('btn-ai-mock-plan'),
@@ -389,6 +430,7 @@ export class EditorUI {
       problemsList: document.getElementById('problems-list'),
       perfStats: document.getElementById('perf-stats'),
       consoleLogList: document.getElementById('console-log-list'),
+      btnClearLog: document.getElementById('btn-clear-log'),
       selfTestDrawer: document.getElementById('selftest-drawer'),
       selfTestSummary: document.getElementById('selftest-summary'),
       selfTestResults: document.getElementById('selftest-results'),
@@ -408,34 +450,91 @@ export class EditorUI {
   }
 
   _decorateIcons() {
-    this._setBtnContent(this.el.btnModeSelect, ICONS.select, STRINGS.tools.select);
-    this._setBtnContent(this.el.btnModeTranslate, ICONS.move, STRINGS.tools.move);
-    this._setBtnContent(this.el.btnModeRotate, ICONS.rotate, STRINGS.tools.rotate);
-    this._setBtnContent(this.el.btnModeScale, ICONS.scale, STRINGS.tools.scale);
-
-    this._setBtnContent(this.el.btnAddObject, ICONS.plus, STRINGS.tools.addObject);
-    this._setBtnContent(this.el.btnArrayPlacement, ICONS.grid, STRINGS.tools.arrayPlacement);
-    this._setBtnContent(this.el.btnGroup, ICONS.cube, STRINGS.tools.group);
-    this._setBtnContent(this.el.btnUngroup, ICONS.scale, STRINGS.tools.ungroup);
-    this._setBtnContent(this.el.btnOpenAiBuilder, ICONS.sparkle, STRINGS.tools.aiBuilder);
+    // Main Toolbar (32x32px icon-only)
+    this._setBtnContent(this.el.btnSave, ICONS.save);
     this._setBtnContent(this.el.btnUndo, ICONS.undo);
     this._setBtnContent(this.el.btnRedo, ICONS.redo);
-    this._setBtnContent(this.el.btnDuplicate, ICONS.duplicate, STRINGS.tools.duplicate);
-    this._setBtnContent(this.el.btnDelete, ICONS.trash, STRINGS.tools.delete);
-    this._setBtnContent(this.el.btnSave, ICONS.save, STRINGS.tools.save);
+    this._setBtnContent(this.el.btnAddObject, ICONS.plus);
+    this._setBtnContent(this.el.btnQuickAdd, ICONS.plusBox);
+    this._setBtnContent(this.el.btnModesMenu, ICONS.sliders);
+    this._setBtnContent(this.el.btnUePlay, ICONS.play);
+    this._setBtnContent(this.el.btnUePause, ICONS.pause);
+    this._setBtnContent(this.el.btnUeStop, ICONS.stop);
+    this._setBtnContent(this.el.btnRunGame, ICONS.check);
+    this._setBtnContent(this.el.btnOpenAiBuilder, ICONS.sparkle);
+    this._setBtnContent(this.el.btnDuplicate, ICONS.duplicate);
+    this._setBtnContent(this.el.btnDelete, ICONS.trash);
+    this._setBtnContent(this.el.btnSettingsMenu, ICONS.settings);
 
+    // Viewport Toolbar (28x28px icon-only)
+    this._setBtnContent(this.el.btnVpOptions, ICONS.menu);
+    this._setBtnContent(this.el.btnVpCamera, ICONS.camera);
+    this._setBtnContent(this.el.btnVpLit, ICONS.sun);
+    this._setBtnContent(this.el.btnVpShow, ICONS.eyeOpen);
+    this._setBtnContent(this.el.btnToggleCollision, ICONS.shield);
+    this._setBtnContent(this.el.btnModeSelect, ICONS.select);
+    this._setBtnContent(this.el.btnModeTranslate, ICONS.move);
+    this._setBtnContent(this.el.btnModeRotate, ICONS.rotate);
+    this._setBtnContent(this.el.btnModeScale, ICONS.scale);
+    this._setBtnContent(this.el.btnGizmoSpace, ICONS.globe);
+    this._setBtnContent(this.el.btnSnapGrid, ICONS.grid);
+    this._setBtnContent(this.el.btnSnapRot, ICONS.rotate);
+    this._setBtnContent(this.el.btnSnapScale, ICONS.scale);
     this._setBtnContent(this.el.btnFocusObject, ICONS.focus);
     this._setBtnContent(this.el.btnToggleGrid, ICONS.grid);
     this._setBtnContent(this.el.btnToggleAxis, ICONS.axis);
     this._setBtnContent(this.el.btnFullscreenViewport, ICONS.maximize);
-    this._setBtnContent(this.el.btnRunSelfTest, ICONS.check, STRINGS.tools.selfTest);
-    this._setBtnContent(this.el.btnBottomSelfTest, ICONS.check, STRINGS.tools.selfTest);
+    const speedIcon = document.querySelector('.vp-speed-icon');
+    if (speedIcon) speedIcon.innerHTML = ICONS.camera;
 
+    // Builder Panel
+    this._setBtnContent(this.el.btnAiLoadPack, ICONS.package);
+    this._setBtnContent(this.el.btnCloseAiBuilder, ICONS.close);
+    this._setBtnContent(this.el.btnAiToggleKey, ICONS.eyeOpen);
+    this._setBtnContent(this.el.btnAiClearKey, ICONS.trash);
+    this._setBtnContent(this.el.btnAiTestConn, ICONS.zap);
+    this._setBtnContent(this.el.btnAiRefreshModels, ICONS.refresh);
+    this._setBtnContent(this.el.btnAiRandomSeed, ICONS.dice);
+    this._setBtnContent(this.el.btnAiCancel, ICONS.close);
+
+    // Hierarchy & Zone Bar
+    this._setBtnContent(this.el.btnAddZone, ICONS.plus);
+    this._setBtnContent(this.el.btnEditZone, ICONS.edit);
+    this._setBtnContent(this.el.btnDupZone, ICONS.duplicate);
+    this._setBtnContent(this.el.btnDelZone, ICONS.trash);
+    if (this.el.btnCollapseHierarchy) this.el.btnCollapseHierarchy.textContent = '▾';
+
+    // Details Panel
+    this._setBtnContent(this.el.btnInspectorLock, ICONS.lock);
+    if (this.el.btnCollapseInspector) this.el.btnCollapseInspector.textContent = '»';
+
+    // Bottom Dock & Content Browser
+    document.querySelectorAll('.bottom-tab-btn .tab-icon[data-icon]').forEach((el) => {
+      const key = el.dataset.icon;
+      if (key && ICONS[key]) el.innerHTML = ICONS[key];
+    });
+    this._setBtnContent(this.el.btnToggleBottom, ICONS.chevronDown);
+    this._setBtnContent(this.el.btnCbImport, ICONS.upload);
+    this._setBtnContent(this.el.btnCbBack, ICONS.arrowLeft);
+    this._setBtnContent(this.el.btnCbForward, ICONS.arrowRight);
+    this._setBtnContent(this.el.btnAnalyzeAssets, ICONS.tag);
     this._setBtnContent(this.el.btnImportGlb, ICONS.plus, 'Import GLB');
     this._setBtnContent(this.el.btnImportFolder, ICONS.open, 'Import Folder');
     this._setBtnContent(this.el.btnAssetViewGrid, ICONS.grid);
     this._setBtnContent(this.el.btnAssetViewList, ICONS.list);
-    this._setBtnContent(this.el.btnInspectorLock, ICONS.lock);
+    this._setBtnContent(this.el.btnCbViewOptions, ICONS.sliders);
+    this._setBtnContent(this.el.btnClearLog, ICONS.trash);
+    this._setBtnContent(this.el.btnRunSelfTest, ICONS.check);
+    this._setBtnContent(this.el.btnBottomSelfTest, ICONS.check);
+    this._setBtnContent(this.el.btnCloseSelfTest, ICONS.close);
+
+    // Status Bar & Drawer
+    const drawerIcon = this.el.btnContentDrawer?.querySelector('.drawer-btn-icon');
+    if (drawerIcon) drawerIcon.innerHTML = ICONS.open;
+    const alertIcon = this.el.statusProblemsBtn?.querySelector('.status-alert-icon');
+    if (alertIcon) alertIcon.innerHTML = ICONS.alert;
+    this._setBtnContent(this.el.btnDrawerDock, ICONS.layers);
+    this._setBtnContent(this.el.btnDrawerClose, ICONS.close);
   }
 
   _bindSplittersAndCollapse() {
@@ -1199,10 +1298,85 @@ export class EditorUI {
       this.showToast(`Đã phân tích Role/Style/Materials cho ${res.analyzedCount} Asset.`);
     });
 
+    this.el.aiSmartGenEnabled?.addEventListener('change', () => {
+      this.smartGenerateConfig.enabled = Boolean(this.el.aiSmartGenEnabled.checked);
+      this._saveSmartGenerateConfig();
+      this._renderSmartGenerateControls();
+    });
+
+    document.querySelectorAll('#ai-smart-gen-groups input[data-sg-group]').forEach((cb) => {
+      cb.addEventListener('change', () => {
+        const gKey = cb.dataset.sgGroup;
+        if (gKey && gKey in DEFAULT_SMART_GENERATE_CONFIG.groups) {
+          this.smartGenerateConfig.groups[gKey] = Boolean(cb.checked);
+          this._saveSmartGenerateConfig();
+          this._renderSmartGenerateControls();
+        }
+      });
+    });
+
     this.aiSettings?.init();
+    this._renderSmartGenerateControls();
     this.renderAiZoneOptions();
     this.renderAiPreviewCard();
     this.renderAiHistory();
+  }
+
+  _loadSmartGenerateConfig() {
+    try {
+      const raw = localStorage.getItem(SMART_GEN_STORAGE_KEY);
+      if (raw) {
+        return normalizeSmartGenerateConfig(JSON.parse(raw));
+      }
+    } catch {
+      // Ignore storage read errors
+    }
+    return normalizeSmartGenerateConfig(DEFAULT_SMART_GENERATE_CONFIG);
+  }
+
+  _saveSmartGenerateConfig() {
+    try {
+      localStorage.setItem(SMART_GEN_STORAGE_KEY, JSON.stringify(this.smartGenerateConfig));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }
+
+  getSmartGenerateConfig() {
+    return normalizeSmartGenerateConfig(this.smartGenerateConfig);
+  }
+
+  setSmartGenerateConfig(nextCfg) {
+    this.smartGenerateConfig = normalizeSmartGenerateConfig(nextCfg);
+    this._saveSmartGenerateConfig();
+    this._renderSmartGenerateControls();
+    return this.getSmartGenerateConfig();
+  }
+
+  _renderSmartGenerateControls() {
+    const cfg = this.getSmartGenerateConfig();
+    if (this.el.aiSmartGenEnabled) {
+      this.el.aiSmartGenEnabled.checked = Boolean(cfg.enabled);
+    }
+    if (this.el.aiSmartGenGroups) {
+      this.el.aiSmartGenGroups.classList.toggle('disabled', !cfg.enabled);
+      this.el.aiSmartGenGroups.querySelectorAll('input[data-sg-group]').forEach((cb) => {
+        const gKey = cb.dataset.sgGroup;
+        cb.checked = Boolean(cfg.groups[gKey]);
+        cb.disabled = !cfg.enabled;
+      });
+    }
+    if (this.el.aiSmartGenStatus) {
+      if (!cfg.enabled) {
+        this.el.aiSmartGenStatus.textContent = 'Smart Generate: Off';
+      } else {
+        const allowed = getAllowedGeneratorTypes(cfg);
+        this.el.aiSmartGenStatus.textContent =
+          allowed.length > 0
+            ? `Generators: ${allowed.join(', ')}`
+            : 'Smart Generate: 0 groups';
+      }
+    }
   }
 
   setAiPanelOpen(open) {
@@ -1341,6 +1515,7 @@ export class EditorUI {
       worldState: this.worldState,
       targetMode: mode,
       targetZoneId,
+      smartGenerate: this.getSmartGenerateConfig(),
     });
 
     if (!expanded.ok) {
@@ -1363,11 +1538,57 @@ export class EditorUI {
     return expanded;
   }
 
+  addAutoGroundToPreview() {
+    if (!this.aiPreview.hasPreview()) return null;
+    const currentPlan = structuredClone(this.aiPreview.getPlan());
+    const expanded = this.aiPreview.getExpandedPlan();
+    const bounds = expanded?.target?.bounds || { min: [-40, 0, -40], max: [40, 40, 40] };
+    const w = Math.max(10, Math.round(bounds.max[0] - bounds.min[0]));
+    const d = Math.max(10, Math.round(bounds.max[2] - bounds.min[2]));
+    const cx = Math.round((bounds.min[0] + bounds.max[0]) * 0.5);
+    const cz = Math.round((bounds.min[2] + bounds.max[2]) * 0.5);
+
+    const cfg = this.getSmartGenerateConfig();
+    if (!cfg.enabled || !cfg.groups.terrain_ground) {
+      cfg.enabled = true;
+      cfg.groups.terrain_ground = true;
+      this.setSmartGenerateConfig(cfg);
+    }
+
+    currentPlan.ops = Array.isArray(currentPlan.ops) ? currentPlan.ops : [];
+    currentPlan.ops.unshift({
+      op: 'generate',
+      generator: 'ground',
+      name: 'Auto_Ground',
+      params: {
+        size: [w, d],
+        center: [cx, cz],
+        preset: 'grass',
+        tile: 4,
+      },
+    });
+
+    const mode = currentPlan?.target?.mode || this.el.aiTargetMode?.value || 'new_zone';
+    const targetZoneId =
+      mode === 'new_zone'
+        ? null
+        : currentPlan?.target?.zoneId ||
+          this.el.aiTargetZone?.value ||
+          this.worldState.getActiveZoneId();
+
+    return this._previewValidatedPlan(currentPlan, {
+      prompt: this.aiPreview.getPrompt(),
+      mode,
+      targetZoneId,
+      source: this.aiPreview.currentSource || 'mock',
+    });
+  }
+
   _setAiBusyState(busy) {
     this._aiGenerating = busy;
     if (this.el.btnAiGenerate) {
       this.el.btnAiGenerate.disabled = busy;
-      this.el.btnAiGenerate.textContent = busy ? 'Đang tạo...' : 'Generate';
+      this.el.btnAiGenerate.textContent = busy ? 'Generating...' : 'Generate';
     }
     if (this.el.btnAiCancel) {
       this.el.btnAiCancel.hidden = !busy;
@@ -1468,8 +1689,9 @@ export class EditorUI {
       return null;
     }
 
-    if (this.worldState.getAssets().length === 0) {
-      this.showToast('Asset Library đang trống. Hãy nạp Pack GLB mẫu hoặc Import GLB.', true);
+    const smartGenerate = this.getSmartGenerateConfig();
+    if (!smartGenerate.enabled && this.worldState.getAssets().length === 0) {
+      this.showToast('Asset Library đang trống. Hãy nạp Pack GLB mẫu, Import GLB hoặc bật Smart Generate.', true);
       return null;
     }
 
@@ -1489,6 +1711,7 @@ export class EditorUI {
         worldSummary: this.worldState.getWorldSummary(),
         assetCatalog: this.worldState.getAssetCatalog(),
         seed: params.seed,
+        smartGenerate,
       };
       return await this._runPlanWithOneShotRepair(reqCtx, {
         prompt: params.prompt,
@@ -1542,6 +1765,7 @@ export class EditorUI {
         targetZone,
         assetCatalog: this.worldState.getAssetCatalog(),
         seed: params.seed,
+        smartGenerate: this.getSmartGenerateConfig(),
       });
 
       return this._previewValidatedPlan(plan, {
@@ -1593,6 +1817,7 @@ export class EditorUI {
         seed: params.seed,
         currentPlan,
         refineInstruction: refineText,
+        smartGenerate: this.getSmartGenerateConfig(),
       };
       if (
         this.aiPreview.currentSource === 'mock' &&
@@ -1671,6 +1896,7 @@ export class EditorUI {
       worldState: this.worldState,
       targetMode: mode,
       targetZoneId,
+      smartGenerate: this.getSmartGenerateConfig(),
     });
     if (!finalCheck.ok) {
       this.showValidationErrorsModal('Build Plan không vượt qua kiểm tra cuối', finalCheck.errors);
@@ -1837,14 +2063,59 @@ export class EditorUI {
 
     const statsEl = document.createElement('div');
     statsEl.className = 'ai-plan-stats';
+    const assetCount = expanded.stats.assetObjectCount ?? expanded.stats.objectCount;
+    const procCount = expanded.stats.proceduralCount ?? 0;
+    const procTypesList =
+      Array.isArray(expanded.stats.proceduralTypes) && expanded.stats.proceduralTypes.length > 0
+        ? ` (${expanded.stats.proceduralTypes.join(', ')})`
+        : '';
+    const triSuffix =
+      expanded.stats.totalTriangles > 0
+        ? ` • ~${expanded.stats.totalTriangles.toLocaleString()} tris`
+        : '';
     const bldgSuffix = expanded.stats.buildingCount > 0 ? ` • Buildings: ${expanded.stats.buildingCount}` : '';
     const matSuffix = expanded.stats.materialOpCount > 0 ? ` • Materials: ${expanded.stats.materialOpCount}` : '';
     statsEl.textContent =
-      `Ops: ${expanded.stats.opCount} • Objects: ${expanded.stats.objectCount}${bldgSuffix}${matSuffix}` +
+      `Asset có sẵn: ${assetCount} · Procedural: ${procCount}${procTypesList}${triSuffix}` +
+      ` | Ops: ${expanded.stats.opCount}${bldgSuffix}${matSuffix}` +
       ` • Lights: ${expanded.stats.lightCount} • Spawns: ${expanded.stats.spawnCount}` +
       ` • Seed: ${expanded.seed}`;
 
     card.append(title, summaryEl, statsEl);
+
+    if (expanded.autoGroundNeeded) {
+      const agBanner = document.createElement('div');
+      agBanner.className = 'ai-autoground-banner';
+      agBanner.id = 'ai-autoground-banner';
+      const agText = document.createElement('span');
+      agText.textContent = 'Zone chưa có mặt đất — thêm mặt đất?';
+      const agBtn = document.createElement('button');
+      agBtn.type = 'button';
+      agBtn.id = 'btn-ai-add-autoground';
+      agBtn.className = 'primary';
+      agBtn.textContent = 'Thêm mặt đất';
+      agBtn.addEventListener('click', () => this.addAutoGroundToPreview());
+      agBanner.append(agText, agBtn);
+      card.appendChild(agBanner);
+    }
+
+    if (Array.isArray(expanded.missing) && expanded.missing.length > 0) {
+      const missBox = document.createElement('div');
+      missBox.className = 'ai-missing-box';
+      missBox.id = 'ai-missing-box';
+      const missTitle = document.createElement('strong');
+      missTitle.textContent = `Thiếu gì? (${expanded.missing.length})`;
+      const missUl = document.createElement('ul');
+      for (const m of expanded.missing) {
+        const li = document.createElement('li');
+        const what = typeof m === 'string' ? m : m?.what || 'Asset';
+        const sug = typeof m === 'object' && m?.suggestion ? ` — ${m.suggestion}` : '';
+        li.textContent = `${what}${sug}`;
+        missUl.appendChild(li);
+      }
+      missBox.append(missTitle, missUl);
+      card.appendChild(missBox);
+    }
 
     if (expanded.warnings && expanded.warnings.length > 0) {
       const warnBox = document.createElement('div');
@@ -1908,6 +2179,9 @@ export class EditorUI {
     card.appendChild(refineWrap);
 
     host.appendChild(card);
+    if (this.el.aiBuilderPanel && !this.el.aiBuilderPanel.classList.contains('hidden')) {
+      card.scrollIntoView?.({ block: 'nearest' });
+    }
   }
 
   renderAiHistory() {
@@ -1933,24 +2207,25 @@ export class EditorUI {
       item.className = 'ai-history-item';
       item.dataset.planId = entry.planId;
 
+      const remainingCount = this.worldState
+        .getObjects()
+        .filter((o) => o.metadata?.generatedBy?.planId === entry.planId).length;
+
+      const head = document.createElement('div');
+      head.className = 'ai-history-item-head';
+
       const promptEl = document.createElement('div');
       promptEl.className = 'ai-history-prompt';
       promptEl.textContent = entry.prompt || entry.summary || entry.planId;
 
-      const metaEl = document.createElement('div');
-      metaEl.className = 'ai-history-meta';
-      const remainingCount = this.worldState
-        .getObjects()
-        .filter((o) => o.metadata?.generatedBy?.planId === entry.planId).length;
-      metaEl.textContent =
-        `${entry.planId} • Seed: ${entry.seed} • Mode: ${entry.mode} • Còn: ${remainingCount}/${entry.objectCount} obj`;
-
       const actRow = document.createElement('div');
-      actRow.className = 'ai-btn-row';
+      actRow.className = 'ai-history-actions';
 
       const reuseBtn = document.createElement('button');
       reuseBtn.type = 'button';
-      reuseBtn.textContent = 'Tái sử dụng';
+      reuseBtn.innerHTML = ICONS.refresh;
+      reuseBtn.dataset.tooltip = 'Reuse Prompt & Seed';
+      reuseBtn.setAttribute('aria-label', 'Reuse Prompt & Seed');
       reuseBtn.addEventListener('click', () => {
         if (this.el.aiPromptInput) this.el.aiPromptInput.value = entry.prompt || '';
         this.aiSeed = Number(entry.seed) || this.aiSeed;
@@ -1964,7 +2239,9 @@ export class EditorUI {
       const delPlanBtn = document.createElement('button');
       delPlanBtn.type = 'button';
       delPlanBtn.className = 'danger';
-      delPlanBtn.textContent = 'Xóa mọi Object của lần dựng này';
+      delPlanBtn.innerHTML = ICONS.trash;
+      delPlanBtn.dataset.tooltip = 'Delete Plan Objects';
+      delPlanBtn.setAttribute('aria-label', 'Delete Plan Objects');
       delPlanBtn.disabled = remainingCount === 0;
       delPlanBtn.addEventListener('click', () => {
         const count = this.commandManager.execute(
@@ -1974,7 +2251,13 @@ export class EditorUI {
       });
 
       actRow.append(reuseBtn, delPlanBtn);
-      item.append(promptEl, metaEl, actRow);
+      head.append(promptEl, actRow);
+
+      const metaEl = document.createElement('div');
+      metaEl.className = 'ai-history-meta';
+      metaEl.textContent = `${entry.planId} · ${entry.seed} · ${remainingCount}/${entry.objectCount}`;
+
+      item.append(head, metaEl);
       listEl.appendChild(item);
     }
   }
@@ -2037,58 +2320,58 @@ export class EditorUI {
         : '<span style="color:var(--text-faint);font-size:11px;">Chưa quét vật liệu (bấm Phân tích tự động).</span>';
 
     this.openModal({
-      title: `Asset Catalog: ${asset.name} (${asset.assetId})`,
+      title: `Asset Catalog: ${asset.name}`,
       bodyHtml: `
         <div class="field-row">
-          <label class="field-label">Bounding Box Size [W, H, D] (tự đo từ GLB)</label>
-          <div class="readonly-value">[${asset.size.join(', ')}]</div>
+          <div class="readonly-value">Bounds: [${asset.size.join(', ')}]</div>
         </div>
         <div class="form-grid-2 field-row">
-          <div>
-            <label class="field-label">Role (Vai trò AI)</label>
-            <select id="cat-role">${roleOpts}</select>
+          <div class="input-prefix-wrap" data-tooltip="AI Role">
+            <span class="input-prefix">Role</span>
+            <select id="cat-role" aria-label="Role">${roleOpts}</select>
           </div>
-          <div>
-            <label class="field-label">Style (Phong cách)</label>
-            <input id="cat-style" type="text" value="${this._escape(asset.style || 'standard')}" />
+          <div class="input-prefix-wrap" data-tooltip="Style">
+            <span class="input-prefix">Style</span>
+            <input id="cat-style" type="text" value="${this._escape(asset.style || 'standard')}" placeholder="Style" aria-label="Style" />
           </div>
         </div>
         <div class="form-grid-3 field-row">
-          <div>
-            <label class="field-label">Pivot</label>
-            <select id="cat-pivot">${pivotOpts}</select>
+          <div class="input-prefix-wrap" data-tooltip="Pivot">
+            <span class="input-prefix">Pvt</span>
+            <select id="cat-pivot" aria-label="Pivot">${pivotOpts}</select>
           </div>
-          <div>
-            <label class="field-label">Facing</label>
-            <select id="cat-facing">${facingOpts}</select>
+          <div class="input-prefix-wrap" data-tooltip="Facing">
+            <span class="input-prefix">Face</span>
+            <select id="cat-facing" aria-label="Facing">${facingOpts}</select>
           </div>
-          <div>
-            <label class="field-label">Placement</label>
-            <select id="cat-placement">${placementOpts}</select>
+          <div class="input-prefix-wrap" data-tooltip="Placement">
+            <span class="input-prefix">Plc</span>
+            <select id="cat-placement" aria-label="Placement">${placementOpts}</select>
           </div>
         </div>
         <div class="field-row">
-          <label class="field-label">Tags (phân tách bằng dấu phẩy)</label>
-          <input id="cat-tags" type="text" value="${this._escape((asset.tags || []).join(', '))}" />
+          <div class="input-prefix-wrap" data-tooltip="Comma-separated Tags">
+            <span class="input-prefix">Tags</span>
+            <input id="cat-tags" type="text" value="${this._escape((asset.tags || []).join(', '))}" placeholder="tree, foliage..." aria-label="Tags" />
+          </div>
         </div>
         <div class="form-grid-2 field-row">
-          <div>
-            <label class="field-label">Footprint Radius</label>
-            <input id="cat-radius" type="number" min="0.1" step="0.1" value="${asset.footprintRadius}" />
+          <div class="input-prefix-wrap" data-tooltip="Footprint Radius">
+            <span class="input-prefix">Rad</span>
+            <input id="cat-radius" type="number" min="0.1" step="0.1" value="${asset.footprintRadius}" placeholder="1.0" aria-label="Radius" />
           </div>
-          <div>
-            <label class="field-label">Default Scale</label>
-            <input id="cat-scale" type="number" min="0.05" step="0.05" value="${asset.defaultScale}" />
+          <div class="input-prefix-wrap" data-tooltip="Default Scale">
+            <span class="input-prefix">Scl</span>
+            <input id="cat-scale" type="number" min="0.05" step="0.05" value="${asset.defaultScale}" placeholder="1.0" aria-label="Default Scale" />
           </div>
         </div>
         <div class="field-row">
-          <label class="field-label">Materials trong Asset</label>
           <div id="cat-materials-list">${matsHtml}</div>
         </div>
         <div class="field-row">
-          <label style="display:flex;align-items:center;gap:6px;cursor:pointer;font-size:12px;">
-            <input id="cat-confirmed" type="checkbox"${asset.confirmed ? ' checked' : ''} style="width:auto;" />
-            <span>Đã xác nhận thủ công (AI ưu tiên giữ Role/Style này)</span>
+          <label class="checkbox-row">
+            <input id="cat-confirmed" type="checkbox"${asset.confirmed ? ' checked' : ''} />
+            <span>Confirmed</span>
           </label>
         </div>
       `,
@@ -2458,7 +2741,7 @@ export class EditorUI {
       this._fpsFrames = 0;
       this._fpsLastTime = now;
       if (this.el.statusFpsVal) {
-        this.el.statusFpsVal.textContent = `FPS: ${this._currentFps}`;
+        this.el.statusFpsVal.textContent = `${this._currentFps} fps`;
       }
       if (
         !this.el.bottomDock?.classList.contains('collapsed') &&
@@ -2925,26 +3208,28 @@ export class EditorUI {
     if (!zone) return;
 
     this.openModal({
-      title: `Chỉnh sửa Zone: ${zone.name} (${zone.zoneId})`,
+      title: `Zone: ${zone.name}`,
       bodyHtml: `
         <div class="field-row">
-          <label class="field-label">Tên Zone</label>
-          <input id="modal-zone-name" type="text" value="${this._escape(zone.name)}" />
-        </div>
-        <div class="field-row">
-          <label class="field-label">Bounds Min (X, Y, Z)</label>
-          <div class="form-grid-3">
-            <input id="modal-zmin-x" type="number" value="${zone.bounds.min[0]}" />
-            <input id="modal-zmin-y" type="number" value="${zone.bounds.min[1]}" />
-            <input id="modal-zmin-z" type="number" value="${zone.bounds.min[2]}" />
+          <div class="input-prefix-wrap">
+            <span class="input-prefix">Name</span>
+            <input id="modal-zone-name" type="text" value="${this._escape(zone.name)}" placeholder="Zone Name" />
           </div>
         </div>
         <div class="field-row">
-          <label class="field-label">Bounds Max (X, Y, Z)</label>
-          <div class="form-grid-3">
-            <input id="modal-zmax-x" type="number" value="${zone.bounds.max[0]}" />
-            <input id="modal-zmax-y" type="number" value="${zone.bounds.max[1]}" />
-            <input id="modal-zmax-z" type="number" value="${zone.bounds.max[2]}" />
+          <div class="tf-row-head"><span class="tf-row-title">Bounds Min</span></div>
+          <div class="vec3-grid">
+            <div class="vec3-cell"><span class="axis-tag axis-x">X</span><input id="modal-zmin-x" type="number" value="${zone.bounds.min[0]}" placeholder="0" /></div>
+            <div class="vec3-cell"><span class="axis-tag axis-y">Y</span><input id="modal-zmin-y" type="number" value="${zone.bounds.min[1]}" placeholder="0" /></div>
+            <div class="vec3-cell"><span class="axis-tag axis-z">Z</span><input id="modal-zmin-z" type="number" value="${zone.bounds.min[2]}" placeholder="0" /></div>
+          </div>
+        </div>
+        <div class="field-row">
+          <div class="tf-row-head"><span class="tf-row-title">Bounds Max</span></div>
+          <div class="vec3-grid">
+            <div class="vec3-cell"><span class="axis-tag axis-x">X</span><input id="modal-zmax-x" type="number" value="${zone.bounds.max[0]}" placeholder="0" /></div>
+            <div class="vec3-cell"><span class="axis-tag axis-y">Y</span><input id="modal-zmax-y" type="number" value="${zone.bounds.max[1]}" placeholder="0" /></div>
+            <div class="vec3-cell"><span class="axis-tag axis-z">Z</span><input id="modal-zmax-z" type="number" value="${zone.bounds.max[2]}" placeholder="0" /></div>
           </div>
         </div>
       `,
@@ -3002,29 +3287,31 @@ export class EditorUI {
       title: 'Array Placement',
       bodyHtml: `
         <div class="field-row">
-          <label class="field-label">Asset</label>
-          <select id="modal-arr-asset">${assetOpts}</select>
+          <div class="input-prefix-wrap">
+            <span class="input-prefix">Asset</span>
+            <select id="modal-arr-asset" aria-label="Asset">${assetOpts}</select>
+          </div>
         </div>
         <div class="form-grid-3 field-row">
-          <div>
-            <label class="field-label">Số lượng (N)</label>
-            <input id="modal-arr-count" type="number" min="1" max="1000" value="5" />
+          <div class="input-prefix-wrap">
+            <span class="input-prefix">N</span>
+            <input id="modal-arr-count" type="number" min="1" max="1000" value="5" placeholder="5" />
           </div>
-          <div>
-            <label class="field-label">Khoảng cách X</label>
-            <input id="modal-arr-sx" type="number" step="0.5" value="3" />
+          <div class="input-prefix-wrap">
+            <span class="input-prefix">dX</span>
+            <input id="modal-arr-sx" type="number" step="0.5" value="3" placeholder="3" />
           </div>
-          <div>
-            <label class="field-label">Khoảng cách Z</label>
-            <input id="modal-arr-sz" type="number" step="0.5" value="0" />
+          <div class="input-prefix-wrap">
+            <span class="input-prefix">dZ</span>
+            <input id="modal-arr-sz" type="number" step="0.5" value="0" placeholder="0" />
           </div>
         </div>
         <div class="field-row">
-          <label class="field-label">Vị trí gốc (X, Y, Z)</label>
-          <div class="form-grid-3">
-            <input id="modal-arr-bx" type="number" step="0.5" value="0" />
-            <input id="modal-arr-by" type="number" step="0.5" value="0" />
-            <input id="modal-arr-bz" type="number" step="0.5" value="0" />
+          <div class="tf-row-head"><span class="tf-row-title">Origin</span></div>
+          <div class="vec3-grid">
+            <div class="vec3-cell"><span class="axis-tag axis-x">X</span><input id="modal-arr-bx" type="number" step="0.5" value="0" placeholder="0" /></div>
+            <div class="vec3-cell"><span class="axis-tag axis-y">Y</span><input id="modal-arr-by" type="number" step="0.5" value="0" placeholder="0" /></div>
+            <div class="vec3-cell"><span class="axis-tag axis-z">Z</span><input id="modal-arr-bz" type="number" step="0.5" value="0" placeholder="0" /></div>
           </div>
         </div>
       `,
@@ -3386,7 +3673,11 @@ export class EditorUI {
         obj.name.toLowerCase().includes(query) ||
         obj.objectId.toLowerCase().includes(query);
       const matchType =
-        typeFilter === 'all' || (obj.type || 'object') === typeFilter;
+        typeFilter === 'all'
+          ? true
+          : typeFilter === 'procedural'
+          ? isProceduralObject(obj)
+          : (obj.type || 'object') === typeFilter;
       const matchZone = zoneFilter === 'all' || obj.zoneId === zoneFilter;
       const matchAsset =
         assetFilter === 'all' || obj.assetId === assetFilter;
@@ -3573,17 +3864,19 @@ export class EditorUI {
     const stats = this.viewport.getSceneStats();
     const objCount = this.worldState.getObjects().length;
     const instCount = stats.instancedInstanceCount || 0;
-    const instSuffix = instCount > 0 ? ` | Instanced: ${instCount}` : '';
-    this.el.viewportHud.textContent = `Objects: ${objCount}${instSuffix} | Geos: ${stats.geometries} | Textures: ${stats.textures} | W/E/R: Gizmo`;
+    const instSuffix = instCount > 0 ? ` · ${instCount} inst` : '';
+    if (this.el.viewportHud) {
+      this.el.viewportHud.textContent = `${objCount} obj${instSuffix} · ${stats.geometries} geo · ${stats.textures} tex`;
+    }
     const activeZone = this.worldState.getZone(this.worldState.getActiveZoneId());
     if (this.el.statusZoneName) {
-      this.el.statusZoneName.textContent = `Scene: ${activeZone?.name || 'Zone_001'}`;
+      this.el.statusZoneName.textContent = activeZone?.name || 'Zone_001';
     }
     if (this.el.statusObjectsCount) {
-      this.el.statusObjectsCount.textContent = `Objects: ${objCount}`;
+      this.el.statusObjectsCount.textContent = `${objCount} obj`;
     }
     if (this.el.statusInstancedCount) {
-      this.el.statusInstancedCount.textContent = `Instanced: ${instCount}`;
+      this.el.statusInstancedCount.textContent = `${instCount} inst`;
     }
   }
 
@@ -3591,15 +3884,20 @@ export class EditorUI {
     const isContainer = obj.type === 'group' || obj.type === 'building';
     if (obj.type === 'group' && !obj.prefabRef) return null;
 
-    return this._buildAccordion('phase4-props', 'Material, Collision & Prefab', (accBody) => {
+    return this._buildAccordion('phase4-props', 'Properties', (accBody) => {
       if (obj.type === 'building') {
         const bRow = document.createElement('div');
         bRow.className = 'field-row';
         bRow.innerHTML = `
-          <label class="field-label">Building Metadata</label>
-          <div style="display:flex;gap:6px;">
-            <input id="insp-bldg-floors" type="number" min="1" step="1" value="${Number(obj.metadata?.floors ?? 1)}" style="width:68px;" title="Số tầng" />
-            <input id="insp-bldg-tag" type="text" value="${this._escape(obj.metadata?.tag ?? 'Building')}" placeholder="Tag" style="flex:1;" />
+          <div style="display:flex;gap:4px;">
+            <div class="input-prefix-wrap" style="width:76px;">
+              <span class="input-prefix">Flr</span>
+              <input id="insp-bldg-floors" type="number" min="1" step="1" value="${Number(obj.metadata?.floors ?? 1)}" placeholder="1" />
+            </div>
+            <div class="input-prefix-wrap" style="flex:1;">
+              <span class="input-prefix">Tag</span>
+              <input id="insp-bldg-tag" type="text" value="${this._escape(obj.metadata?.tag ?? 'Building')}" placeholder="Tag" />
+            </div>
           </div>
         `;
         accBody.appendChild(bRow);
@@ -3627,17 +3925,19 @@ export class EditorUI {
         const matRow = document.createElement('div');
         matRow.className = 'field-row';
         const matSelOpts = [
-          `<option value="">Mặc định Asset (null)</option>`,
+          `<option value="">Material: Default</option>`,
           ...mats.map(
             (m) =>
-              `<option value="${this._escape(m.materialId)}"${obj.materialRef === m.materialId ? ' selected' : ''}>${this._escape(m.name)} (${this._escape(m.color)})</option>`
+              `<option value="${this._escape(m.materialId)}"${obj.materialRef === m.materialId ? ' selected' : ''}>${this._escape(m.name)}</option>`
           ),
         ].join('');
         matRow.innerHTML = `
-          <label class="field-label">Material Override</label>
           <div style="display:flex;gap:4px;">
-            <select id="insp-mat-select" style="flex:1;">${matSelOpts}</select>
-            <button id="insp-mat-mgr-btn" type="button">Quản lý</button>
+            <div class="input-prefix-wrap" style="flex:1;">
+              <span class="input-prefix">Mat</span>
+              <select id="insp-mat-select">${matSelOpts}</select>
+            </div>
+            <button id="insp-mat-mgr-btn" class="icon-btn" type="button" data-tooltip="Material Manager">${ICONS.settings}</button>
           </div>
         `;
         accBody.appendChild(matRow);
@@ -3658,12 +3958,14 @@ export class EditorUI {
         const colRow = document.createElement('div');
         colRow.className = 'field-row';
         colRow.innerHTML = `
-          <label class="field-label">Collision</label>
-          <div style="display:flex;gap:6px;align-items:center;">
-            <select id="insp-col-type" style="width:92px;">
-              <option value="box"${col.type === 'box' ? ' selected' : ''}>Box</option>
-              <option value="none"${col.type === 'none' ? ' selected' : ''}>None</option>
-            </select>
+          <div style="display:flex;gap:4px;align-items:center;">
+            <div class="input-prefix-wrap" style="width:116px;">
+              <span class="input-prefix">Col</span>
+              <select id="insp-col-type">
+                <option value="box"${col.type === 'box' ? ' selected' : ''}>Box</option>
+                <option value="none"${col.type === 'none' ? ' selected' : ''}>None</option>
+              </select>
+            </div>
             <span class="readonly-value" style="flex:1;">[${(col.size || [0, 0, 0]).join(', ')}]</span>
           </div>
         `;
@@ -3683,10 +3985,9 @@ export class EditorUI {
         const pfRow = document.createElement('div');
         pfRow.className = 'field-row';
         pfRow.innerHTML = `
-          <label class="field-label">Prefab Link</label>
-          <div style="display:flex;gap:4px;align-items:center;">
-            <span class="readonly-value" style="flex:1;">${this._escape(pf?.name || obj.prefabRef.prefabId)}</span>
-            <button id="insp-edit-prefab" type="button">Edit</button>
+          <div class="readonly-row">
+            <span class="readonly-value">${this._escape(pf?.name || obj.prefabRef.prefabId)}</span>
+            <button id="insp-edit-prefab" class="icon-btn" type="button" data-tooltip="Edit Prefab">${ICONS.edit}</button>
           </div>
         `;
         accBody.appendChild(pfRow);
@@ -3724,96 +4025,126 @@ export class EditorUI {
 
     let fieldsHtml = '';
     if (ref.kind === 'light') {
+      const defaultLightHex = resolveCssVarHex('--warning');
+      const lightColor = /^#[0-9a-fA-F]{6}$/.test(String(entity.color || ''))
+        ? entity.color
+        : defaultLightHex;
       fieldsHtml = `
-        <div class="field-row"><label class="field-label">Kind</label>
-          <select id="we-light-kind">
-            <option value="directional"${entity.kind === 'directional' ? ' selected' : ''}>directional</option>
-            <option value="point"${entity.kind === 'point' ? ' selected' : ''}>point</option>
-            <option value="ambient"${entity.kind === 'ambient' ? ' selected' : ''}>ambient</option>
-          </select>
-        </div>
-        <div class="field-row"><label class="field-label">Color & Intensity</label>
-          <div style="display:flex;gap:6px;">
-            <input id="we-light-color" type="color" value="${this._escape(entity.color || '#fff4d6')}" style="width:48px;padding:2px;" />
-            <input id="we-light-intensity" type="number" min="0" step="0.1" value="${entity.intensity}" style="flex:1;" />
+        <div class="field-row">
+          <div class="input-prefix-wrap">
+            <span class="input-prefix">Kind</span>
+            <select id="we-light-kind">
+              <option value="directional"${entity.kind === 'directional' ? ' selected' : ''}>directional</option>
+              <option value="point"${entity.kind === 'point' ? ' selected' : ''}>point</option>
+              <option value="ambient"${entity.kind === 'ambient' ? ' selected' : ''}>ambient</option>
+            </select>
           </div>
         </div>
-        <div class="field-row"><label class="field-label">Position (X, Y, Z)</label>
+        <div class="field-row">
+          <div style="display:flex;gap:4px;align-items:center;">
+            <input id="we-light-color" type="color" value="${this._escape(lightColor)}" style="width:44px;padding:2px;" data-tooltip="Light Color" />
+            <div class="input-prefix-wrap" style="flex:1;">
+              <span class="input-prefix">Int</span>
+              <input id="we-light-intensity" type="number" min="0" step="0.1" value="${entity.intensity}" placeholder="1.0" />
+            </div>
+          </div>
+        </div>
+        <div class="field-row">
+          <div class="tf-row-head"><span class="tf-row-title">Loc</span></div>
           <div class="vec3-grid">
-            <input id="we-px" type="number" step="0.5" value="${entity.position[0]}" />
-            <input id="we-py" type="number" step="0.5" value="${entity.position[1]}" />
-            <input id="we-pz" type="number" step="0.5" value="${entity.position[2]}" />
+            <div class="vec3-cell"><span class="axis-tag axis-x">X</span><input id="we-px" type="number" step="0.5" value="${entity.position[0]}" placeholder="0.0" /></div>
+            <div class="vec3-cell"><span class="axis-tag axis-y">Y</span><input id="we-py" type="number" step="0.5" value="${entity.position[1]}" placeholder="0.0" /></div>
+            <div class="vec3-cell"><span class="axis-tag axis-z">Z</span><input id="we-pz" type="number" step="0.5" value="${entity.position[2]}" placeholder="0.0" /></div>
           </div>
         </div>
       `;
     } else if (ref.kind === 'spawn') {
       fieldsHtml = `
-        <div class="field-row"><label class="field-label">Tag</label>
-          <input id="we-spawn-tag" type="text" value="${this._escape(entity.tag || 'PlayerStart')}" />
-        </div>
-        <div class="field-row"><label class="field-label">Position (X, Y, Z)</label>
-          <div class="vec3-grid">
-            <input id="we-px" type="number" step="0.5" value="${entity.position[0]}" />
-            <input id="we-py" type="number" step="0.5" value="${entity.position[1]}" />
-            <input id="we-pz" type="number" step="0.5" value="${entity.position[2]}" />
+        <div class="field-row">
+          <div class="input-prefix-wrap">
+            <span class="input-prefix">Tag</span>
+            <input id="we-spawn-tag" type="text" value="${this._escape(entity.tag || 'PlayerStart')}" placeholder="Tag" />
           </div>
         </div>
-        <div class="field-row"><label class="field-label">Rotation (X, Y, Z)</label>
+        <div class="field-row">
+          <div class="tf-row-head"><span class="tf-row-title">Loc</span></div>
           <div class="vec3-grid">
-            <input id="we-rx" type="number" step="5" value="${entity.rotation[0]}" />
-            <input id="we-ry" type="number" step="5" value="${entity.rotation[1]}" />
-            <input id="we-rz" type="number" step="5" value="${entity.rotation[2]}" />
+            <div class="vec3-cell"><span class="axis-tag axis-x">X</span><input id="we-px" type="number" step="0.5" value="${entity.position[0]}" placeholder="0.0" /></div>
+            <div class="vec3-cell"><span class="axis-tag axis-y">Y</span><input id="we-py" type="number" step="0.5" value="${entity.position[1]}" placeholder="0.0" /></div>
+            <div class="vec3-cell"><span class="axis-tag axis-z">Z</span><input id="we-pz" type="number" step="0.5" value="${entity.position[2]}" placeholder="0.0" /></div>
+          </div>
+        </div>
+        <div class="field-row">
+          <div class="tf-row-head"><span class="tf-row-title">Rot</span></div>
+          <div class="vec3-grid">
+            <div class="vec3-cell"><span class="axis-tag axis-x">X</span><input id="we-rx" type="number" step="5" value="${entity.rotation[0]}" placeholder="0.0" /></div>
+            <div class="vec3-cell"><span class="axis-tag axis-y">Y</span><input id="we-ry" type="number" step="5" value="${entity.rotation[1]}" placeholder="0.0" /></div>
+            <div class="vec3-cell"><span class="axis-tag axis-z">Z</span><input id="we-rz" type="number" step="5" value="${entity.rotation[2]}" placeholder="0.0" /></div>
           </div>
         </div>
       `;
     } else if (ref.kind === 'trigger') {
       fieldsHtml = `
-        <div class="field-row"><label class="field-label">Bounds Min (X, Y, Z)</label>
+        <div class="field-row">
+          <div class="tf-row-head"><span class="tf-row-title">Min</span></div>
           <div class="vec3-grid">
-            <input id="we-minx" type="number" step="1" value="${entity.bounds.min[0]}" />
-            <input id="we-miny" type="number" step="1" value="${entity.bounds.min[1]}" />
-            <input id="we-minz" type="number" step="1" value="${entity.bounds.min[2]}" />
+            <div class="vec3-cell"><span class="axis-tag axis-x">X</span><input id="we-minx" type="number" step="1" value="${entity.bounds.min[0]}" placeholder="0" /></div>
+            <div class="vec3-cell"><span class="axis-tag axis-y">Y</span><input id="we-miny" type="number" step="1" value="${entity.bounds.min[1]}" placeholder="0" /></div>
+            <div class="vec3-cell"><span class="axis-tag axis-z">Z</span><input id="we-minz" type="number" step="1" value="${entity.bounds.min[2]}" placeholder="0" /></div>
           </div>
         </div>
-        <div class="field-row"><label class="field-label">Bounds Max (X, Y, Z)</label>
+        <div class="field-row">
+          <div class="tf-row-head"><span class="tf-row-title">Max</span></div>
           <div class="vec3-grid">
-            <input id="we-maxx" type="number" step="1" value="${entity.bounds.max[0]}" />
-            <input id="we-maxy" type="number" step="1" value="${entity.bounds.max[1]}" />
-            <input id="we-maxz" type="number" step="1" value="${entity.bounds.max[2]}" />
+            <div class="vec3-cell"><span class="axis-tag axis-x">X</span><input id="we-maxx" type="number" step="1" value="${entity.bounds.max[0]}" placeholder="0" /></div>
+            <div class="vec3-cell"><span class="axis-tag axis-y">Y</span><input id="we-maxy" type="number" step="1" value="${entity.bounds.max[1]}" placeholder="0" /></div>
+            <div class="vec3-cell"><span class="axis-tag axis-z">Z</span><input id="we-maxz" type="number" step="1" value="${entity.bounds.max[2]}" placeholder="0" /></div>
           </div>
         </div>
-        <div class="field-row"><label class="field-label">onEnter Event</label>
-          <input id="we-onenter" type="text" value="${this._escape(entity.onEnter || '')}" />
+        <div class="field-row">
+          <div class="input-prefix-wrap">
+            <span class="input-prefix">Enter</span>
+            <input id="we-onenter" type="text" value="${this._escape(entity.onEnter || '')}" placeholder="onEnter" />
+          </div>
         </div>
-        <div class="field-row"><label class="field-label">onExit Event</label>
-          <input id="we-onexit" type="text" value="${this._escape(entity.onExit || '')}" />
+        <div class="field-row">
+          <div class="input-prefix-wrap">
+            <span class="input-prefix">Exit</span>
+            <input id="we-onexit" type="text" value="${this._escape(entity.onExit || '')}" placeholder="onExit" />
+          </div>
         </div>
       `;
     } else if (ref.kind === 'terrain') {
       fieldsHtml = `
-        <div class="field-row"><label class="field-label">Dimensions</label>
-          <div class="readonly-value">${entity.width} × ${entity.depth} (${entity.resolution}×${entity.resolution} grid)</div>
+        <div class="field-row">
+          <div class="readonly-value">${entity.width} × ${entity.depth} (${entity.resolution}×${entity.resolution})</div>
         </div>
-        <div class="field-row"><label class="field-label">RLE Segments</label>
-          <div class="readonly-value">${entity.heights.length / 2} compressed runs</div>
+        <div class="field-row">
+          <div class="readonly-value">RLE: ${entity.heights.length / 2} runs</div>
         </div>
       `;
     }
 
     body.innerHTML = `
       <div class="accordion-group">
-        <div class="accordion-header"><span>${ref.kind.toUpperCase()} — ${this._escape(ref.id)}</span></div>
+        <div class="accordion-header"><span>${ref.kind.toUpperCase()}</span></div>
         <div class="accordion-body">
-          <div class="field-row"><label class="field-label">Name</label>
-            <input id="we-name" type="text" value="${this._escape(entity.name)}" />
+          <div class="field-row">
+            <div class="input-prefix-wrap">
+              <span class="input-prefix">Name</span>
+              <input id="we-name" type="text" value="${this._escape(entity.name)}" placeholder="Name" />
+            </div>
           </div>
-          <div class="field-row"><label class="field-label">Zone</label>
-            <select id="we-zone">${zoneOpts}</select>
+          <div class="field-row">
+            <div class="input-prefix-wrap">
+              <span class="input-prefix">Zone</span>
+              <select id="we-zone">${zoneOpts}</select>
+            </div>
           </div>
           ${fieldsHtml}
-          <div style="display:flex;gap:6px;margin-top:10px;">
-            <button id="we-apply-btn" class="primary" type="button" style="flex:1;">Áp dụng</button>
-            <button id="we-del-btn" class="danger" type="button">Xóa</button>
+          <div style="display:flex;gap:4px;margin-top:8px;">
+            <button id="we-apply-btn" class="primary" type="button" style="flex:1;">Apply</button>
+            <button id="we-del-btn" class="icon-btn danger" type="button" data-tooltip="Delete" aria-label="Delete">${ICONS.trash}</button>
           </div>
         </div>
       </div>
@@ -3976,15 +4307,22 @@ export class EditorUI {
             `;
           }).join('');
 
+      const defaultMatHex = resolveCssVarHex('--cyan');
       this.openModal({
-        title: `Material Manager (${mats.length})`,
+        title: `Materials (${mats.length})`,
         bodyHtml: `
-          <div style="display:grid;grid-template-columns:1fr auto 70px 70px auto;gap:6px;align-items:end;margin-bottom:10px;">
-            <div><label class="field-label">Tên</label><input id="mm-name" type="text" placeholder="StoneMat" /></div>
-            <div><label class="field-label">Color</label><input id="mm-color" type="color" value="#3dd6ff" style="width:42px;padding:2px;" /></div>
-            <div><label class="field-label">Rough</label><input id="mm-rough" type="number" min="0" max="1" step="0.05" value="0.5" /></div>
-            <div><label class="field-label">Metal</label><input id="mm-metal" type="number" min="0" max="1" step="0.05" value="0.2" /></div>
-            <button id="mm-create-btn" class="primary" type="button">+ Tạo</button>
+          <div style="display:grid;grid-template-columns:1fr auto 74px 74px auto;gap:5px;align-items:center;margin-bottom:10px;">
+            <input id="mm-name" type="text" placeholder="Material name..." aria-label="Material Name" />
+            <input id="mm-color" type="color" value="${this._escape(defaultMatHex)}" style="width:40px;padding:2px;" data-tooltip="Base Color" aria-label="Color" />
+            <div class="input-prefix-wrap" data-tooltip="Roughness">
+              <span class="input-prefix">R</span>
+              <input id="mm-rough" type="number" min="0" max="1" step="0.05" value="0.5" placeholder="0.5" aria-label="Roughness" />
+            </div>
+            <div class="input-prefix-wrap" data-tooltip="Metalness">
+              <span class="input-prefix">M</span>
+              <input id="mm-metal" type="number" min="0" max="1" step="0.05" value="0.2" placeholder="0.2" aria-label="Metalness" />
+            </div>
+            <button id="mm-create-btn" class="primary" type="button" data-tooltip="Create Material">+ Tạo</button>
           </div>
           <div class="scan-list">${listHtml}</div>
         `,
@@ -4155,18 +4493,27 @@ export class EditorUI {
       .join('');
 
     this.openModal({
-      title: `Chỉnh sửa Prefab "${pf.name}"`,
+      title: `Prefab: "${pf.name}"`,
       bodyHtml: `
-        <div class="field-row"><label class="field-label">Tên Prefab</label>
-          <input id="pf-edit-name" type="text" value="${this._escape(pf.name)}" />
+        <div class="field-row">
+          <div class="input-prefix-wrap">
+            <span class="input-prefix">Name</span>
+            <input id="pf-edit-name" type="text" value="${this._escape(pf.name)}" placeholder="Prefab Name" />
+          </div>
         </div>
-        <div class="field-row"><label class="field-label">Thêm node con vào Prefab (Asset):</label>
-          <div style="display:flex;gap:6px;">
-            <select id="pf-add-asset" style="flex:1;">${assetOpts}</select>
-            <input id="pf-add-x" type="number" step="1" value="2" style="width:60px;" title="Offset X" />
+        <div class="field-row">
+          <div style="display:flex;gap:4px;">
+            <div class="input-prefix-wrap" style="flex:1;">
+              <span class="input-prefix">Child</span>
+              <select id="pf-add-asset" aria-label="Child Asset">${assetOpts}</select>
+            </div>
+            <div class="input-prefix-wrap" style="width:76px;">
+              <span class="input-prefix">dX</span>
+              <input id="pf-add-x" type="number" step="1" value="2" placeholder="2" data-tooltip="Offset X" />
+            </div>
           </div>
           <label class="checkbox-row" style="margin-top:6px;">
-            <input id="pf-do-add-node" type="checkbox" /> <span>Thêm node con này khi lưu</span>
+            <input id="pf-do-add-node" type="checkbox" /> <span>Add child node on save</span>
           </label>
         </div>
       `,

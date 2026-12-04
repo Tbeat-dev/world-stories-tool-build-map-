@@ -4,6 +4,17 @@
  * assetIds, and security rules before preview or execution.
  */
 
+import {
+  GENERATOR_GROUPS,
+  GENERATOR_REGISTRY,
+  MAX_PRIMITIVES_PER_APPLY,
+  MAX_TERRAINS_PER_ZONE,
+  enforceTriangleBudget,
+  isGeneratorTypeAllowed,
+  normalizeSmartGenerateConfig,
+  validateGeneratorOp,
+} from './generators/registry.js';
+
 export const MAX_PLAN_OPS = 40;
 export const MAX_APPLY_OBJECTS = 500;
 export const MAX_AI_OBJECT_NAME_LEN = 60;
@@ -19,6 +30,7 @@ export const SUPPORTED_OPS = new Set([
   'add_light',
   'add_spawn',
   'add_trigger',
+  'generate',
 ]);
 
 export const OBJECT_OPS = new Set(['place', 'scatter', 'line', 'grid', 'ring']);
@@ -118,7 +130,13 @@ function validateRegion(region, label, errors) {
 
 export function validateBuildPlan(
   rawPlan,
-  { worldState = null, assets = null, targetMode = null, targetZoneId = null } = {}
+  {
+    worldState = null,
+    assets = null,
+    targetMode = null,
+    targetZoneId = null,
+    smartGenerate = null,
+  } = {}
 ) {
   const errors = [];
   const warnings = [];
@@ -196,6 +214,9 @@ export function validateBuildPlan(
   const validOps = [];
   const skippedOps = [];
   const unknownAssetIds = [];
+  let terrainGenCount = 0;
+  let primitiveGenCount = 0;
+  const sgConfig = smartGenerate ? normalizeSmartGenerateConfig(smartGenerate) : null;
 
   if (Array.isArray(rawPlan.ops) && rawPlan.ops.length <= MAX_PLAN_OPS) {
     for (let i = 0; i < rawPlan.ops.length; i += 1) {
@@ -477,8 +498,68 @@ export function validateBuildPlan(
           continue;
         }
         validOps.push(op);
+      } else if (op.op === 'generate') {
+        const genType = String(op.generator || op.type || '').trim().toLowerCase();
+        if (sgConfig && !sgConfig.enabled) {
+          skippedOps.push({ index: i, op: 'generate', generator: genType, reason: 'Smart Generate đang tắt' });
+          warnings.push(`${label} (generate:${genType}): Smart Generate đang tắt nên đã bỏ qua.`);
+          continue;
+        }
+        if (!GENERATOR_REGISTRY[genType]) {
+          skippedOps.push({ index: i, op: 'generate', generator: genType, reason: 'Generator không hỗ trợ' });
+          warnings.push(`${label} (generate): bộ sinh "${genType}" không tồn tại nên đã bỏ qua.`);
+          continue;
+        }
+        if (sgConfig && !isGeneratorTypeAllowed(genType, sgConfig)) {
+          const grp = GENERATOR_GROUPS[GENERATOR_REGISTRY[genType].group];
+          skippedOps.push({ index: i, op: 'generate', generator: genType, reason: 'Nhóm generator chưa bật' });
+          warnings.push(
+            `${label} (generate:${genType}): nhóm "${grp?.label || genType}" đang tắt nên đã bỏ qua.`
+          );
+          continue;
+        }
+        if (genType === 'terrain') {
+          if (terrainGenCount >= MAX_TERRAINS_PER_ZONE) {
+            skippedOps.push({ index: i, op: 'generate', generator: genType, reason: 'Vượt tối đa 2 Terrain mỗi Zone' });
+            warnings.push(`${label} (generate:terrain): vượt giới hạn tối đa ${MAX_TERRAINS_PER_ZONE} Terrain mỗi Zone nên đã bỏ qua.`);
+            continue;
+          }
+          terrainGenCount += 1;
+        }
+        if (genType === 'primitive') {
+          if (primitiveGenCount >= MAX_PRIMITIVES_PER_APPLY) {
+            skippedOps.push({ index: i, op: 'generate', generator: genType, reason: 'Vượt tối đa 200 Primitive' });
+            warnings.push(`${label} (generate:primitive): vượt giới hạn ${MAX_PRIMITIVES_PER_APPLY} Primitive mỗi lần Apply nên đã bỏ qua.`);
+            continue;
+          }
+          primitiveGenCount += 1;
+        }
+
+        const checked = validateGeneratorOp(op, op.seed ?? seed);
+        if (!checked.ok) {
+          skippedOps.push({ index: i, op: 'generate', generator: genType, reason: checked.error });
+          warnings.push(`${label} (generate): ${checked.error}`);
+          continue;
+        }
+        if (checked.warnings.length > 0) {
+          warnings.push(...checked.warnings.map((w) => `${label}: ${w}`));
+        }
+        validOps.push({
+          op: 'generate',
+          generator: checked.generatorType,
+          version: checked.version,
+          seed: checked.seed,
+          name: op.name ? sanitizeObjectName(op.name) : undefined,
+          params: checked.params,
+          snapTo: op.snapTo,
+        });
       }
     }
+  }
+
+  const budgetCheck = enforceTriangleBudget(validOps);
+  if (budgetCheck.warnings.length > 0) {
+    warnings.push(...budgetCheck.warnings);
   }
 
   if (validOps.length === 0 && errors.length === 0) {
@@ -488,6 +569,22 @@ export function validateBuildPlan(
         : 'Build Plan bị từ chối: không có op hợp lệ nào.'
     );
   }
+
+  const rawMissing = Array.isArray(rawPlan.missing) ? rawPlan.missing : [];
+  const missing = rawMissing
+    .map((m) => {
+      if (typeof m === 'string' && m.trim()) {
+        return { what: sanitizeObjectName(m, ''), suggestion: '' };
+      }
+      if (m && typeof m === 'object' && m.what) {
+        return {
+          what: sanitizeObjectName(m.what, ''),
+          suggestion: sanitizeObjectName(m.suggestion || '', ''),
+        };
+      }
+      return null;
+    })
+    .filter((m) => m && m.what);
 
   const normalizedPlan = {
     planId: sanitizeObjectName(rawPlan.planId || `plan_${seed}`, `plan_${seed}`),
@@ -503,6 +600,7 @@ export function validateBuildPlan(
       },
     },
     ops: validOps,
+    missing,
     notes: Array.isArray(rawPlan.notes)
       ? rawPlan.notes.map((n) => sanitizeObjectName(n, '')).filter(Boolean)
       : [],
@@ -516,5 +614,6 @@ export function validateBuildPlan(
     validOps,
     skippedOps,
     unknownAssetIds,
+    totalGeneratedTriangles: budgetCheck.totalTriangles,
   };
 }

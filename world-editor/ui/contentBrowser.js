@@ -326,8 +326,8 @@ export class ContentBrowserController {
       btn.className = `cat-btn${this.currentFolder === folderPath ? ' active' : ''}`;
       btn.style.paddingLeft = `${7 + depth * 10}px`;
       const name = folderPath.split('/').pop();
-      btn.innerHTML = `<span>📁 ${this.ui._escape(name)}</span><span class="badge">${count}</span>`;
-      btn.title = folderPath;
+      btn.innerHTML = `<span style="display:inline-flex;align-items:center;gap:5px;min-width:0;">${ICONS.open}<span style="overflow:hidden;text-overflow:ellipsis;">${this.ui._escape(name)}</span></span><span class="badge">${count}</span>`;
+      btn.dataset.tooltip = folderPath;
       btn.addEventListener('click', () => this.navigateToFolder(folderPath));
       this.el.cbFolderTree.appendChild(btn);
     }
@@ -410,8 +410,7 @@ export class ContentBrowserController {
       card.dataset.assetId = asset.assetId;
       card.draggable = true;
       const roleLabel = asset.role || 'prop';
-      const matCount = Array.isArray(asset.materials) ? asset.materials.length : 0;
-      card.title = `${asset.name} (${asset.path})\nRole: ${roleLabel} | Style: ${asset.style || 'standard'} | Pivot: ${asset.pivot || 'bottom_center'} | Facing: ${asset.facing || '+Z'}\nTags: ${(asset.tags || []).join(', ')}\nSize: [${(asset.size || []).join('×')}] • Materials: ${matCount}\n(Double-click hoặc kéo vào Viewport để đặt)`;
+      card.dataset.tooltip = `${asset.name} (${roleLabel} · ${asset.style || 'standard'})`;
       if (asset.assetId === ui.selectedAssetId) {
         card.classList.add('selected');
       }
@@ -433,12 +432,12 @@ export class ContentBrowserController {
 
       const countBadge = document.createElement('span');
       countBadge.className = 'badge asset-count-chip';
-      countBadge.title = 'Số Instance đang dùng';
+      countBadge.dataset.tooltip = 'Instances';
       countBadge.textContent = `${usageCount}`;
 
       const stateBadge = document.createElement('span');
       stateBadge.className = `badge ${loadState} asset-state-chip`;
-      stateBadge.textContent = loadStateLabels[loadState] || 'Chưa nạp';
+      stateBadge.textContent = loadStateLabels[loadState] || 'Unloaded';
 
       const overlayActions = document.createElement('div');
       overlayActions.className = 'asset-card-overlay-actions';
@@ -446,8 +445,9 @@ export class ContentBrowserController {
       const catBtn = document.createElement('button');
       catBtn.type = 'button';
       catBtn.className = 'asset-catalog-btn';
-      catBtn.textContent = '✎';
-      catBtn.title = 'Chỉnh sửa Asset Catalog (tags, footprint, placement)';
+      catBtn.innerHTML = ICONS.edit;
+      catBtn.dataset.tooltip = `Edit ${asset.name}`;
+      catBtn.setAttribute('aria-label', `Edit ${asset.name}`);
       catBtn.addEventListener('click', (e) => {
         e.stopPropagation();
         ui.openAssetCatalogModal(asset.assetId);
@@ -455,8 +455,9 @@ export class ContentBrowserController {
 
       const addBtn = document.createElement('button');
       addBtn.type = 'button';
-      addBtn.textContent = '+';
-      addBtn.title = 'Tạo Instance mới';
+      addBtn.innerHTML = ICONS.plus;
+      addBtn.dataset.tooltip = `Place ${asset.name}`;
+      addBtn.setAttribute('aria-label', `Place ${asset.name}`);
       addBtn.addEventListener('click', (e) => {
         e.stopPropagation();
         ui.selectedAssetId = asset.assetId;
@@ -469,8 +470,9 @@ export class ContentBrowserController {
       const delBtn = document.createElement('button');
       delBtn.type = 'button';
       delBtn.className = 'danger';
-      delBtn.textContent = '×';
-      delBtn.title = 'Gỡ Asset khỏi Library';
+      delBtn.innerHTML = ICONS.close;
+      delBtn.dataset.tooltip = `Remove ${asset.name}`;
+      delBtn.setAttribute('aria-label', `Remove ${asset.name}`);
       delBtn.addEventListener('click', (e) => {
         e.stopPropagation();
         ui.requestRemoveAsset(asset.assetId);

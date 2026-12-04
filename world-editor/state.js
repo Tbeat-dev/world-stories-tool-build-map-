@@ -53,8 +53,26 @@ function parseNumericSuffix(str, prefix) {
   return Number.isFinite(num) && num > 0 ? num : 0;
 }
 
+export const PROCEDURAL_OBJECT_TYPES = [
+  'terrain',
+  'ground',
+  'water',
+  'path',
+  'primitive',
+];
+
+export function isProceduralType(type) {
+  return PROCEDURAL_OBJECT_TYPES.includes(type);
+}
+
+export function isProceduralObject(obj) {
+  return Boolean(obj && (isProceduralType(obj.type) || obj.generator));
+}
+
 function normalizeObjectType(type) {
-  if (type === 'group' || type === 'building') return type;
+  if (type === 'group' || type === 'building' || PROCEDURAL_OBJECT_TYPES.includes(type)) {
+    return type;
+  }
   return 'object';
 }
 
@@ -119,9 +137,11 @@ export function migrateWorldToLatest(worldJson) {
     promptHistory: Array.isArray(cloned.promptHistory)
       ? deepClone(cloned.promptHistory).slice(0, MAX_PROMPT_HISTORY)
       : [],
+    ...(cloned.environment ? { environment: deepClone(cloned.environment) } : {}),
     objects: (cloned.objects || []).map((o) => {
       const objType = normalizeObjectType(o.type);
       const isContainer = objType === 'group' || objType === 'building';
+      const isProc = isProceduralType(objType) || Boolean(o.generator);
       const tf = deepClone(o.transform || createDefaultTransform());
       const defaultColSize = [
         Math.abs(tf.scale[0] || 1),
@@ -132,7 +152,7 @@ export function migrateWorldToLatest(worldJson) {
         objectId: o.objectId,
         type: objType,
         name: o.name,
-        assetId: isContainer ? null : o.assetId,
+        assetId: isContainer || isProc ? null : o.assetId,
         zoneId: o.zoneId || fallbackZoneId,
         parentId: o.parentId ?? null,
         transform: tf,
@@ -145,6 +165,8 @@ export function migrateWorldToLatest(worldJson) {
             }
           : createDefaultCollision(defaultColSize),
         prefabRef: o.prefabRef ? deepClone(o.prefabRef) : null,
+        ...(o.generator ? { generator: deepClone(o.generator) } : {}),
+        ...(Array.isArray(o.edits) && o.edits.length > 0 ? { edits: deepClone(o.edits) } : {}),
         metadata: deepClone(o.metadata || {}),
       };
     }),
@@ -166,6 +188,7 @@ export class WorldState {
     this._prefabs = [];
     this._terrains = [];
     this._promptHistory = [];
+    this._environment = null;
 
     this._selection = [];
     this._activeZoneId = DEFAULT_ZONE.zoneId;
@@ -280,9 +303,13 @@ export class WorldState {
   }
 
   getWorldSummary() {
+    const hasProceduralSurface = this._objects.some(
+      (o) => o.type === 'terrain' || o.type === 'ground' || o.generator?.type === 'terrain' || o.generator?.type === 'ground'
+    );
     return {
       activeZoneId: this.getActiveZoneId(),
-      hasTerrain: this._terrains.length > 0,
+      hasTerrain: this._terrains.length > 0 || hasProceduralSurface,
+      environment: this.getEnvironment(),
       totalObjects: this._objects.length,
       totalLights: this._lights.length,
       totalSpawns: this._spawnPoints.length,
@@ -297,6 +324,15 @@ export class WorldState {
       zones: this._zones.map((z) => {
         const zObjs = this._objects.filter((o) => o.zoneId === z.zoneId);
         const aiCount = zObjs.filter(isAiObject).length;
+        const hasGround =
+          this._terrains.some((t) => t.zoneId === z.zoneId) ||
+          zObjs.some(
+            (o) =>
+              o.type === 'terrain' ||
+              o.type === 'ground' ||
+              o.generator?.type === 'terrain' ||
+              o.generator?.type === 'ground'
+          );
         return {
           zoneId: z.zoneId,
           name: z.name,
@@ -304,9 +340,19 @@ export class WorldState {
           objectCount: zObjs.length,
           aiObjectCount: aiCount,
           userObjectCount: zObjs.length - aiCount,
+          hasGround,
         };
       }),
     };
+  }
+
+  // ---- Environment (Phase 5 Smart Generate) ----
+  getEnvironment() {
+    return this._environment ? deepClone(this._environment) : null;
+  }
+
+  _setEnvironment(env) {
+    this._environment = env ? deepClone(env) : null;
   }
 
   // ---- AI Prompt History (Phase 5) ----
@@ -383,7 +429,11 @@ export class WorldState {
   getInstancesByAsset(assetId) {
     return deepClone(
       this._objects.filter(
-        (o) => o.type !== 'group' && o.type !== 'building' && o.assetId === assetId
+        (o) =>
+          o.type !== 'group' &&
+          o.type !== 'building' &&
+          !isProceduralType(o.type) &&
+          o.assetId === assetId
       )
     );
   }
@@ -391,7 +441,12 @@ export class WorldState {
   getAssetUsageCount(assetId) {
     let count = 0;
     for (const obj of this._objects) {
-      if (obj.type !== 'group' && obj.type !== 'building' && obj.assetId === assetId) {
+      if (
+        obj.type !== 'group' &&
+        obj.type !== 'building' &&
+        !isProceduralType(obj.type) &&
+        obj.assetId === assetId
+      ) {
         count += 1;
       }
     }
@@ -706,14 +761,16 @@ export class WorldState {
         heights: [...tr.heights],
       })),
       promptHistory: deepClone(this._promptHistory),
+      ...(this._environment ? { environment: deepClone(this._environment) } : {}),
       objects: this._objects.map((o) => {
         const objType = normalizeObjectType(o.type);
         const isContainer = objType === 'group' || objType === 'building';
+        const isProc = isProceduralType(objType) || Boolean(o.generator);
         return {
           objectId: o.objectId,
           type: objType,
           name: o.name,
-          assetId: isContainer ? null : o.assetId,
+          assetId: isContainer || isProc ? null : o.assetId,
           zoneId: o.zoneId || this._zones[0]?.zoneId || DEFAULT_ZONE.zoneId,
           parentId: o.parentId ?? null,
           transform: {
@@ -734,6 +791,8 @@ export class WorldState {
                 Math.abs(o.transform.scale[2] || 1),
               ]),
           prefabRef: o.prefabRef ? deepClone(o.prefabRef) : null,
+          ...(o.generator ? { generator: deepClone(o.generator) } : {}),
+          ...(Array.isArray(o.edits) && o.edits.length > 0 ? { edits: deepClone(o.edits) } : {}),
           metadata: deepClone(o.metadata || {}),
         };
       }),
@@ -744,7 +803,11 @@ export class WorldState {
   _insertObject(objData) {
     const normalized = deepClone(objData);
     normalized.type = normalizeObjectType(normalized.type);
-    if (normalized.type === 'group' || normalized.type === 'building') {
+    if (
+      normalized.type === 'group' ||
+      normalized.type === 'building' ||
+      isProceduralType(normalized.type)
+    ) {
       normalized.assetId = null;
     }
     if (!normalized.zoneId) {
@@ -759,6 +822,9 @@ export class WorldState {
       ]);
     }
     if (normalized.prefabRef === undefined) normalized.prefabRef = null;
+    if (Array.isArray(normalized.edits) && normalized.edits.length === 0) {
+      delete normalized.edits;
+    }
     this._objects.push(normalized);
     this._syncCounters();
   }
@@ -797,6 +863,20 @@ export class WorldState {
     }
     if (patch.metadata !== undefined) {
       target.metadata = deepClone(patch.metadata);
+    }
+    if (patch.generator !== undefined) {
+      if (patch.generator) {
+        target.generator = deepClone(patch.generator);
+      } else {
+        delete target.generator;
+      }
+    }
+    if (patch.edits !== undefined) {
+      if (Array.isArray(patch.edits) && patch.edits.length > 0) {
+        target.edits = deepClone(patch.edits);
+      } else {
+        delete target.edits;
+      }
     }
     this._syncCounters();
     return true;
@@ -954,6 +1034,7 @@ export class WorldState {
       this._prefabs = [];
       this._terrains = [];
       this._promptHistory = [];
+      this._environment = null;
       this._selection = [];
       this._activeZoneId = DEFAULT_ZONE.zoneId;
       this._counters = {
@@ -986,6 +1067,7 @@ export class WorldState {
     this._prefabs = deepClone(migrated.prefabs || []);
     this._terrains = deepClone(migrated.terrains || []);
     this._promptHistory = deepClone(migrated.promptHistory || []);
+    this._environment = migrated.environment ? deepClone(migrated.environment) : null;
     this._objects = deepClone(migrated.objects || []);
 
     const fallbackZoneId = this._zones[0].zoneId;

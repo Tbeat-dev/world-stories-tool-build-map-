@@ -7,11 +7,13 @@
 
 import {
   CreateObjectCommand,
+  CreateProceduralObjectCommand,
   DuplicateObjectCommand,
   SnapToTerrainCommand,
   UpdateObjectCommand,
   UpdateObjectsBatchCommand,
 } from '../commands.js';
+import { zoneHasGroundOrTerrain } from '../ai/generators/heightQuery.js';
 import { validateWorld } from '../validation.js';
 
 export class MenuBarController {
@@ -656,6 +658,21 @@ export class MenuBarController {
     if (items.length > 0) items.push({ sep: true });
 
     items.push(
+      {
+        label: '+ Ground (Mặt đất)',
+        action: () =>
+          this.ui.commandManager.execute(
+            new CreateProceduralObjectCommand({ generatorType: 'ground' })
+          ),
+      },
+      {
+        label: '+ Terrain (Procedural)',
+        action: () =>
+          this.ui.commandManager.execute(
+            new CreateProceduralObjectCommand({ generatorType: 'terrain' })
+          ),
+      },
+      { sep: true },
       { label: '+ Building Container', action: () => this.ui.createPhase4Entity('building') },
       { label: '+ Array Placement...', action: () => this.ui.openArrayPlacementModal() },
       { sep: true },
@@ -733,10 +750,18 @@ export class MenuBarController {
       return;
     }
 
-    const hasTerrain = ws.getTerrains().length > 0;
-    if (hasTerrain) {
+    const hasSurface =
+      ws.getTerrains().length > 0 ||
+      zoneHasGroundOrTerrain(
+        {
+          objects: ws.getObjects(),
+          terrains: ws.getTerrains(),
+        },
+        ws.getActiveZoneId()
+      );
+    if (hasSurface) {
       this.ui.commandManager.execute(new SnapToTerrainCommand({ objectIds: sel }));
-      this.ui.showToast(`Đã đặt ${sel.length} Object lên mặt Terrain.`);
+      this.ui.showToast(`Đã đặt ${sel.length} Object lên mặt Terrain/Ground.`);
       return;
     }
 

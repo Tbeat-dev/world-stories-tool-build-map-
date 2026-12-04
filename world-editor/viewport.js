@@ -19,7 +19,14 @@ import {
   UpdateObjectsBatchCommand,
   decodeHeightmapRLE,
 } from './commands.js';
+import {
+  buildGeneratorObject3DCached,
+  clearGeneratorCache,
+  getGeneratorCacheKey,
+} from './ai/generators/registry.js';
+import { getHeightAt } from './ai/generators/heightQuery.js';
 import { resolveRelativePath } from './folderImport.js';
+import { isProceduralType } from './state.js';
 import { getAssetBundleFromIDB } from './storage.js';
 
 const INSTANCING_THRESHOLD = 50;
@@ -964,15 +971,86 @@ export class Viewport {
     this._needsRender = true;
   }
 
+  _computeTerrainHash() {
+    const objs = this.worldState.getObjects ? this.worldState.getObjects() : [];
+    const terrains = objs
+      .filter((o) => o && o.visible !== false && (o.type === 'terrain' || o.type === 'ground'))
+      .map((o) => ({
+        id: o.objectId,
+        type: o.type,
+        pos: o.transform?.position,
+        gen: o.generator,
+        edits: o.edits || [],
+      }));
+    const legacy = this.worldState.getTerrains ? this.worldState.getTerrains() : [];
+    if (terrains.length === 0 && legacy.length === 0) return 'none';
+    return getGeneratorCacheKey({ type: '_terrainHash', params: { terrains, legacyCount: legacy.length } });
+  }
+
+  _syncEnvironment() {
+    const env = this.worldState.getEnvironment ? this.worldState.getEnvironment() : null;
+    const isUnlit = this._shadingMode === 'unlit';
+
+    if (!env) {
+      this.scene.background = new THREE.Color(0x0b1936);
+      this.scene.fog = new THREE.FogExp2(0x0b1936, 0.019);
+      if (this._ambientLight) {
+        this._ambientLight.color.set(0xdbeafe);
+        this._ambientLight.intensity = isUnlit ? 2.15 : 0.75;
+      }
+      if (this._hemiLight) {
+        this._hemiLight.color.set(0x93c5fd);
+        this._hemiLight.groundColor.set(0x1e293b);
+        this._hemiLight.intensity = isUnlit ? 0.95 : 0.72;
+      }
+      if (this._dirLight) {
+        this._dirLight.color.set(0xfff7ed);
+        this._dirLight.intensity = isUnlit ? 0 : 1.45;
+        this._dirLight.position.set(16, 28, 18);
+      }
+      if (this._rimLight) {
+        this._rimLight.intensity = isUnlit ? 0 : 0.45;
+      }
+      return;
+    }
+
+    const skyCol = env.skyColor || '#87b8de';
+    this.scene.background = new THREE.Color(skyCol);
+    const fogDensity = Number(env.fog?.density ?? 0);
+    if (fogDensity > 0) {
+      this.scene.fog = new THREE.FogExp2(env.fog?.color || skyCol, fogDensity);
+    } else {
+      this.scene.fog = null;
+    }
+    if (this._ambientLight) {
+      this._ambientLight.color.set(env.ambientColor || '#dbeafe');
+      this._ambientLight.intensity = isUnlit ? 2.15 : Number(env.ambient ?? 0.75);
+    }
+    if (this._hemiLight) {
+      this._hemiLight.color.set(skyCol);
+      this._hemiLight.intensity = isUnlit ? 0.95 : Math.max(0.2, Number(env.ambient ?? 0.75) * 0.75);
+    }
+    if (this._dirLight) {
+      this._dirLight.color.set(env.sunColor || '#fff6e0');
+      this._dirLight.intensity = isUnlit ? 0 : Number(env.sunIntensity ?? 2.0);
+      if (Array.isArray(env.sunDirection) && env.sunDirection.length === 3) {
+        this._dirLight.position.set(
+          Number(env.sunDirection[0]) || 24,
+          Number(env.sunDirection[1]) || 38,
+          Number(env.sunDirection[2]) || 18
+        );
+      }
+    }
+    if (this._rimLight) {
+      this._rimLight.intensity = isUnlit ? 0 : 0.25;
+    }
+  }
+
   setShadingMode(mode) {
     this._shadingMode = ['lit', 'unlit', 'wireframe'].includes(mode) ? mode : 'lit';
     const isWire = this._shadingMode === 'wireframe';
-    const isUnlit = this._shadingMode === 'unlit';
 
-    if (this._ambientLight) this._ambientLight.intensity = isUnlit ? 2.15 : 0.75;
-    if (this._hemiLight) this._hemiLight.intensity = isUnlit ? 0.95 : 0.72;
-    if (this._dirLight) this._dirLight.intensity = isUnlit ? 0 : 1.45;
-    if (this._rimLight) this._rimLight.intensity = isUnlit ? 0 : 0.45;
+    this._syncEnvironment();
 
     for (const group of this.object3DMap.values()) {
       const modelRoot = group.userData?.modelRoot;
@@ -1010,6 +1088,18 @@ export class Viewport {
     this.raycaster.setFromCamera(ndc, this.camera);
 
     const terrainMeshes = Array.from(this.terrainMeshMap.values());
+    for (const grp of this.object3DMap.values()) {
+      if (
+        grp.visible &&
+        grp.userData?.isProcedural &&
+        (grp.userData.entityType === 'terrain' || grp.userData.entityType === 'ground') &&
+        grp.userData.modelRoot
+      ) {
+        grp.userData.modelRoot.traverse((node) => {
+          if (node.isMesh) terrainMeshes.push(node);
+        });
+      }
+    }
     let pt = null;
     if (terrainMeshes.length > 0) {
       const hits = this.raycaster.intersectObjects(terrainMeshes, false);
@@ -1146,6 +1236,66 @@ export class Viewport {
       this.aiPreviewRoot.add(zoneHelper);
     }
 
+    // Procedural ghost meshes (ground, terrain, water, path, primitive)
+    const previewQuerySource = {
+      objects: [
+        ...(this.worldState?.getObjects ? this.worldState.getObjects() : []),
+        ...(expandedPlan.proceduralObjects || []),
+      ],
+      terrains: this.worldState?.getTerrains ? this.worldState.getTerrains() : [],
+    };
+    const previewTerrainHash = getGeneratorCacheKey({
+      type: '_previewTerrain',
+      params: { count: (expandedPlan.proceduralObjects || []).length, seed: expandedPlan.seed },
+    });
+
+    for (const proc of expandedPlan.proceduralObjects || []) {
+      if (!proc || !proc.generator) continue;
+      try {
+        const procGroup = buildGeneratorObject3DCached(proc.generator, proc.edits || [], {
+          terrainHash: previewTerrainHash,
+          getHeightAt: (x, z) => getHeightAt(x, z, previewQuerySource, null),
+        });
+        procGroup.traverse((node) => {
+          if (!node.isMesh) return;
+          node.castShadow = false;
+          node.receiveShadow = false;
+          if (node.material) {
+            const mats = Array.isArray(node.material) ? node.material : [node.material];
+            for (const m of mats) {
+              m.transparent = true;
+              m.opacity = proc.type === 'water' ? 0.45 : proc.type === 'primitive' ? 0.55 : 0.62;
+              if (m.color && proc.type !== 'water') {
+                m.emissive?.setHex(0x0ea5e9);
+                m.emissiveIntensity = 0.16;
+              }
+              m.needsUpdate = true;
+            }
+          }
+        });
+        if (Array.isArray(proc.position)) {
+          procGroup.position.set(...proc.position);
+        }
+        if (Array.isArray(proc.rotation)) {
+          procGroup.rotation.set(
+            THREE.MathUtils.degToRad(proc.rotation[0] || 0),
+            THREE.MathUtils.degToRad(proc.rotation[1] || 0),
+            THREE.MathUtils.degToRad(proc.rotation[2] || 0),
+            'XYZ'
+          );
+        }
+        if (Array.isArray(proc.scale)) {
+          procGroup.scale.set(...proc.scale);
+        }
+        procGroup.userData.isAiPreview = true;
+        procGroup.userData.isProceduralPreview = true;
+        procGroup.userData.generatorType = proc.type;
+        this.aiPreviewRoot.add(procGroup);
+      } catch {
+        // Ignore single malformed preview generator
+      }
+    }
+
     // Translucent ghost meshes (uses cached GLTF geometry if loaded, else box silhouette)
     const uniqueAssetsToLoad = new Set();
     for (const item of expandedPlan.objects || []) {
@@ -1226,10 +1376,14 @@ export class Viewport {
 
   getAiPreviewStats() {
     let previewObjectCount = 0;
+    let previewProceduralCount = 0;
     let hasZoneBox = false;
     for (const ch of this.aiPreviewRoot.children) {
       if (ch.userData?.isAiZoneBox || ch.type === 'Box3Helper' || ch instanceof THREE.Box3Helper) {
         hasZoneBox = true;
+      } else if (ch.userData?.isProceduralPreview) {
+        previewObjectCount += 1;
+        previewProceduralCount += 1;
       } else if (ch.userData?.assetId) {
         previewObjectCount += 1;
       }
@@ -1237,6 +1391,7 @@ export class Viewport {
     return {
       active: Boolean(this._activeAiPreview),
       previewObjectCount,
+      previewProceduralCount,
       hasZoneBox,
       totalChildren: this.aiPreviewRoot.children.length,
     };
@@ -2653,7 +2808,33 @@ export class Viewport {
     }
   }
 
+  _attachProceduralToWrapper(wrapper, obj, terrainHash) {
+    const procGroup = buildGeneratorObject3DCached(obj.generator, obj.edits || [], {
+      terrainHash,
+      getHeightAt: (x, z) => getHeightAt(x, z, this.worldState, obj.zoneId),
+    });
+    const isWire = this._shadingMode === 'wireframe';
+    procGroup.traverse((node) => {
+      node.userData.objectId = wrapper.userData.objectId;
+      node.userData.isProcedural = true;
+      if (node.isMesh) {
+        node.castShadow = !this.isSoftwareGl && obj.type === 'primitive';
+        node.receiveShadow = true;
+        if (node.material) {
+          const mats = Array.isArray(node.material) ? node.material : [node.material];
+          for (const mat of mats) {
+            if (mat && 'wireframe' in mat) mat.wireframe = isWire;
+          }
+        }
+      }
+    });
+    wrapper.userData.modelRoot = procGroup;
+    wrapper.userData.isProcedural = true;
+    wrapper.add(procGroup);
+  }
+
   syncFromWorldState() {
+    this._syncEnvironment();
     this.syncZones();
     this.syncLights();
     this.syncSpawnPoints();
@@ -2663,13 +2844,26 @@ export class Viewport {
     const assets = this.worldState.getAssets();
     const assetMap = new Map(assets.map((a) => [a.assetId, a]));
     const objectMap = new Map(objects.map((o) => [o.objectId, o]));
+    const terrainHash = this._computeTerrainHash();
 
     for (const [objectId, group] of this.object3DMap.entries()) {
       const obj = objectMap.get(objectId);
       const isContainer = obj && (obj.type === 'group' || obj.type === 'building');
-      const expectedAssetId = obj && !isContainer ? obj.assetId : null;
+      const isProc = Boolean(obj && (isProceduralType(obj.type) || obj.generator));
+      const expectedAssetId = obj && !isContainer && !isProc ? obj.assetId : null;
       const currentBound = group.userData.boundAssetId ?? null;
-      if (!obj || expectedAssetId !== currentBound || obj.type !== group.userData.entityType) {
+      const nextProcHash = isProc
+        ? getGeneratorCacheKey(obj.generator, obj.edits || [], obj.type === 'path' ? terrainHash : '')
+        : null;
+      const procChanged = isProc && group.userData._procHash !== nextProcHash;
+
+      if (
+        !obj ||
+        expectedAssetId !== currentBound ||
+        obj.type !== group.userData.entityType ||
+        Boolean(group.userData.isProcedural) !== isProc ||
+        procChanged
+      ) {
         if (this._attachedObjectId === objectId) {
           this.transformControls.detach();
           this._attachedObjectId = null;
@@ -2681,7 +2875,11 @@ export class Viewport {
           }
         }
         if (group.userData.modelRoot) {
-          disposeInstanceOwnedResources(group.userData.modelRoot);
+          if (group.userData.isProcedural) {
+            disposeObjectResources(group.userData.modelRoot);
+          } else {
+            disposeInstanceOwnedResources(group.userData.modelRoot);
+          }
         }
         this.object3DMap.delete(objectId);
       }
@@ -2690,15 +2888,24 @@ export class Viewport {
     for (const obj of objects) {
       if (!this.object3DMap.has(obj.objectId)) {
         const isContainer = obj.type === 'group' || obj.type === 'building';
+        const isProc = isProceduralType(obj.type) || Boolean(obj.generator);
         const wrapper = new THREE.Group();
         wrapper.name = obj.name;
         wrapper.userData.objectId = obj.objectId;
         wrapper.userData.entityType = obj.type || 'object';
-        wrapper.userData.assetId = isContainer ? null : obj.assetId;
+        wrapper.userData.isProcedural = isProc;
+        wrapper.userData.assetId = isContainer || isProc ? null : obj.assetId;
         wrapper.userData.boundAssetId = wrapper.userData.assetId;
         this.object3DMap.set(obj.objectId, wrapper);
 
-        if (!isContainer) {
+        if (isProc && obj.generator) {
+          wrapper.userData._procHash = getGeneratorCacheKey(
+            obj.generator,
+            obj.edits || [],
+            obj.type === 'path' ? terrainHash : ''
+          );
+          this._attachProceduralToWrapper(wrapper, obj, terrainHash);
+        } else if (!isContainer) {
           const asset = assetMap.get(obj.assetId);
           if (asset) {
             this._attachModelToWrapper(wrapper, asset);
@@ -2711,11 +2918,13 @@ export class Viewport {
       const group = this.object3DMap.get(obj.objectId);
       if (!group) continue;
       const isContainer = obj.type === 'group' || obj.type === 'building';
+      const isProc = isProceduralType(obj.type) || Boolean(obj.generator);
 
       group.name = obj.name;
       group.userData.objectId = obj.objectId;
       group.userData.entityType = obj.type || 'object';
-      group.userData.assetId = isContainer ? null : obj.assetId;
+      group.userData.isProcedural = isProc;
+      group.userData.assetId = isContainer || isProc ? null : obj.assetId;
 
       const desiredParent =
         obj.parentId && this.object3DMap.has(obj.parentId)
@@ -2736,14 +2945,14 @@ export class Viewport {
       group.scale.set(...obj.transform.scale);
       group.visible = Boolean(obj.visible);
 
-      if (!isContainer) {
+      if (!isContainer && !isProc) {
         this._applyObjectMaterialOverride(group, obj);
       }
     }
 
     const usedAssetIds = new Set(
       objects
-        .filter((o) => o.type !== 'group' && o.type !== 'building' && o.assetId)
+        .filter((o) => o.type !== 'group' && o.type !== 'building' && !isProceduralType(o.type) && o.assetId)
         .map((o) => o.assetId)
     );
     if (this._activeAiPreview) {
@@ -2895,6 +3104,7 @@ export class Viewport {
 
     this.clearAiPreview();
     this.clearDropGhost();
+    clearGeneratorCache();
     for (const [, cached] of this.assetTemplateCache.entries()) {
       if (cached.template) disposeObjectResources(cached.template);
     }

@@ -34,6 +34,7 @@ export function canonicalizeWorld(worldData) {
     prefabs: worldData.prefabs || [],
     terrains: worldData.terrains || [],
     promptHistory: worldData.promptHistory || [],
+    ...(worldData.environment ? { environment: worldData.environment } : {}),
     objects: worldData.objects || [],
   };
   return JSON.stringify(canonicalSortValue(clean));

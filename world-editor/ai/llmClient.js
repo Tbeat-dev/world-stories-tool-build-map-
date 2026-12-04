@@ -27,6 +27,10 @@ import {
   isAllowedFreeModel,
   readFreeQuotaUsage,
 } from './modelPolicy.js';
+import {
+  buildGeneratorCatalogForLLM,
+  normalizeSmartGenerateConfig,
+} from './generators/registry.js';
 
 export {
   ALLOWED_FREE_MODELS,
@@ -64,6 +68,8 @@ QUY TẮC BẮT BUỘC:
    - "add_light": { "op": "add_light", "kind": "directional"|"point"|"ambient", "color": "#fff7ed", "intensity": 1.0, "position": [x,y,z] }
    - "add_spawn": { "op": "add_spawn", "position": [x,y,z], "rotation": [0,0,0], "tag": "player" }
    - "add_trigger": { "op": "add_trigger", "bounds": { "min": [x,y,z], "max": [x,y,z] }, "onEnter": "...", "onExit": "..." }
+   - "generate" (CHỈ dùng khi Smart Generate được bật trong ngữ cảnh): { "op": "generate", "generator": "ground|terrain|water|path|primitive|environment", "params": {...} }
+6. Nếu người dùng yêu cầu loại đối tượng không có trong Asset Catalog và cũng không có bộ sinh phù hợp đang bật, liệt kê vào mảng "missing": [{"what":"...", "suggestion":"..."}]. Luôn ưu tiên Asset trong Asset Catalog trước bộ sinh Smart Generate.
 
 CẤU TRÚC JSON TRẢ VỀ:
 {
@@ -71,7 +77,8 @@ CẤU TRÚC JSON TRẢ VỀ:
   "summary": "Mô tả ngắn bằng tiếng Việt",
   "seed": 12345,
   "target": { "mode": "new_zone"|"add_to_zone"|"replace_zone", "zoneName": "Ten_Zone", "bounds": { "min": [-40,0,-40], "max": [40,30,40] } },
-  "ops": [ ... ]
+  "ops": [ ... ],
+  "missing": []
 }`;
 
 export const REPAIR_SYSTEM_PROMPT = `Bạn là trình sửa lỗi JSON Build Plan cho T-BEAT STUDIO.
@@ -477,6 +484,7 @@ export function buildMockPlan({
   seed = 12345,
   currentPlan = null,
   refineInstruction = '',
+  smartGenerate = null,
 } = {}) {
   const catalog = Array.isArray(assetCatalog) ? assetCatalog : [];
   if (catalog.length === 0) {
@@ -540,11 +548,173 @@ export function buildMockPlan({
   }
 
   const ops = [];
-  const hasPath = /đường|path|trail|lối/i.test(lower);
+  const missing = [];
+  const hasPathWord = /đường|path|trail|lối/i.test(lower);
   const wantsModular = /modular|lắp ghép|ghép khối/i.test(lower);
   const wantsVillage = /làng|village|nhà|house|cắm trại|camp|building/i.test(lower);
+  const wantsHill = /đồi|núi|địa hình|thung lũng|terrain|hill|mountain|valley|dốc/i.test(lower);
+  const wantsWater = /hồ|biển|sông|suối|đầm|nước|lake|sea|river|swamp|water/i.test(lower);
+  const wantsBridgeOrTower = /cầu|tháp|tượng|bridge|tower|statue/i.test(lower);
+
+  const sg = smartGenerate ? normalizeSmartGenerateConfig(smartGenerate) : null;
+  if (sg && sg.enabled) {
+    if (sg.groups.terrain_ground) {
+      if (wantsHill) {
+        const flatAreas = [];
+        if (wantsVillage) {
+          flatAreas.push({ type: 'circle', center: [cx, cz], radius: 14, height: 4.5, blend: 6 });
+        }
+        if (wantsWater && sg.groups.water) {
+          flatAreas.push({
+            type: 'circle',
+            center: [cx - spanX * 0.24, cz + spanZ * 0.22],
+            radius: 13,
+            height: 0.4,
+            blend: 5,
+          });
+        }
+        const palette = /sa mạc|cát|desert|sand/i.test(lower)
+          ? 'desert'
+          : /tuyết|băng|snow/i.test(lower)
+          ? 'snow'
+          : /núi đá|đá|rocky/i.test(lower)
+          ? 'rocky'
+          : /núi lửa|volcanic|dung nham/i.test(lower)
+          ? 'volcanic'
+          : 'meadow';
+        ops.push({
+          op: 'generate',
+          generator: 'terrain',
+          params: {
+            size: [Math.round(bounds.max[0] - bounds.min[0]), Math.round(bounds.max[2] - bounds.min[2])],
+            center: [cx, cz],
+            resolution: 65,
+            maxHeight: 16,
+            palette,
+            flatAreas,
+            waterLevel: wantsWater && sg.groups.water ? 1.8 : null,
+          },
+        });
+      } else {
+        const preset = /cát|sa mạc|sand|desert/i.test(lower)
+          ? 'sand'
+          : /tuyết|snow/i.test(lower)
+          ? 'snow'
+          : /đá|stone/i.test(lower)
+          ? 'stone'
+          : /nhựa|đô thị|asphalt|city/i.test(lower)
+          ? 'asphalt'
+          : /bùn|đầm|mud/i.test(lower)
+          ? 'mud'
+          : 'grass';
+        ops.push({
+          op: 'generate',
+          generator: 'ground',
+          params: {
+            size: [Math.round(bounds.max[0] - bounds.min[0]), Math.round(bounds.max[2] - bounds.min[2])],
+            center: [cx, cz],
+            preset,
+            tile: 4,
+            edgeFade: 4,
+          },
+        });
+      }
+    }
+
+    if (sg.groups.environment) {
+      const timeOfDay = /hoàng hôn|chiều|dusk|sunset/i.test(lower)
+        ? 'dusk'
+        : /đêm|tối|night/i.test(lower)
+        ? 'night'
+        : /bình minh|sáng sớm|dawn/i.test(lower)
+        ? 'dawn'
+        : /u ám|mây|sương|overcast|fog/i.test(lower)
+        ? 'overcast'
+        : 'day';
+      ops.push({
+        op: 'generate',
+        generator: 'environment',
+        params: { timeOfDay },
+      });
+    }
+
+    if (sg.groups.water && wantsWater) {
+      const waterPreset = /biển|sea|ocean/i.test(lower)
+        ? 'sea'
+        : /đầm|swamp/i.test(lower)
+        ? 'swamp'
+        : 'lake';
+      ops.push({
+        op: 'generate',
+        generator: 'water',
+        params: {
+          level: wantsHill ? 1.8 : 0.25,
+          size: [Math.round(spanX * 0.42), Math.round(spanZ * 0.4)],
+          center: [cx - spanX * 0.24, cz + spanZ * 0.22],
+          preset: waterPreset,
+          opacity: 0.72,
+        },
+      });
+    } else if (wantsWater && !sg.groups.water) {
+      missing.push({
+        what: 'Mặt nước (Hồ / Biển)',
+        suggestion: 'Bật nhóm "Nước" trong Smart Generate hoặc import asset nước.',
+      });
+    }
+
+    if (sg.groups.path && hasPathWord) {
+      ops.push({
+        op: 'generate',
+        generator: 'path',
+        params: {
+          points: [
+            [cx - spanX * 0.42, cz - spanZ * 0.35],
+            [cx - spanX * 0.08, cz - spanZ * 0.08],
+            [cx + spanX * 0.14, cz - spanZ * 0.02],
+            [cx + spanX * 0.42, cz - spanZ * 0.18],
+          ],
+          width: 3.5,
+          preset: /đá|stone|cobble/i.test(lower) ? 'cobble' : 'dirt',
+          conform: true,
+          carveDepth: 0.25,
+          edgeNoise: 0.2,
+        },
+      });
+    }
+
+    if (wantsBridgeOrTower) {
+      if (sg.groups.primitive) {
+        ops.push({
+          op: 'generate',
+          generator: 'primitive',
+          name: 'Generated_Tower',
+          params: {
+            shape: 'cylinder',
+            size: [3, 8, 3],
+            position: [cx - 8, 0, cz + 8],
+            materialPreset: 'stone',
+          },
+        });
+        missing.push({
+          what: 'Asset tháp/cầu chi tiết',
+          suggestion: 'Đã tạm dựng bằng khối cơ bản; hãy import model GLB chuyên dụng để thay thế.',
+        });
+      } else {
+        missing.push({
+          what: 'Asset cầu hoặc tháp',
+          suggestion: 'Bật "Khối cơ bản" trong Smart Generate hoặc import thêm GLB.',
+        });
+      }
+    }
+  } else if (wantsVillage && !house) {
+    missing.push({
+      what: 'Asset nhà (House)',
+      suggestion: 'Import model nhà GLB hoặc bật Khối cơ bản trong Smart Generate.',
+    });
+  }
+
   const avoid =
-    hasPath || wantsVillage || wantsModular
+    hasPathWord || wantsVillage || wantsModular
       ? [{ type: 'rect', center: [cx, cz], size: [7, spanZ * 0.9] }]
       : [];
 
@@ -698,6 +868,7 @@ export function buildMockPlan({
       },
     },
     ops,
+    missing,
   };
 }
 
@@ -710,7 +881,12 @@ function buildPlanUserText({
   seed,
   currentPlan,
   refineInstruction,
+  smartGenerate = null,
 }) {
+  const sgCatalogText =
+    smartGenerate && smartGenerate.enabled
+      ? buildGeneratorCatalogForLLM(smartGenerate)
+      : '';
   const payload = {
     requestType: currentPlan && refineInstruction ? 'refine_plan' : 'generate_plan',
     prompt: String(prompt || '').trim(),
@@ -718,6 +894,7 @@ function buildPlanUserText({
     seed: Number(seed) || 12345,
     targetZone: targetZone || null,
     worldSummary: worldSummary || {},
+    smartGenerateEnabled: Boolean(smartGenerate?.enabled),
     assetCatalog: Array.isArray(assetCatalog) ? assetCatalog : [],
   };
   if (currentPlan && refineInstruction) {
@@ -726,6 +903,7 @@ function buildPlanUserText({
   }
   return (
     'Hãy lập JSON Build Plan hợp lệ theo dữ liệu sau (chỉ dùng assetId trong assetCatalog):\n\n' +
+    (sgCatalogText ? `${sgCatalogText}\n\n` : '') +
     JSON.stringify(payload, null, 2)
   );
 }
@@ -1546,6 +1724,7 @@ export class AIWorldBuilderClient {
         seed: ctx.seed,
         currentPlan: ctx.currentPlan,
         refineInstruction: ctx.refineInstruction,
+        smartGenerate: ctx.smartGenerate || null,
       });
       const raw = JSON.stringify(plan);
       return {
@@ -1604,6 +1783,7 @@ export class AIWorldBuilderClient {
         seed: ctx.seed,
         currentPlan: null,
         refineInstruction: '',
+        smartGenerate: ctx.smartGenerate || null,
       });
       return {
         plan,

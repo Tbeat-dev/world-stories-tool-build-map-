@@ -4,6 +4,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI } from '@google/genai';
 import { SYSTEM_PROMPT, parsePlanResponse } from './world-editor/ai/llmClient.js';
+import { buildGeneratorCatalogForLLM } from './world-editor/ai/generators/registry.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -20,6 +21,7 @@ function buildUserContent({
   seed,
   currentPlan,
   refineInstruction,
+  smartGenerate,
 }: {
   prompt: string;
   mode: string;
@@ -29,7 +31,12 @@ function buildUserContent({
   seed: number;
   currentPlan: unknown;
   refineInstruction: string | null;
+  smartGenerate?: { enabled?: boolean; groups?: Record<string, boolean> } | null;
 }): string {
+  const sgCatalogText =
+    smartGenerate && smartGenerate.enabled
+      ? buildGeneratorCatalogForLLM(smartGenerate)
+      : '';
   const payload: Record<string, unknown> = {
     requestType: currentPlan && refineInstruction ? 'refine_plan' : 'generate_plan',
     prompt,
@@ -37,6 +44,7 @@ function buildUserContent({
     seed,
     targetZone: targetZone || null,
     worldSummary: worldSummary || {},
+    smartGenerateEnabled: Boolean(smartGenerate?.enabled),
     assetCatalog,
   };
 
@@ -48,6 +56,7 @@ function buildUserContent({
   return (
     `Hãy tạo JSON Build Plan hợp lệ dựa trên dữ liệu đầu vào sau. ` +
     `Chỉ sử dụng assetId có trong assetCatalog, không thêm markdown fence hay giải thích ngoài JSON.\n\n` +
+    (sgCatalogText ? `${sgCatalogText}\n\n` : '') +
     JSON.stringify(payload, null, 2)
   );
 }
@@ -108,6 +117,7 @@ async function startServer() {
         seed,
         currentPlan: body.currentPlan || null,
         refineInstruction,
+        smartGenerate: body.smartGenerate || null,
       });
 
       const response = await ai.models.generateContent({

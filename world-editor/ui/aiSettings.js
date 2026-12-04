@@ -10,6 +10,7 @@ import {
   DEFAULT_VISION_MODEL,
   sanitizeSecretText,
 } from '../ai/llmClient.js';
+import { ICONS } from '../strings.js';
 
 const CURATED_FALLBACK_MODELS = ALLOWED_FREE_MODELS.map((m) => m.id);
 
@@ -82,7 +83,8 @@ export class AISettingsController {
         this.el.secretInput.type = this._keyVisible ? 'text' : 'password';
       }
       if (this.el.btnToggleKey) {
-        this.el.btnToggleKey.textContent = this._keyVisible ? 'Ẩn' : 'Hiện';
+        this.el.btnToggleKey.innerHTML = this._keyVisible ? ICONS.eyeOff : ICONS.eyeOpen;
+        this.el.btnToggleKey.dataset.tooltip = this._keyVisible ? 'Hide Key' : 'Show Key';
       }
     });
 
@@ -92,7 +94,10 @@ export class AISettingsController {
         this._keyVisible = false;
         this.el.secretInput.type = 'password';
       }
-      if (this.el.btnToggleKey) this.el.btnToggleKey.textContent = 'Hiện';
+      if (this.el.btnToggleKey) {
+        this.el.btnToggleKey.innerHTML = ICONS.eyeOpen;
+        this.el.btnToggleKey.dataset.tooltip = 'Show Key';
+      }
       this.client?.clearApiKey?.();
       if (this.el.connResult) {
         this.el.connResult.hidden = true;
@@ -148,7 +153,6 @@ export class AISettingsController {
     if (!this.client?.testConnection) return null;
     if (this.el.btnTestConn) {
       this.el.btnTestConn.disabled = true;
-      this.el.btnTestConn.textContent = 'Đang kiểm tra...';
     }
     try {
       const res = await this.client.testConnection();
@@ -170,7 +174,7 @@ export class AISettingsController {
     } finally {
       if (this.el.btnTestConn) {
         this.el.btnTestConn.disabled = false;
-        this.el.btnTestConn.textContent = 'Test kết nối';
+        this.el.btnTestConn.innerHTML = ICONS.zap;
       }
     }
   }
@@ -179,7 +183,6 @@ export class AISettingsController {
     if (!this.client?.listModels) return [];
     if (this.el.btnRefreshModels) {
       this.el.btnRefreshModels.disabled = true;
-      this.el.btnRefreshModels.textContent = 'Đang tải...';
     }
     try {
       const models = await this.client.listModels();
@@ -188,7 +191,7 @@ export class AISettingsController {
       if (this.el.connResult) {
         this.el.connResult.hidden = false;
         this.el.connResult.className = 'ai-conn-result ok';
-        this.el.connResult.textContent = `✓ Đã nạp ${models.length} model khả dụng.`;
+        this.el.connResult.textContent = `✓ ${models.length} models`;
       }
       this.ui.showToast(`Đã làm mới ${models.length} model Gemini.`);
       return models;
@@ -204,7 +207,7 @@ export class AISettingsController {
     } finally {
       if (this.el.btnRefreshModels) {
         this.el.btnRefreshModels.disabled = false;
-        this.el.btnRefreshModels.textContent = 'Làm mới Model';
+        this.el.btnRefreshModels.innerHTML = ICONS.refresh;
       }
     }
   }
@@ -276,12 +279,12 @@ export class AISettingsController {
 
     if (this.el.maskedHint) {
       if (keySource === 'env') {
-        this.el.maskedHint.textContent = `Key từ môi trường: ${masked}`;
+        this.el.maskedHint.textContent = `Env: ${masked}`;
       } else if (masked) {
-        const modeNote = client.rememberKey ? 'lưu localStorage' : 'chỉ trong phiên';
-        this.el.maskedHint.textContent = `Key đang dùng: ${masked} (${modeNote})`;
+        const modeNote = client.rememberKey ? 'saved' : 'session';
+        this.el.maskedHint.textContent = `${masked} (${modeNote})`;
       } else {
-        this.el.maskedHint.textContent = 'Chưa nhập khóa. Key không lưu ra file world.json.';
+        this.el.maskedHint.textContent = '';
       }
     }
 
@@ -297,10 +300,10 @@ export class AISettingsController {
     const stats = client.stats || {};
     const quota = client.getDailyQuotaInfo ? client.getDailyQuotaInfo() : null;
     if (this.el.sessionStats) {
-      const quotaText = quota ? ` • Free hôm nay: ${quota.count}/${quota.limit}` : '';
+      const quotaText = quota ? ` · ${quota.count}/${quota.limit}` : '';
       this.el.sessionStats.textContent =
-        `Requests: ${stats.requests || 0} • Tokens: ${stats.promptTokens || 0} in / ` +
-        `${stats.candidateTokens || 0} out • Lỗi: ${stats.errors || 0}${quotaText}`;
+        `${stats.requests || 0} req · ${stats.promptTokens || 0}/${stats.candidateTokens || 0} tok · ` +
+        `${stats.errors || 0} err${quotaText}`;
     }
 
     if (this.el.visionPausedRow) {
@@ -312,16 +315,17 @@ export class AISettingsController {
       if (provider === 'mock') {
         this.el.providerNotice.dataset.state = 'mock';
         const span = document.createElement('span');
-        span.textContent = 'Đang ở chế độ Mock (offline, dùng Plan mẫu).';
+        span.textContent = 'Mock Mode (Offline)';
         this.el.providerNotice.appendChild(span);
       } else if (!client.hasApiKey?.()) {
         this.el.providerNotice.dataset.state = 'warning';
         const span = document.createElement('span');
-        span.textContent = 'Chưa có API Key Gemini — bấm mở AI Settings để nhập.';
+        span.textContent = 'No API Key';
         const btn = document.createElement('button');
         btn.type = 'button';
         btn.className = 'chip-btn';
-        btn.textContent = 'Mở AI Settings';
+        btn.textContent = 'Key';
+        btn.dataset.tooltip = 'Open Settings to enter API key';
         btn.addEventListener('click', () => {
           this.openPanel();
           this.el.secretInput?.focus();
@@ -330,7 +334,7 @@ export class AISettingsController {
       } else {
         this.el.providerNotice.dataset.state = 'ready';
         const span = document.createElement('span');
-        span.textContent = `Gemini (${client.modelPlan || DEFAULT_PLAN_MODEL}) • ${masked}`;
+        span.textContent = `${client.modelPlan || DEFAULT_PLAN_MODEL} · ${masked}`;
         this.el.providerNotice.appendChild(span);
       }
     }

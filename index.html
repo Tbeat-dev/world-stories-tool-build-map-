@@ -24,7 +24,7 @@
 </head>
 <body>
   <div id="app-shell" class="app-shell">
-    <!-- Row 1: UE Menu Bar (28px) -->
+    <!-- Row 1: Menu Bar (36px) -->
     <header id="topbar" class="topbar menu-bar">
       <div class="menubar-left">
         <div class="brand-block">
@@ -70,7 +70,7 @@
       </div>
 
       <div class="topbar-right">
-        <div class="project-pill project-pill-compact" title="Project đang mở">
+        <div class="project-pill project-pill-compact" data-tooltip="Active Project">
           <span id="dirty-dot" class="dirty-dot"></span>
           <span id="project-name">WorldStories</span>
           <span id="dirty-indicator" class="dirty-text"></span>
@@ -83,44 +83,45 @@
       </div>
     </header>
 
-    <!-- Row 2: UE Main Toolbar (44px) -->
+    <!-- Row 2: Main Icon-First Toolbar (42px, 32x32px buttons) -->
     <section id="toolbar" class="toolbar main-toolbar" aria-label="Main Toolbar">
       <div class="ue-toolbar-group">
-        <button id="btn-save" class="ue-tb-btn" type="button" title="Lưu Project an toàn vào IndexedDB (Ctrl+S)">Save</button>
+        <button id="btn-save" class="ue-tb-btn icon-only" type="button" data-tooltip="Save Project (Ctrl+S)" aria-label="Save Project"></button>
         <div class="ue-tb-sep"></div>
-        <button id="btn-undo" class="ue-tb-btn icon-only" type="button" title="Hoàn tác (Ctrl+Z)"></button>
-        <button id="btn-redo" class="ue-tb-btn icon-only" type="button" title="Làm lại (Ctrl+Y)"></button>
+        <button id="btn-undo" class="ue-tb-btn icon-only" type="button" data-tooltip="Undo (Ctrl+Z)" aria-label="Undo"></button>
+        <button id="btn-redo" class="ue-tb-btn icon-only" type="button" data-tooltip="Redo (Ctrl+Y)" aria-label="Redo"></button>
         <div class="ue-tb-sep"></div>
-        <button id="btn-add-object" class="ue-tb-btn primary" type="button" title="Thêm Object từ Asset đang chọn">Add Object</button>
+        <button id="btn-add-object" class="ue-tb-btn icon-only primary" type="button" data-tooltip="Add Object" aria-label="Add Object"></button>
         <div class="ue-dropdown-anchor">
-          <button id="btn-quick-add" class="ue-tb-btn" type="button" aria-haspopup="true" aria-expanded="false" title="Thêm nhanh Asset gần đây hoặc Entity">+ Quick Add ▾</button>
+          <button id="btn-quick-add" class="ue-tb-btn icon-only" type="button" aria-haspopup="true" aria-expanded="false" data-tooltip="Quick Add" aria-label="Quick Add"></button>
           <div id="menu-quick-add" class="ue-popover-menu"></div>
         </div>
         <div class="ue-dropdown-anchor">
-          <button id="btn-modes-menu" class="ue-tb-btn" type="button" aria-haspopup="true" aria-expanded="false" title="Chuyển chế độ biên tập">Modes ▾</button>
+          <button id="btn-modes-menu" class="ue-tb-btn icon-only" type="button" aria-haspopup="true" aria-expanded="false" data-tooltip="Editor Modes" aria-label="Editor Modes"></button>
           <div id="menu-modes" class="ue-popover-menu"></div>
         </div>
       </div>
 
       <div class="ue-toolbar-group ue-toolbar-center">
         <div class="ue-play-cluster">
-          <button id="btn-ue-play" class="ue-tb-btn ue-play-btn" type="button" disabled title="Sắp có (Play In Editor)">▶ Play</button>
-          <button id="btn-ue-pause" class="ue-tb-btn icon-only" type="button" disabled title="Sắp có">⏸</button>
-          <button id="btn-ue-stop" class="ue-tb-btn icon-only" type="button" disabled title="Sắp có">■</button>
+          <button id="btn-ue-play" class="ue-tb-btn icon-only ue-play-btn" type="button" disabled title="Sắp có (Play In Editor)" data-tooltip="Play (Soon)" aria-label="Play"></button>
+          <button id="btn-ue-pause" class="ue-tb-btn icon-only" type="button" disabled title="Sắp có" data-tooltip="Pause (Soon)" aria-label="Pause"></button>
+          <button id="btn-ue-stop" class="ue-tb-btn icon-only" type="button" disabled title="Sắp có" data-tooltip="Stop (Soon)" aria-label="Stop"></button>
         </div>
-        <button id="btn-run-game" class="ue-tb-btn" type="button" title="Kiểm tra tính hợp lệ WorldState">Validate World</button>
-        <button id="btn-open-ai-builder" class="ue-tb-btn primary" type="button" title="Mở AI World Builder để dựng World theo prompt">AI Builder</button>
+        <div class="ue-tb-sep"></div>
+        <button id="btn-run-game" class="ue-tb-btn icon-only" type="button" data-tooltip="Validate World" aria-label="Validate World"></button>
+        <button id="btn-open-ai-builder" class="ue-tb-btn icon-only primary" type="button" data-tooltip="AI Builder" aria-label="AI Builder"></button>
       </div>
 
       <div class="ue-toolbar-group ue-toolbar-right">
-        <button id="btn-duplicate" class="ue-tb-btn" type="button" title="Nhân bản Object đang chọn (Ctrl+D)">Duplicate</button>
-        <button id="btn-delete" class="ue-tb-btn danger" type="button" title="Xóa Object đang chọn (Del)">Delete</button>
+        <button id="btn-duplicate" class="ue-tb-btn icon-only" type="button" data-tooltip="Duplicate (Ctrl+D)" aria-label="Duplicate"></button>
+        <button id="btn-delete" class="ue-tb-btn icon-only danger" type="button" data-tooltip="Delete (Del)" aria-label="Delete"></button>
         <div class="ue-tb-sep"></div>
         <div class="ue-dropdown-anchor">
-          <button id="btn-settings-menu" class="ue-tb-btn" type="button" aria-haspopup="true" aria-expanded="false" title="Công cụ & Cài đặt">Settings ▾</button>
+          <button id="btn-settings-menu" class="ue-tb-btn icon-only" type="button" aria-haspopup="true" aria-expanded="false" data-tooltip="Settings & Tools" aria-label="Settings"></button>
           <div id="menu-settings" class="ue-popover-menu right-aligned"></div>
         </div>
-        <span id="toolbar-save-badge" class="badge loaded">Saved</span>
+        <span id="toolbar-save-badge" class="badge loaded" data-tooltip="Save Status">Saved</span>
       </div>
 
       <!-- Hidden utility inputs for file dialogs -->
@@ -131,65 +132,40 @@
     <div id="dock-workbench" class="dock-workbench"></div>
     <div id="dock-staging" hidden></div>
 
-    <!-- Row 3: AI World Builder (Toggleable Left) + Center Viewport + Right Column (World Outliner 40% / Details 60%) -->
+    <!-- Row 3: AI World Builder (Toggleable Left) + Center Viewport + Right Column (Hierarchy 40% / Details 60%) -->
     <main id="workspace" class="workspace">
-      <!-- Left Toggleable Panel: Phase 5 AI World Builder -->
+      <!-- Left Toggleable Panel: AI World Builder -->
       <aside id="panel-ai-builder" class="panel ai-builder-panel" hidden>
         <div class="panel-header">
           <div class="panel-title-wrap">
             <svg class="panel-title-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
               <path d="M12 3l1.9 5.8L20 10.7l-5.8 1.9L12 19l-1.9-6.4L4 10.7l6.1-1.9L12 3z" />
             </svg>
-            <span>AI World Builder</span>
+            <span>Builder</span>
           </div>
           <div class="panel-actions">
-            <button id="btn-ai-load-pack" type="button" title="Nạp bộ 6 Asset GLB môi trường mẫu (đá, cỏ, nhà, hàng rào, bụi cây, thùng)">+ Pack mẫu</button>
-            <button id="btn-close-ai-builder" class="icon-btn" type="button" title="Đóng AI World Builder">×</button>
+            <button id="btn-ai-load-pack" class="icon-btn" type="button" data-tooltip="Load Starter Pack" aria-label="Load Starter Pack"></button>
+            <button id="btn-close-ai-builder" class="icon-btn" type="button" data-tooltip="Close Builder" aria-label="Close Builder"></button>
           </div>
         </div>
 
         <div id="right-pane-ai" class="right-subpane ai-subpane active">
           <div class="ai-scroll-body panel-body">
-            <div class="ai-hero-banner ai-hero-compact">
-              <div class="ai-hero-left">
-                <div class="ai-hero-emblem" aria-hidden="true">
-                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" width="14" height="14">
-                    <path d="M12 3l1.9 5.8L20 10.7l-5.8 1.9L12 19l-1.9-6.4L4 10.7l6.1-1.9L12 3z" />
-                  </svg>
-                </div>
-                <div>
-                  <div class="ai-hero-title">AI World Builder</div>
-                  <div class="ai-hero-sub">Build Plan JSON • Ghost Preview • 1-Undo</div>
-                </div>
-              </div>
-            </div>
-
             <details id="ai-settings-card" class="ai-section-card ai-settings-card">
               <summary class="ai-settings-summary">
-                <span class="ai-settings-summary-title">AI Settings</span>
-                <span id="ai-settings-status-badge" class="badge ai-status-badge" data-state="unconfigured">Chưa có key</span>
+                <span class="ai-settings-summary-title">Settings</span>
+                <span id="ai-settings-status-badge" class="badge ai-status-badge" data-state="unconfigured">No Key</span>
               </summary>
               <div class="ai-settings-body">
                 <div class="field-row">
-                  <label class="field-label" for="ai-provider-select">Nhà cung cấp AI (Provider)</label>
-                  <select id="ai-provider-select">
-                    <option value="gemini">Gemini API (Google AI Studio)</option>
-                    <option value="mock">Mock (Offline / Plan mẫu)</option>
+                  <select id="ai-provider-select" aria-label="AI Provider" data-tooltip="AI Provider">
+                    <option value="gemini">Gemini API</option>
+                    <option value="mock">Mock (Offline)</option>
                   </select>
                 </div>
 
                 <div id="ai-gemini-settings-fields">
                   <div class="field-row">
-                    <div class="ai-label-row">
-                      <label class="field-label" for="ai-settings-secret-input">API Key (Google AI Studio)</label>
-                      <a
-                        id="link-ai-get-key"
-                        class="ai-link-btn"
-                        href="https://aistudio.google.com/apikey"
-                        target="_blank"
-                        rel="noopener noreferrer"
-                      >Lấy API key ↗</a>
-                    </div>
                     <div class="ai-key-input-row">
                       <input
                         id="ai-settings-secret-input"
@@ -197,90 +173,136 @@
                         type="password"
                         autocomplete="off"
                         spellcheck="false"
-                        placeholder="Dán khóa kết nối từ AI Studio (AIza...)"
+                        placeholder="API Key (AIza...)"
+                        aria-label="API Key"
                       />
-                      <button id="btn-ai-toggle-key" type="button" title="Hiện / Ẩn khóa">Hiện</button>
-                      <button id="btn-ai-clear-key" type="button" title="Xóa khóa khỏi phiên và bộ nhớ">Xóa</button>
+                      <button id="btn-ai-toggle-key" class="icon-btn" type="button" data-tooltip="Show / Hide Key" aria-label="Toggle Key Visibility"></button>
+                      <button id="btn-ai-clear-key" class="icon-btn" type="button" data-tooltip="Clear Key" aria-label="Clear Key"></button>
+                      <a
+                        id="link-ai-get-key"
+                        class="ai-link-icon-btn"
+                        href="https://aistudio.google.com/apikey"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        data-tooltip="Get API Key"
+                        aria-label="Get API Key"
+                      >↗</a>
                     </div>
-                    <div id="ai-key-masked-hint" class="ai-hint-text">Chưa nhập khóa.</div>
+                    <div id="ai-key-masked-hint" class="ai-hint-text"></div>
                   </div>
 
-                  <div class="ai-checkbox-row">
+                  <div class="ai-checkbox-row ai-settings-action-bar">
                     <label class="ai-checkbox-label">
                       <input id="ai-remember-key-checkbox" type="checkbox" />
-                      <span>Ghi nhớ trên máy này (localStorage)</span>
+                      <span>Remember key</span>
                     </label>
-                  </div>
-
-                  <div class="ai-btn-row ai-conn-row">
-                    <button id="btn-ai-test-conn" type="button">Test kết nối</button>
-                    <button id="btn-ai-refresh-models" type="button">Làm mới Model</button>
+                    <div class="ai-conn-mini-btns">
+                      <button id="btn-ai-test-conn" class="icon-btn" type="button" data-tooltip="Test Connection" aria-label="Test Connection"></button>
+                      <button id="btn-ai-refresh-models" class="icon-btn" type="button" data-tooltip="Refresh Models" aria-label="Refresh Models"></button>
+                    </div>
                   </div>
                   <div id="ai-conn-result" class="ai-conn-result" hidden></div>
 
                   <div class="field-row">
-                    <label class="field-label" for="ai-model-plan">Model lập Plan (Free-only)</label>
-                    <select id="ai-model-plan">
-                      <option value="gemini-4-hydrogen">Gemini 4 Hydrogen (Free)</option>
-                    </select>
+                    <div class="input-prefix-wrap" data-tooltip="Plan Model (Free-only)">
+                      <span class="input-prefix">Plan</span>
+                      <select id="ai-model-plan" aria-label="Plan Model">
+                        <option value="gemini-4-hydrogen">Gemini 4 Hydrogen (Free)</option>
+                      </select>
+                    </div>
                   </div>
 
                   <div class="field-row">
-                    <label class="field-label" for="ai-model-vision">Model phân loại ảnh (Vision • Free-only)</label>
-                    <select id="ai-model-vision">
-                      <option value="gemini-4-hydrogen">Gemini 4 Hydrogen (Free)</option>
-                    </select>
+                    <div class="input-prefix-wrap" data-tooltip="Vision Model (Free-only)">
+                      <span class="input-prefix">Vision</span>
+                      <select id="ai-model-vision" aria-label="Vision Model">
+                        <option value="gemini-4-hydrogen">Gemini 4 Hydrogen (Free)</option>
+                      </select>
+                    </div>
                   </div>
 
                   <div class="field-row">
-                    <label class="field-label" for="ai-vision-delay-input">Vision Delay (ms)</label>
-                    <input id="ai-vision-delay-input" type="number" min="0" max="60000" step="500" value="4000" />
+                    <div class="input-prefix-wrap" data-tooltip="Vision Delay (ms)">
+                      <span class="input-prefix">Delay</span>
+                      <input id="ai-vision-delay-input" type="number" min="0" max="60000" step="500" value="4000" placeholder="4000" aria-label="Vision Delay (ms)" />
+                    </div>
                   </div>
                 </div>
 
                 <div id="ai-session-stats" class="ai-session-stats">
-                  Requests: 0 • Tokens: 0 in / 0 out • Lỗi: 0
+                  0 req · 0/0 tok · 0 err
                 </div>
                 <div id="ai-vision-paused-row" class="ai-warning-box" hidden>
-                  <div>Hàng đợi phân loại ảnh đã tạm dừng sau 3 lỗi liên tiếp.</div>
-                  <button id="btn-ai-resume-vision" type="button">Tiếp tục hàng đợi Vision</button>
+                  <span>Vision paused (3 errors)</span>
+                  <button id="btn-ai-resume-vision" type="button" data-tooltip="Resume Vision Queue">Resume</button>
                 </div>
 
-                <div class="ai-security-notice">
-                  <strong>Bảo mật & Quyền riêng tư:</strong> Key chỉ giữ trong bộ nhớ phiên (tắt tab sẽ xóa), không lưu vào <code>world.json</code>, Manifest hay Checkpoint. Tránh bật "Ghi nhớ" trên máy công cộng. Chỉ Catalog và ảnh Asset (nếu dùng Vision) được gửi tới Google Gemini qua HTTPS.
+                <div class="ai-security-notice" data-tooltip="Session-only key by default; never exported to world.json or checkpoints.">
+                  Session key only. Never saved in exports.
                 </div>
               </div>
             </details>
 
             <div class="ai-section-card">
               <div class="field-row">
-                <label class="field-label" for="ai-prompt-input">Mô tả thế giới 3D (Prompt)</label>
-                <textarea id="ai-prompt-input" rows="2" placeholder="Ví dụ: Dựng một ngôi làng nhỏ bên bìa rừng, có đường đất ở giữa"></textarea>
+                <textarea id="ai-prompt-input" rows="2" placeholder="Describe 3D scene..." aria-label="Scene Prompt"></textarea>
                 <div id="ai-sample-chips" class="ai-sample-chips"></div>
+              </div>
+
+              <div class="ai-smart-gen-box">
+                <label class="ai-smart-gen-toggle" data-tooltip="Allow AI to use built-in procedural generators alongside library assets">
+                  <input id="ai-smart-gen-enabled" type="checkbox" checked />
+                  <span>Smart Generate</span>
+                </label>
+                <div id="ai-smart-gen-groups" class="ai-smart-gen-groups">
+                  <label class="ai-smart-gen-item" data-tooltip="Ground / Terrain Generator">
+                    <input id="ai-sg-terrain-ground" type="checkbox" data-sg-group="terrain_ground" checked />
+                    <span>Ground</span>
+                  </label>
+                  <label class="ai-smart-gen-item" data-tooltip="Sky, Fog & Lighting">
+                    <input id="ai-sg-environment" type="checkbox" data-sg-group="environment" checked />
+                    <span>Sky</span>
+                  </label>
+                  <label class="ai-smart-gen-item" data-tooltip="Water Plane">
+                    <input id="ai-sg-water" type="checkbox" data-sg-group="water" />
+                    <span>Water</span>
+                  </label>
+                  <label class="ai-smart-gen-item" data-tooltip="Roads & Paths">
+                    <input id="ai-sg-path" type="checkbox" data-sg-group="path" />
+                    <span>Paths</span>
+                  </label>
+                  <label class="ai-smart-gen-item" data-tooltip="Primitive Shapes (Box, Cylinder, Cone, Sphere)">
+                    <input id="ai-sg-primitive" type="checkbox" data-sg-group="primitive" />
+                    <span>Shapes</span>
+                  </label>
+                </div>
+                <div id="ai-smart-gen-status" class="ai-smart-gen-status">
+                  Smart Generate: 3/5
+                </div>
               </div>
 
               <div class="form-grid-2">
                 <div class="field-row">
-                  <label class="field-label" for="ai-target-mode">Target Mode</label>
-                  <select id="ai-target-mode">
-                    <option value="new_zone">New Zone (an toàn nhất)</option>
+                  <select id="ai-target-mode" aria-label="Target Mode" data-tooltip="Target Mode">
+                    <option value="new_zone">New Zone</option>
                     <option value="add_to_zone">Add to Zone</option>
-                    <option value="replace_zone">Replace Zone (AI)</option>
+                    <option value="replace_zone">Replace Zone</option>
                   </select>
                 </div>
 
                 <div class="field-row">
-                  <label class="field-label" for="ai-seed-input">Seed</label>
                   <div class="readonly-row">
-                    <input id="ai-seed-input" type="number" min="1" step="1" value="12345" />
-                    <button id="btn-ai-random-seed" type="button" title="Tạo Seed ngẫu nhiên mới">🎲</button>
+                    <div class="input-prefix-wrap" style="flex:1;" data-tooltip="Deterministic Seed">
+                      <span class="input-prefix">Seed</span>
+                      <input id="ai-seed-input" type="number" min="1" step="1" value="12345" placeholder="12345" aria-label="Seed" />
+                    </div>
+                    <button id="btn-ai-random-seed" class="icon-btn" type="button" data-tooltip="Random Seed" aria-label="Random Seed"></button>
                   </div>
                 </div>
               </div>
 
               <div id="ai-target-zone-row" class="field-row" style="display:none;">
-                <label class="field-label" for="ai-target-zone">Zone đích</label>
-                <select id="ai-target-zone"></select>
+                <select id="ai-target-zone" aria-label="Target Zone" data-tooltip="Target Zone"></select>
               </div>
             </div>
 
@@ -288,7 +310,7 @@
 
             <div class="ai-section-card">
               <div class="ai-section-title">
-                <span>Prompt History</span>
+                <span>History</span>
                 <span id="ai-history-count" class="badge">0</span>
               </div>
               <div id="ai-history-list"></div>
@@ -298,30 +320,30 @@
           <div class="ai-sticky-actions">
             <div id="ai-provider-notice" class="ai-provider-notice"></div>
             <div class="ai-btn-row">
-              <button id="btn-ai-generate" class="primary" type="button" title="Gửi Catalog + World Summary cho AI để đề xuất Build Plan">Generate</button>
-              <button id="btn-ai-cancel" class="danger" type="button" hidden title="Hủy yêu cầu AI đang chạy">Hủy</button>
-              <button id="btn-ai-mock-plan" type="button" title="Tạo Build Plan mẫu offline từ Catalog hiện tại để Preview & Apply ngay">Dùng Plan mẫu</button>
+              <button id="btn-ai-generate" class="primary" type="button" data-tooltip="Generate Build Plan">Generate</button>
+              <button id="btn-ai-cancel" class="icon-btn danger" type="button" hidden data-tooltip="Cancel Request" aria-label="Cancel Request"></button>
+              <button id="btn-ai-mock-plan" type="button" data-tooltip="Generate Offline Sample Plan">Sample</button>
             </div>
           </div>
         </div>
       </aside>
-      <div id="splitter-ai" class="splitter-v ai-splitter" hidden title="Kéo để chỉnh độ rộng AI World Builder"></div>
+      <div id="splitter-ai" class="splitter-v ai-splitter" hidden data-tooltip="Resize Builder"></div>
 
       <!-- Viewport (Center) -->
       <section id="panel-viewport" class="panel viewport-panel">
         <div class="viewport-wrap" id="viewport-drop-surface">
           <div id="viewport-container"></div>
 
-          <!-- UE5 Viewport Floating Toolbar -->
+          <!-- Viewport Floating Toolbar (Icon-First) -->
           <div id="viewport-toolbar" class="viewport-toolbar">
             <div class="vp-tb-left">
               <div class="ue-dropdown-anchor">
-                <button id="btn-vp-options" class="vp-chip-btn" type="button" title="Viewport Options">☰</button>
+                <button id="btn-vp-options" class="vp-chip-btn icon-only" type="button" data-tooltip="Viewport Options" aria-label="Viewport Options"></button>
                 <div id="menu-vp-options" class="ue-popover-menu"></div>
               </div>
 
               <div class="ue-dropdown-anchor">
-                <button id="btn-vp-camera" class="vp-chip-btn" type="button" title="Góc nhìn Camera">Perspective ▾</button>
+                <button id="btn-vp-camera" class="vp-chip-btn icon-only" type="button" data-tooltip="Camera View: Perspective" aria-label="Camera View"></button>
                 <div id="menu-vp-camera" class="ue-popover-menu"></div>
               </div>
               <select id="viewport-camera-select" aria-label="Camera View" hidden>
@@ -335,7 +357,7 @@
               </select>
 
               <div class="ue-dropdown-anchor">
-                <button id="btn-vp-lit" class="vp-chip-btn" type="button" title="Chế độ hiển thị (Lit / Unlit / Wireframe)">Lit ▾</button>
+                <button id="btn-vp-lit" class="vp-chip-btn icon-only" type="button" data-tooltip="Shading: Lit" aria-label="Shading Mode"></button>
                 <div id="menu-vp-lit" class="ue-popover-menu"></div>
               </div>
               <select id="viewport-shading-select" aria-label="Shading Mode" hidden>
@@ -345,39 +367,45 @@
               </select>
 
               <div class="ue-dropdown-anchor">
-                <button id="btn-vp-show" class="vp-chip-btn" type="button" title="Show Flags">Show ▾</button>
+                <button id="btn-vp-show" class="vp-chip-btn icon-only" type="button" data-tooltip="Show Flags" aria-label="Show Flags"></button>
                 <div id="menu-vp-show" class="ue-popover-menu"></div>
               </div>
 
-              <button id="btn-toggle-collision" class="vp-chip-btn" type="button" title="Bật / tắt khung va chạm Collision">Collisions</button>
+              <button id="btn-toggle-collision" class="vp-chip-btn icon-only" type="button" data-tooltip="Toggle Collisions" aria-label="Toggle Collisions"></button>
 
               <div id="terrain-brush-bar" class="vp-chip-bar" style="display:none;">
-                <select id="brush-mode-select" aria-label="Brush Mode">
+                <select id="brush-mode-select" aria-label="Brush Mode" data-tooltip="Brush Mode">
                   <option value="raise">Raise</option>
                   <option value="lower">Lower</option>
                   <option value="flatten">Flatten</option>
                 </select>
-                <label>R:<input id="brush-radius-input" type="number" min="1" max="30" step="1" value="6" /></label>
-                <label>S:<input id="brush-strength-input" type="number" min="0.1" max="5" step="0.1" value="0.6" /></label>
+                <div class="input-prefix-wrap vp-brush-input" data-tooltip="Brush Radius">
+                  <span class="input-prefix">R</span>
+                  <input id="brush-radius-input" type="number" min="1" max="30" step="1" value="6" placeholder="6" aria-label="Brush Radius" />
+                </div>
+                <div class="input-prefix-wrap vp-brush-input" data-tooltip="Brush Strength">
+                  <span class="input-prefix">S</span>
+                  <input id="brush-strength-input" type="number" min="0.1" max="5" step="0.1" value="0.6" placeholder="0.6" aria-label="Brush Strength" />
+                </div>
               </div>
             </div>
 
             <div class="vp-tb-right">
               <div class="vp-seg-group" role="group" aria-label="Transform Tools">
-                <button id="btn-mode-select" class="vp-tool-btn" type="button" title="Chọn Object (Q)">Select</button>
-                <button id="btn-mode-translate" class="vp-tool-btn active" type="button" title="Di chuyển (W)">Move</button>
-                <button id="btn-mode-rotate" class="vp-tool-btn" type="button" title="Xoay (E)">Rotate</button>
-                <button id="btn-mode-scale" class="vp-tool-btn" type="button" title="Tỉ lệ (R)">Scale</button>
+                <button id="btn-mode-select" class="vp-tool-btn icon-only" type="button" data-tooltip="Select (Q)" aria-label="Select Tool"></button>
+                <button id="btn-mode-translate" class="vp-tool-btn icon-only active" type="button" data-tooltip="Move Tool (W)" aria-label="Move Tool"></button>
+                <button id="btn-mode-rotate" class="vp-tool-btn icon-only" type="button" data-tooltip="Rotate Tool (E)" aria-label="Rotate Tool"></button>
+                <button id="btn-mode-scale" class="vp-tool-btn icon-only" type="button" data-tooltip="Scale Tool (R)" aria-label="Scale Tool"></button>
               </div>
 
-              <button id="btn-gizmo-space" class="vp-chip-btn" type="button" title="Đổi hệ tọa độ Gizmo (World / Local)">🌐 World</button>
+              <button id="btn-gizmo-space" class="vp-chip-btn icon-only" type="button" data-tooltip="Gizmo Space: World" aria-label="Gizmo Space"></button>
 
               <div class="vp-snap-group">
-                <button id="btn-snap-grid" class="vp-snap-btn" type="button" title="Bật / tắt Grid Snap">⊞</button>
-                <input id="input-snap-grid" class="vp-snap-input" type="number" min="0.1" step="0.5" value="10" title="Bước Grid Snap" />
+                <button id="btn-snap-grid" class="vp-snap-btn icon-only" type="button" data-tooltip="Grid Snap" aria-label="Grid Snap"></button>
+                <input id="input-snap-grid" class="vp-snap-input" type="number" min="0.1" step="0.5" value="10" placeholder="10" data-tooltip="Grid Snap Step" aria-label="Grid Snap Step" />
 
-                <button id="btn-snap-rot" class="vp-snap-btn" type="button" title="Bật / tắt Rotation Snap">⟳</button>
-                <select id="select-snap-rot" class="vp-snap-select" title="Bước góc xoay">
+                <button id="btn-snap-rot" class="vp-snap-btn icon-only" type="button" data-tooltip="Rotation Snap" aria-label="Rotation Snap"></button>
+                <select id="select-snap-rot" class="vp-snap-select" data-tooltip="Rotation Snap Angle" aria-label="Rotation Snap Angle">
                   <option value="5">5°</option>
                   <option value="10" selected>10°</option>
                   <option value="15">15°</option>
@@ -386,8 +414,8 @@
                   <option value="90">90°</option>
                 </select>
 
-                <button id="btn-snap-scale" class="vp-snap-btn" type="button" title="Bật / tắt Scale Snap">⤢</button>
-                <select id="select-snap-scale" class="vp-snap-select" title="Bước tỉ lệ">
+                <button id="btn-snap-scale" class="vp-snap-btn icon-only" type="button" data-tooltip="Scale Snap" aria-label="Scale Snap"></button>
+                <select id="select-snap-scale" class="vp-snap-select" data-tooltip="Scale Snap Step" aria-label="Scale Snap Step">
                   <option value="0.1">0.1</option>
                   <option value="0.25" selected>0.25</option>
                   <option value="0.5">0.5</option>
@@ -395,8 +423,8 @@
                 </select>
               </div>
 
-              <div class="vp-speed-chip" title="Tốc độ bay Camera khi giữ Chuột phải + WASD (hoặc Chuột phải + Cuộn chuột)">
-                <span>Cam</span>
+              <div class="vp-speed-chip" data-tooltip="Camera Speed">
+                <span class="vp-speed-icon" aria-hidden="true"></span>
                 <select id="select-cam-speed" class="vp-snap-select" aria-label="Camera Speed">
                   <option value="1">1</option>
                   <option value="2">2</option>
@@ -409,16 +437,16 @@
                 </select>
               </div>
 
-              <button id="btn-focus-object" class="icon-btn" type="button" title="Căn camera vào Object đang chọn (F)" aria-label="Focus Selected Object"></button>
-              <button id="btn-toggle-grid" class="icon-btn active-toggle" type="button" title="Bật / tắt lưới Viewport" aria-label="Toggle Viewport Grid"></button>
-              <button id="btn-toggle-axis" class="icon-btn active-toggle" type="button" title="Bật / tắt trục tọa độ" aria-label="Toggle Axes Helper"></button>
-              <button id="btn-fullscreen-viewport" class="icon-btn" type="button" title="Phóng to Viewport (F11)" aria-label="Maximize Viewport"></button>
+              <button id="btn-focus-object" class="icon-btn" type="button" data-tooltip="Focus Selected (F)" aria-label="Focus Selected Object"></button>
+              <button id="btn-toggle-grid" class="icon-btn active-toggle" type="button" data-tooltip="Toggle Grid" aria-label="Toggle Viewport Grid"></button>
+              <button id="btn-toggle-axis" class="icon-btn active-toggle" type="button" data-tooltip="Toggle Axes" aria-label="Toggle Axes Helper"></button>
+              <button id="btn-fullscreen-viewport" class="icon-btn" type="button" data-tooltip="Maximize Viewport (F11)" aria-label="Maximize Viewport"></button>
             </div>
           </div>
 
           <!-- Top-right Stats Overlay Chip (toggled by Show Stats / stat fps) -->
           <div id="viewport-hud" class="viewport-stats-chip">
-            Objects: 0 | Geos: 0 | Textures: 0
+            0 obj · 0 geo · 0 tex
           </div>
 
           <!-- Bottom-left UE Axis Gizmo -->
@@ -428,40 +456,40 @@
 
           <!-- Bottom-center Empty Viewport Hint -->
           <div id="viewport-empty-hint" class="viewport-empty-hint">
-            Kéo Asset từ Content Browser vào đây để đặt
+            Drop assets here
           </div>
         </div>
       </section>
 
-      <div id="splitter-right" class="splitter-v" title="Kéo để chỉnh độ rộng cột phải"></div>
+      <div id="splitter-right" class="splitter-v" data-tooltip="Resize Panel"></div>
 
-      <!-- Right Column: World Outliner (40%) + Details / AI Builder (60%) -->
+      <!-- Right Column: Hierarchy (40%) + Details (60%) -->
       <div id="right-column" class="right-column" data-mobile-pane="outliner">
         <div id="right-mobile-tabs" class="right-mobile-tabs">
-          <button class="mobile-tab-btn active" type="button" data-mobile-pane="outliner">World Outliner</button>
+          <button class="mobile-tab-btn active" type="button" data-mobile-pane="outliner">Hierarchy</button>
           <button class="mobile-tab-btn" type="button" data-mobile-pane="details">Details</button>
         </div>
 
-        <!-- Top Right: World Outliner -->
+        <!-- Top Right: Hierarchy -->
         <aside id="panel-hierarchy" class="panel outliner-panel">
           <div class="panel-header">
             <div class="panel-title-wrap">
               <svg class="panel-title-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path d="M4 6h16M8 12h12M8 18h12M4 12h.01M4 18h.01"/></svg>
-              <span>World Outliner</span>
+              <span>Hierarchy</span>
               <span id="hierarchy-count" class="badge">0</span>
             </div>
             <div class="panel-actions">
-              <button id="btn-collapse-hierarchy" class="icon-btn" type="button" title="Thu gọn / mở rộng World Outliner">▾</button>
+              <button id="btn-collapse-hierarchy" class="icon-btn" type="button" data-tooltip="Collapse Hierarchy" aria-label="Collapse Hierarchy"></button>
             </div>
           </div>
 
           <!-- Zone Bar -->
           <div class="zone-bar">
-            <select id="zone-active-select" title="Zone đang hoạt động"></select>
-            <button id="btn-add-zone" class="icon-btn" type="button" title="Tạo Zone mới">+</button>
-            <button id="btn-edit-zone" class="icon-btn" type="button" title="Sửa tên & kích thước Zone">✎</button>
-            <button id="btn-dup-zone" class="icon-btn" type="button" title="Nhân bản Zone">⧉</button>
-            <button id="btn-del-zone" class="icon-btn danger" type="button" title="Xóa Zone">×</button>
+            <select id="zone-active-select" data-tooltip="Active Zone" aria-label="Active Zone"></select>
+            <button id="btn-add-zone" class="icon-btn" type="button" data-tooltip="New Zone" aria-label="New Zone"></button>
+            <button id="btn-edit-zone" class="icon-btn" type="button" data-tooltip="Edit Zone" aria-label="Edit Zone"></button>
+            <button id="btn-dup-zone" class="icon-btn" type="button" data-tooltip="Duplicate Zone" aria-label="Duplicate Zone"></button>
+            <button id="btn-del-zone" class="icon-btn danger" type="button" data-tooltip="Delete Zone" aria-label="Delete Zone"></button>
           </div>
 
           <div class="search-box">
@@ -470,38 +498,39 @@
                 <circle cx="11" cy="11" r="8" />
                 <path d="M21 21l-4.35-4.35" />
               </svg>
-              <input id="hierarchy-search" type="text" placeholder="Search World Outliner..." />
+              <input id="hierarchy-search" type="text" placeholder="Search hierarchy..." />
             </div>
             <div class="filter-row">
-              <select id="filter-type" title="Lọc theo Type">
-                <option value="all">All Types</option>
+              <select id="filter-type" data-tooltip="Filter by Type" aria-label="Filter by Type">
+                <option value="all">Types</option>
                 <option value="object">Object</option>
+                <option value="procedural">Procedural</option>
                 <option value="group">Group</option>
                 <option value="building">Building</option>
               </select>
-              <select id="filter-zone" title="Lọc theo Zone">
-                <option value="all">All Zones</option>
+              <select id="filter-zone" data-tooltip="Filter by Zone" aria-label="Filter by Zone">
+                <option value="all">Zones</option>
               </select>
-              <select id="filter-asset" title="Lọc theo Asset">
-                <option value="all">All Assets</option>
+              <select id="filter-asset" data-tooltip="Filter by Asset" aria-label="Filter by Asset">
+                <option value="all">Assets</option>
               </select>
             </div>
           </div>
 
-          <!-- UE Outliner 3-Column Header -->
+          <!-- Outliner 3-Column Header -->
           <div id="outliner-columns" class="outliner-columns">
-            <button class="outliner-col-btn col-eye" type="button" data-sort="visible" title="Sắp xếp theo Visibility">◉</button>
-            <button class="outliner-col-btn col-label active" type="button" data-sort="name" title="Sắp xếp theo tên">Item Label</button>
-            <button class="outliner-col-btn col-type" type="button" data-sort="type" title="Sắp xếp theo loại">Type</button>
+            <button class="outliner-col-btn col-eye" type="button" data-sort="visible" data-tooltip="Sort by Visibility" aria-label="Sort by Visibility">◉</button>
+            <button class="outliner-col-btn col-label active" type="button" data-sort="name" data-tooltip="Sort by Name">Label</button>
+            <button class="outliner-col-btn col-type" type="button" data-sort="type" data-tooltip="Sort by Type">Type</button>
           </div>
 
-          <div id="root-dropzone" class="root-dropzone">Kéo thả vào đây để đưa lên Root (cùng Zone)</div>
+          <div id="root-dropzone" class="root-dropzone">Drop to Root</div>
           <div id="hierarchy-list" class="panel-body outliner-body"></div>
 
           <div id="outliner-footer" class="outliner-footer">0 objects (0 selected)</div>
         </aside>
 
-        <div id="splitter-right-h" class="splitter-h" title="Kéo để chỉnh chiều cao World Outliner / Details"></div>
+        <div id="splitter-right-h" class="splitter-h" data-tooltip="Resize Hierarchy / Details"></div>
 
         <!-- Bottom Right: Details -->
         <aside id="panel-inspector" class="panel details-panel">
@@ -510,16 +539,16 @@
               <svg class="panel-title-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path d="M12 2l7 4v8l-7 4-7-4V6l7-4z"/><path d="M12 10l7-4M12 10v8M12 10L5 6"/></svg>
               <span id="right-panel-title">Details</span>
               <div id="inspector-header-edit" class="inspector-header-edit" style="display:none;">
-                <input id="inspector-name-header" type="text" aria-label="Object Name Header" />
+                <input id="inspector-name-header" type="text" placeholder="Name" aria-label="Object Name Header" />
               </div>
             </div>
             <div class="panel-actions">
-              <button id="btn-inspector-lock" class="icon-btn" type="button" title="Khóa chỉnh sửa Transform" style="display:none;" aria-label="Lock Transform"></button>
-              <button id="btn-collapse-inspector" class="icon-btn" type="button" title="Thu gọn / mở rộng cột phải">»</button>
+              <button id="btn-inspector-lock" class="icon-btn" type="button" data-tooltip="Lock Transform" style="display:none;" aria-label="Lock Transform"></button>
+              <button id="btn-collapse-inspector" class="icon-btn" type="button" data-tooltip="Collapse Panel" aria-label="Collapse Panel"></button>
             </div>
           </div>
 
-          <!-- Subpane 1: UE5 Details (always visible alongside AI Builder) -->
+          <!-- Details Subpane -->
           <div id="right-pane-inspector" class="right-subpane active">
             <div id="details-sticky-bar" class="details-sticky-bar">
               <div class="search-input-wrap">
@@ -527,13 +556,13 @@
                   <circle cx="11" cy="11" r="8" />
                   <path d="M21 21l-4.35-4.35" />
                 </svg>
-                <input id="details-search" type="text" placeholder="Search Details..." />
+                <input id="details-search" type="text" placeholder="Search details..." />
               </div>
             </div>
             <div id="inspector-tabs" class="inspector-tabs" style="display:none;">
-              <button class="inspector-tab active" type="button" data-tab="all">All</button>
-              <button class="inspector-tab" type="button" data-tab="transform">Transform</button>
-              <button class="inspector-tab" type="button" data-tab="material">Material</button>
+              <button class="inspector-tab active" type="button" data-tab="all" data-tooltip="All Properties">All</button>
+              <button class="inspector-tab" type="button" data-tab="transform" data-tooltip="Transform Properties">Transform</button>
+              <button class="inspector-tab" type="button" data-tab="material" data-tooltip="Material Properties">Material</button>
             </div>
             <div id="inspector-body" class="panel-body"></div>
           </div>
@@ -542,48 +571,53 @@
     </main>
 
     <!-- Row 4: Bottom Dock Splitter -->
-    <div id="splitter-bottom" class="splitter-h" title="Kéo để chỉnh chiều cao Bottom Dock"></div>
+    <div id="splitter-bottom" class="splitter-h" data-tooltip="Resize Bottom Dock"></div>
 
-    <!-- Row 5: Bottom Dock (Content Browser | Output Log | Message Log | Statistics) -->
+    <!-- Row 5: Bottom Dock (Assets | Logs | Alerts | Stats) -->
     <footer id="bottom-dock" class="bottom-dock">
       <div class="bottom-header">
         <div class="bottom-tab-bar">
-          <button class="bottom-tab-btn active" type="button" data-bottom-tab="assets">
-            Content Browser <span id="asset-count" class="badge">0</span>
+          <button class="bottom-tab-btn active" type="button" data-bottom-tab="assets" data-tooltip="Asset Library">
+            <span>Assets</span> <span id="asset-count" class="badge">0</span>
           </button>
-          <button class="bottom-tab-btn" type="button" data-bottom-tab="console">Output Log</button>
-          <button class="bottom-tab-btn" type="button" data-bottom-tab="problems">
-            Message Log <span id="problems-badge" class="badge">0</span>
+          <button class="bottom-tab-btn icon-tab" type="button" data-bottom-tab="console" data-tooltip="Output Logs" aria-label="Output Logs">
+            <span class="tab-icon" data-icon="terminal"></span>
           </button>
-          <button class="bottom-tab-btn" type="button" data-bottom-tab="performance">Statistics</button>
+          <button class="bottom-tab-btn icon-tab" type="button" data-bottom-tab="problems" data-tooltip="Validation Alerts" aria-label="Validation Alerts">
+            <span class="tab-icon" data-icon="alert"></span>
+            <span id="problems-badge" class="badge">0</span>
+          </button>
+          <button class="bottom-tab-btn icon-tab" type="button" data-bottom-tab="performance" data-tooltip="Performance Stats" aria-label="Performance Stats">
+            <span class="tab-icon" data-icon="activity"></span>
+          </button>
         </div>
 
         <div class="panel-actions">
-          <button id="btn-toggle-bottom" class="icon-btn" type="button" title="Thu gọn / mở rộng Bottom Dock" aria-label="Toggle Bottom Dock">▾</button>
+          <button id="btn-toggle-bottom" class="icon-btn" type="button" data-tooltip="Toggle Bottom Dock" aria-label="Toggle Bottom Dock"></button>
         </div>
       </div>
 
       <div class="bottom-content">
-        <!-- Tab 1: Content Browser (#panel-assets) -->
+        <!-- Tab 1: Assets (#panel-assets) -->
         <div id="bottom-pane-assets" class="bottom-pane active">
           <section id="panel-assets" class="panel content-browser-panel">
             <!-- Content Browser Top Bar -->
             <div class="cb-topbar">
               <div class="cb-topbar-left">
                 <div class="ue-dropdown-anchor">
-                  <button id="btn-cb-import" class="primary" type="button">+ Import ▾</button>
+                  <button id="btn-cb-import" class="icon-btn primary" type="button" data-tooltip="Import Assets" aria-label="Import Assets"></button>
                   <div id="menu-cb-import" class="ue-popover-menu"></div>
                 </div>
                 <button id="btn-import-glb" type="button" hidden>Import GLB</button>
                 <button id="btn-import-folder" type="button" hidden>Import Folder</button>
 
                 <div class="ue-tb-sep"></div>
-                <button id="btn-cb-back" class="icon-btn" type="button" title="Quay lại thư mục trước" disabled>←</button>
-                <button id="btn-cb-forward" class="icon-btn" type="button" title="Tiến tới thư mục sau" disabled>→</button>
+                <button id="btn-cb-back" class="icon-btn" type="button" data-tooltip="Back" aria-label="Back" disabled></button>
+                <button id="btn-cb-forward" class="icon-btn" type="button" data-tooltip="Forward" aria-label="Forward" disabled></button>
                 <div id="cb-breadcrumb" class="cb-breadcrumb"></div>
               </div>
               <div class="cb-topbar-right">
-                <button id="btn-analyze-assets" type="button" title="Tự động phân tích Role, Style, Pivot và Material cho Asset Library">Phân tích Role</button>
+                <button id="btn-analyze-assets" class="icon-btn" type="button" data-tooltip="Analyze Asset Roles & Pivot" aria-label="Analyze Assets"></button>
                 <input id="input-import-glb" type="file" accept=".glb,.gltf,.bin,.png,.jpg,.jpeg,.webp,.ktx2,image/*" multiple hidden />
                 <input id="input-import-folder" type="file" webkitdirectory directory multiple hidden />
               </div>
@@ -592,7 +626,7 @@
             <div id="cb-body-host" class="assets-shell">
               <div id="asset-categories" class="asset-categories">
                 <button class="cat-btn active" type="button" data-cat="all" data-folder-path="">
-                  <span>All Assets</span>
+                  <span>All</span>
                   <span id="cat-count-all" class="badge">0</span>
                 </button>
                 <button class="cat-btn" type="button" data-cat="models" data-folder-path="models">
@@ -609,24 +643,27 @@
                       <circle cx="11" cy="11" r="8" />
                       <path d="M21 21l-4.35-4.35" />
                     </svg>
-                    <input id="asset-search" type="text" placeholder="Search Content Browser..." />
+                    <input id="asset-search" type="text" placeholder="Search assets..." />
                   </div>
-                  <select id="asset-type-filter" title="Filters">
-                    <option value="all">Filters: All</option>
+                  <select id="asset-type-filter" data-tooltip="Filter Format" aria-label="Filter Format">
+                    <option value="all">All</option>
                     <option value="gltf">GLTF</option>
                     <option value="glb">GLB</option>
                   </select>
-                  <select id="asset-sort-select" title="Sort">
-                    <option value="recent">Sort: Recent</option>
-                    <option value="az">Sort: A–Z</option>
+                  <select id="asset-sort-select" data-tooltip="Sort Order" aria-label="Sort Order">
+                    <option value="recent">Recent</option>
+                    <option value="az">A–Z</option>
                   </select>
-                  <button id="btn-asset-view-grid" class="icon-btn active-toggle" type="button" title="Tile View" aria-label="Asset Grid View"></button>
-                  <button id="btn-asset-view-list" class="icon-btn" type="button" title="List View" aria-label="Asset List View"></button>
+                  <button id="btn-asset-view-grid" class="icon-btn active-toggle" type="button" data-tooltip="Tile View" aria-label="Asset Grid View"></button>
+                  <button id="btn-asset-view-list" class="icon-btn" type="button" data-tooltip="List View" aria-label="Asset List View"></button>
                   <div class="ue-dropdown-anchor">
-                    <button id="btn-cb-view-options" type="button" title="View Options (Thumbnail Size)">View Options ▾</button>
+                    <button id="btn-cb-view-options" class="icon-btn" type="button" data-tooltip="Thumbnail Size" aria-label="View Options"></button>
                     <div id="popover-cb-view-options" class="ue-popover-menu right-aligned cb-view-popover">
-                      <label class="field-label" style="margin-bottom:4px;">Thumbnail Size: <strong id="cb-thumb-size-label">88px</strong></label>
-                      <input id="cb-thumb-size-slider" type="range" min="64" max="160" step="4" value="88" />
+                      <div class="cb-view-popover-head">
+                        <span>Size</span>
+                        <strong id="cb-thumb-size-label">88px</strong>
+                      </div>
+                      <input id="cb-thumb-size-slider" type="range" min="64" max="160" step="4" value="88" aria-label="Thumbnail Size" />
                     </div>
                   </div>
                 </div>
@@ -637,67 +674,69 @@
           </section>
         </div>
 
-        <!-- Tab 2: Output Log + Self-Test -->
+        <!-- Tab 2: Logs + Self-Test -->
         <div id="bottom-pane-console" class="bottom-pane">
           <div class="output-log-toolbar">
             <div class="log-filter-pills">
               <button class="log-filter-btn active" type="button" data-log-level="all">All</button>
               <button class="log-filter-btn" type="button" data-log-level="info">Info</button>
-              <button class="log-filter-btn" type="button" data-log-level="warning">Warning</button>
-              <button class="log-filter-btn" type="button" data-log-level="error">Error</button>
+              <button class="log-filter-btn" type="button" data-log-level="warning">Warn</button>
+              <button class="log-filter-btn" type="button" data-log-level="error">Err</button>
             </div>
-            <input id="output-log-search" type="text" placeholder="Filter Output Log..." style="max-width:220px;" />
-            <button id="btn-clear-log" type="button">Clear</button>
-            <button id="btn-run-selftest" type="button" title="Chạy bộ kiểm thử tự động">Self-Test</button>
+            <input id="output-log-search" type="text" placeholder="Filter logs..." style="max-width:200px;" />
+            <button id="btn-clear-log" class="icon-btn" type="button" data-tooltip="Clear Logs" aria-label="Clear Logs"></button>
+            <button id="btn-run-selftest" class="icon-btn" type="button" data-tooltip="Run Self-Tests" aria-label="Run Self-Tests"></button>
           </div>
           <div id="selftest-drawer">
             <div class="console-toolbar">
-              <span id="selftest-summary">SELF-TEST: Chưa chạy</span>
-              <button id="btn-close-selftest" type="button">Thu gọn</button>
+              <span id="selftest-summary">SELF-TEST: Idle</span>
+              <button id="btn-close-selftest" class="icon-btn" type="button" data-tooltip="Close Results" aria-label="Close Results"></button>
             </div>
             <div id="selftest-results"></div>
           </div>
           <div id="console-log-list"></div>
         </div>
 
-        <!-- Tab 3: Message Log (validateWorld) -->
+        <!-- Tab 3: Alerts (validateWorld) -->
         <div id="bottom-pane-problems" class="bottom-pane">
           <div id="problems-list"></div>
         </div>
 
-        <!-- Tab 4: Statistics -->
+        <!-- Tab 4: Stats -->
         <div id="bottom-pane-performance" class="bottom-pane">
           <div id="perf-stats" class="perf-grid"></div>
         </div>
       </div>
     </footer>
 
-    <!-- Row 6: UE Status Bar (24px) -->
+    <!-- Row 6: Status Bar (26px) -->
     <footer id="status-bar" class="status-bar">
       <div class="status-bar-left">
-        <button id="btn-content-drawer" class="status-drawer-btn" type="button" title="Mở / đóng Content Drawer (Ctrl+Space)">
-          Content Drawer <span class="kbd-hint">Ctrl+Space</span>
+        <button id="btn-content-drawer" class="status-drawer-btn" type="button" data-tooltip="Content Drawer (Ctrl+Space)">
+          <span class="drawer-btn-icon" aria-hidden="true"></span>
+          <span>Drawer</span>
         </button>
         <form id="cmd-form" class="status-cmd-form">
-          <span class="cmd-prefix">Cmd</span>
-          <input id="cmd-input" type="text" placeholder="selftest, validate, stat fps..." autocomplete="off" />
+          <span class="cmd-prefix">&gt;</span>
+          <input id="cmd-input" type="text" placeholder="Command..." autocomplete="off" />
         </form>
       </div>
 
       <div class="status-bar-right">
-        <span id="status-zone-name">Scene: Zone_001</span>
+        <span id="status-zone-name" data-tooltip="Active Zone">Zone_001</span>
         <span>·</span>
-        <span id="status-objects-count">Objects: 0</span>
+        <span id="status-objects-count" data-tooltip="Scene Objects">0 obj</span>
         <span>·</span>
-        <span id="status-instanced-count">Instanced: 0</span>
+        <span id="status-instanced-count" data-tooltip="Instanced Objects">0 inst</span>
         <span>·</span>
-        <span id="status-fps-val">FPS: 60</span>
+        <span id="status-fps-val" data-tooltip="Viewport FPS">60 fps</span>
         <span>·</span>
-        <span id="autosave-status" title="Trạng thái lưu tự động"></span>
+        <span id="autosave-status" data-tooltip="Autosave Status"></span>
         <span>·</span>
         <span id="status-save-state" class="status-save-clean">Saved</span>
-        <button id="status-problems-btn" class="status-msg-btn" type="button" title="Mở Message Log">
-          ⚠ <span id="status-problems-count">0</span>
+        <button id="status-problems-btn" class="status-msg-btn" type="button" data-tooltip="Open Alerts">
+          <span class="status-alert-icon" aria-hidden="true"></span>
+          <span id="status-problems-count">0</span>
         </button>
       </div>
     </footer>
@@ -706,12 +745,11 @@
     <div id="content-drawer" class="content-drawer" aria-hidden="true">
       <div class="content-drawer-header">
         <div class="panel-title-wrap">
-          <span>Content Drawer</span>
-          <span class="kbd-hint">Ctrl+Space / Esc</span>
+          <span>Drawer</span>
         </div>
         <div class="panel-actions">
-          <button id="btn-drawer-dock" type="button" title="Neo Content Browser vào Bottom Dock">Dock in Layout</button>
-          <button id="btn-drawer-close" class="icon-btn" type="button" title="Đóng Content Drawer">×</button>
+          <button id="btn-drawer-dock" class="icon-btn" type="button" data-tooltip="Dock in Layout" aria-label="Dock in Layout"></button>
+          <button id="btn-drawer-close" class="icon-btn" type="button" data-tooltip="Close Drawer (Esc)" aria-label="Close Drawer"></button>
         </div>
       </div>
       <div id="content-drawer-body" class="content-drawer-body"></div>

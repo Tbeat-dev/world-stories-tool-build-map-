@@ -22,7 +22,7 @@ export const DOCK_PANEL_DEFS = {
   },
   outliner: {
     id: 'outliner',
-    title: 'World Outliner',
+    title: 'Hierarchy',
     domId: 'panel-hierarchy',
     canFloat: true,
     canPopout: true,
@@ -42,7 +42,7 @@ export const DOCK_PANEL_DEFS = {
   },
   'ai-builder': {
     id: 'ai-builder',
-    title: 'AI World Builder',
+    title: 'Builder',
     domId: 'panel-ai-builder',
     canFloat: true,
     canPopout: true,
@@ -52,7 +52,7 @@ export const DOCK_PANEL_DEFS = {
   },
   bottom: {
     id: 'bottom',
-    title: 'Content Browser & Logs',
+    title: 'Assets',
     domId: 'bottom-dock',
     canFloat: true,
     canPopout: true,
@@ -67,7 +67,7 @@ function createDockActionBtn(symbol, actionName, title, onClick) {
   btn.type = 'button';
   btn.className = 'dv-tbeat-action-btn';
   btn.dataset.dockAction = actionName;
-  btn.title = title;
+  btn.dataset.tooltip = title;
   btn.setAttribute('aria-label', title);
   btn.textContent = symbol;
   btn.addEventListener('click', (e) => {
@@ -143,7 +143,7 @@ export class DockManager {
 
           if (pId === 'viewport') {
             bar.appendChild(
-              createDockActionBtn('⛶', 'maximize', 'Phóng to / Thu nhỏ Viewport (F11)', () => {
+              createDockActionBtn('⛶', 'maximize', 'Maximize Viewport (F11)', () => {
                 manager.layoutManager?.toggleMaximizeViewport();
               })
             );
@@ -152,7 +152,7 @@ export class DockManager {
 
           if (locType === 'floating' || locType === 'popout') {
             bar.appendChild(
-              createDockActionBtn('⊡', 'dock', 'Gắn lại vào khung chính (Dock)', () => {
+              createDockActionBtn('⊡', 'dock', 'Dock Panel', () => {
                 manager.dockPanel(pId);
               })
             );
@@ -160,7 +160,7 @@ export class DockManager {
 
           if (def.canFloat && locType !== 'floating') {
             bar.appendChild(
-              createDockActionBtn('⧉', 'float', 'Tách cửa sổ nổi (Floating)', () => {
+              createDockActionBtn('⧉', 'float', 'Float Panel', () => {
                 manager.floatPanel(pId);
               })
             );
@@ -168,7 +168,7 @@ export class DockManager {
 
           if (def.canPopout && locType !== 'popout') {
             bar.appendChild(
-              createDockActionBtn('⬈', 'popout', 'Mở ra cửa sổ trình duyệt riêng (Popout)', () => {
+              createDockActionBtn('⬈', 'popout', 'Popout Window', () => {
                 manager.popoutPanel(pId);
               })
             );
@@ -288,7 +288,7 @@ export class DockManager {
 
       const outliner = this.api.addPanel({
         id: 'outliner',
-        title: 'World Outliner',
+        title: 'Hierarchy',
         component: 'tbeatPanel',
         params: { id: 'outliner', domId: 'panel-hierarchy' },
         position: { referencePanel: vp, direction: 'right' },
@@ -299,7 +299,7 @@ export class DockManager {
 
       this.api.addPanel({
         id: 'bottom',
-        title: 'Content Browser & Logs',
+        title: 'Assets',
         component: 'tbeatPanel',
         params: { id: 'bottom', domId: 'bottom-dock' },
         position: { referencePanel: vp, direction: 'below' },

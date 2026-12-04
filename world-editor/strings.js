@@ -1,16 +1,16 @@
 /**
  * Centralized UI Strings & Inline SVG Icons (1.75px stroke, currentColor)
- * Language convention per UI.md: English labels for main tools/tabs,
- * Vietnamese for tooltips, notifications, modals, and empty states.
+ * Minimal-text, icon-first UI: concise 1-word panel titles, 2-3 word empty states,
+ * and clean SVG icon primitives for toolbar, viewport, outliner, and content browser.
  */
 
 export const STRINGS = {
   brandTitle: 'T-BEAT STUDIO',
   brandSub: 'GAME',
   projectName: 'WorldStories',
-  dirtyLabel: 'Chưa lưu',
+  dirtyLabel: '•',
   comingSoon: 'Sắp có',
-  runGame: 'Run Game',
+  runGame: 'Validate',
 
   tabs: {
     worldEditor: 'World Editor',
@@ -27,11 +27,11 @@ export const STRINGS = {
     move: 'Move',
     rotate: 'Rotate',
     scale: 'Scale',
-    addObject: 'Add Object',
+    addObject: 'Add',
     arrayPlacement: 'Array',
     group: 'Group',
     ungroup: 'Ungroup',
-    aiBuilder: 'AI Builder',
+    aiBuilder: 'Builder',
     undo: 'Undo',
     redo: 'Redo',
     duplicate: 'Duplicate',
@@ -40,63 +40,64 @@ export const STRINGS = {
     checkpoints: 'Checkpoints',
     exportJson: 'Export',
     load: 'Load',
-    selfTest: 'Run Self-Test',
+    selfTest: 'Tests',
   },
 
   tooltips: {
-    select: 'Chọn Object (Q)',
-    move: 'Di chuyển (W)',
-    rotate: 'Xoay (E)',
-    scale: 'Tỉ lệ (R)',
-    addObject: 'Thêm Object từ Asset đang chọn',
-    aiBuilder: 'Mở AI World Builder để đề xuất bố cục World theo prompt',
-    undo: 'Hoàn tác (Ctrl+Z)',
-    redo: 'Làm lại (Ctrl+Y)',
-    duplicate: 'Nhân bản Object đang chọn',
-    delete: 'Xóa Object đang chọn (Del)',
-    save: 'Lưu an toàn vào IndexedDB (Ctrl+S)',
-    load: 'Nhập world.json',
-    focus: 'Căn camera vào Object đang chọn (F)',
-    toggleGrid: 'Bật / tắt lưới Viewport',
-    toggleAxis: 'Bật / tắt trục tọa độ',
-    fullscreen: 'Toàn màn hình Viewport',
-    selfTest: 'Chạy bộ kiểm thử tự động',
-    importGlb: 'Import .glb hoặc nhiều file (.gltf + .bin + texture)',
-    importFolder: 'Quét và import hàng loạt .gltf/.glb từ thư mục',
-    toggleEye: 'Bật / tắt hiển thị Object',
-    copyId: 'Sao chép ID',
-    scrubAxis: 'Kéo ngang trên nhãn để chỉnh nhanh (giữ Shift để chậm)',
+    select: 'Select (Q)',
+    move: 'Move Tool (W)',
+    rotate: 'Rotate Tool (E)',
+    scale: 'Scale Tool (R)',
+    addObject: 'Add Object',
+    quickAdd: 'Quick Add',
+    modes: 'Editor Modes',
+    validate: 'Validate World',
+    aiBuilder: 'AI Builder',
+    undo: 'Undo (Ctrl+Z)',
+    redo: 'Redo (Ctrl+Y)',
+    duplicate: 'Duplicate (Ctrl+D)',
+    delete: 'Delete (Del)',
+    save: 'Save Project (Ctrl+S)',
+    settings: 'Settings & Tools',
+    load: 'Import world.json',
+    focus: 'Focus Selected (F)',
+    toggleGrid: 'Toggle Grid',
+    toggleAxis: 'Toggle Axes',
+    fullscreen: 'Maximize Viewport (F11)',
+    selfTest: 'Run Self-Tests',
+    importAssets: 'Import Assets',
+    importGlb: 'Import GLB/GLTF',
+    importFolder: 'Import Folder',
+    toggleEye: 'Toggle Visibility',
+    copyId: 'Copy ID',
+    scrubAxis: 'Drag to adjust (Shift: fine)',
   },
 
   panels: {
     hierarchy: 'Hierarchy',
     viewport: 'Viewport',
-    inspector: 'Inspector',
-    aiBuilder: 'AI Builder',
-    assetLibrary: 'Asset Library',
-    console: 'Console',
-    problems: 'Problems',
-    performance: 'Performance',
+    inspector: 'Details',
+    aiBuilder: 'Builder',
+    assetLibrary: 'Assets',
+    console: 'Logs',
+    problems: 'Alerts',
+    performance: 'Stats',
   },
 
   empty: {
-    hierarchy: 'Chưa có Object nào. Bấm Add Object hoặc dùng AI Builder để tạo.',
-    inspector:
-      'Chọn một Object trong Hierarchy hoặc Viewport để xem và chỉnh sửa thuộc tính.',
-    assets: 'Kéo thả hoặc bấm Import để thêm Asset',
-    assetsNoMatch: 'Không tìm thấy Asset phù hợp.',
-    problemsClean: 'WorldState sạch: không có lỗi hay cảnh báo từ validateWorld().',
+    hierarchy: 'No objects',
+    inspector: 'Select an object',
+    assets: 'Drop files here',
+    assetsNoMatch: 'No assets',
+    problemsClean: 'WorldState sạch',
   },
 
   aiBuilder: {
-    title: 'AI World Builder',
-    promptPlaceholder:
-      'Ví dụ: Dựng một ngôi làng nhỏ bên bìa rừng thông, có đường mòn ở giữa và hàng rào gỗ...',
-    refinePlaceholder:
-      'Ví dụ: Thêm nhiều cây hơn ở bên trái, bỏ bớt đá hoặc đổi vị trí nhà...',
-    noPlanYet:
-      'Nhập mô tả bên trên rồi bấm Generate (hoặc Dùng Plan mẫu) để xem Preview trong Viewport.',
-    historyEmpty: 'Chưa có lần dựng AI nào được Apply trong World này.',
+    title: 'Builder',
+    promptPlaceholder: 'Describe 3D scene...',
+    refinePlaceholder: 'Refine scene...',
+    noPlanYet: 'No plan yet',
+    historyEmpty: 'No history',
     samplePrompts: [
       'Rừng thông nhỏ với đường mòn ở giữa',
       'Ngôi làng gỗ ven rừng có hàng rào và thùng hàng',
@@ -112,6 +113,7 @@ export const ICONS = {
   rotate: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-3-6.7L21 8"/><path d="M21 3v5h-5"/></svg>`,
   scale: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg>`,
   plus: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg>`,
+  plusBox: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="3"/><path d="M12 8v8M8 12h8"/></svg>`,
   sparkle: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.9 5.8L20 10.7l-5.8 1.9L12 19l-1.9-6.4L4 10.7l6.1-1.9L12 3z"/><path d="M19 3v4M21 5h-4"/></svg>`,
   robot: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="8" width="16" height="12" rx="2"/><path d="M12 4v4M8 13h.01M16 13h.01M9 17h6"/></svg>`,
   undo: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M9 14L4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/></svg>`,
@@ -131,7 +133,53 @@ export const ICONS = {
   axis: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2v10l8.5 5M12 12l-8.5 5"/></svg>`,
   maximize: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3H5a2 2 0 0 0-2 2v3m18 0V5a2 2 0 0 0-2-2h-3m0 18h3a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2h3"/></svg>`,
   play: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polygon points="6 3 20 12 6 21 6 3"/></svg>`,
+  pause: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg>`,
+  stop: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="5" width="14" height="14" rx="2"/></svg>`,
   check: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>`,
   copy: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>`,
   chevronDown: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg>`,
+  terrain: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M3 19l5.5-9 4 5.5L16 11l5 8H3z"/><path d="M3 19h18"/></svg>`,
+  settings: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>`,
+  layers: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg>`,
+  sliders: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>`,
+  menu: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="6" x2="20" y2="6"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="18" x2="20" y2="18"/></svg>`,
+  camera: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M23 7l-7 5 7 5V7z"/><rect x="1" y="5" width="15" height="14" rx="2"/></svg>`,
+  sun: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>`,
+  shield: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>`,
+  globe: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>`,
+  upload: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>`,
+  tag: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M20.59 13.41l-7.17 7.17a2 2 0 0 1-2.83 0L2 12V2h10l8.59 8.59a2 2 0 0 1 0 2.82z"/><line x1="7" y1="7" x2="7.01" y2="7"/></svg>`,
+  edit: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>`,
+  close: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>`,
+  arrowLeft: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><line x1="19" y1="12" x2="5" y2="12"/><polyline points="12 19 5 12 12 5"/></svg>`,
+  arrowRight: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/></svg>`,
+  terminal: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>`,
+  alert: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>`,
+  activity: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>`,
+  refresh: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>`,
+  dice: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="3"/><circle cx="8.5" cy="8.5" r="1"/><circle cx="15.5" cy="8.5" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="8.5" cy="15.5" r="1"/><circle cx="15.5" cy="15.5" r="1"/></svg>`,
+  link: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>`,
+  magnet: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M6 15v-5a6 6 0 1 1 12 0v5"/><path d="M6 15h3v4H6zM15 15h3v4h-3z"/></svg>`,
+  package: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M16.5 9.4l-9-5.19"/><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><polyline points="3.27 6.96 12 12.01 20.73 6.96"/><line x1="12" y1="22.08" x2="12" y2="12"/></svg>`,
+  zap: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>`,
 };
+
+export function resolveCssVarHex(varName) {
+  if (typeof document === 'undefined') return '';
+  const raw = getComputedStyle(document.documentElement).getPropertyValue(varName).trim();
+  if (/^#[0-9a-fA-F]{6}$/.test(raw)) return raw;
+  if (/^#[0-9a-fA-F]{3}$/.test(raw)) {
+    return '#' + raw.slice(1).split('').map((c) => c + c).join('');
+  }
+  const match = raw.match(/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i);
+  if (match) {
+    return (
+      '#' +
+      [match[1], match[2], match[3]]
+        .map((n) => Math.max(0, Math.min(255, Number(n))).toString(16).padStart(2, '0'))
+        .join('')
+    );
+  }
+  return '';
+}
+

@@ -1,11 +1,13 @@
 /**
- * Phase 5: Deterministic Spatial Expansion Engine
+ * Phase 5: Deterministic Spatial Expansion Engine + Smart Generate Foundation
  * - Uses seeded PRNG (mulberry32) so identical Plan + Seed -> identical coordinates.
- * - Expands place, scatter, line, grid, ring, add_light, add_spawn, add_trigger.
- * - Enforces Zone bounds clamping, minSpacing + catalog footprintRadius,
- *   Terrain height sampling (falls back to y=0 / bounds.min[1]), and max 500 objects.
+ * - Pass 1 (Foundation): environment -> terrain / ground -> water -> path (with carveDepth).
+ * - Pass 2 (Content): place, scatter, line, grid, ring, modular_building, primitive,
+ *   set_material, add_light, add_spawn, add_trigger.
+ * - Supports snapTo ('ground'|'none'), maxSlope, alignToSlope, avoidWater/avoidWaterBelow, avoidPaths.
  */
 
+import * as THREE from 'three';
 import {
   MAX_APPLY_OBJECTS,
   sanitizeObjectName,
@@ -13,6 +15,15 @@ import {
 } from './buildPlan.js';
 import { normalizeAssetCatalog } from './catalog.js';
 import { isAiObject } from './provenance.js';
+import { GENERATOR_REGISTRY } from './generators/registry.js';
+import {
+  getHeightAt,
+  getNormalAt,
+  getSlopeDegreesAt,
+  getWaterLevelAt,
+  zoneHasGroundOrTerrain,
+} from './generators/heightQuery.js';
+import { buildPathCarveEdit, pointToPathDistance } from './generators/path.js';
 
 function round4(n) {
   return Math.round(n * 10000) / 10000;
@@ -47,64 +58,6 @@ export function pointInRegion(x, z, region) {
   return false;
 }
 
-function decodeRLEHeights(runs, expectedLength) {
-  const out = [];
-  if (!Array.isArray(runs) || runs.length === 0) {
-    return new Array(expectedLength).fill(0);
-  }
-  if (Array.isArray(runs[0])) {
-    for (const entry of runs) {
-      const count = Math.max(0, Number.parseInt(entry[0], 10) || 0);
-      const val = Number(entry[1]) || 0;
-      for (let i = 0; i < count; i += 1) out.push(val);
-    }
-  } else {
-    for (let i = 0; i < runs.length; i += 2) {
-      const count = Math.max(0, Number.parseInt(runs[i], 10) || 0);
-      const val = Number(runs[i + 1]) || 0;
-      for (let k = 0; k < count; k += 1) out.push(val);
-    }
-  }
-  while (out.length < expectedLength) out.push(0);
-  if (out.length > expectedLength) out.length = expectedLength;
-  return out;
-}
-
-function sampleTerrainHeight(terrains, x, z, zoneId = null) {
-  if (!Array.isArray(terrains) || terrains.length === 0) return null;
-  const candidates = zoneId
-    ? terrains.filter((t) => t.zoneId === zoneId)
-    : terrains;
-  for (const ter of candidates) {
-    const cx = ter.position?.[0] ?? 0;
-    const baseY = ter.position?.[1] ?? 0;
-    const cz = ter.position?.[2] ?? 0;
-    const halfW = ter.width * 0.5;
-    const halfD = ter.depth * 0.5;
-    if (x < cx - halfW || x > cx + halfW || z < cz - halfD || z > cz + halfD) {
-      continue;
-    }
-    const res = ter.resolution;
-    const grid = decodeRLEHeights(ter.heights, res * res);
-    const u = ((x - (cx - halfW)) / ter.width) * (res - 1);
-    const v = ((z - (cz - halfD)) / ter.depth) * (res - 1);
-    const x0 = Math.max(0, Math.min(res - 1, Math.floor(u)));
-    const z0 = Math.max(0, Math.min(res - 1, Math.floor(v)));
-    const x1 = Math.min(res - 1, x0 + 1);
-    const z1 = Math.min(res - 1, z0 + 1);
-    const fx = u - x0;
-    const fz = v - z0;
-    const h00 = grid[z0 * res + x0];
-    const h10 = grid[z0 * res + x1];
-    const h01 = grid[z1 * res + x0];
-    const h11 = grid[z1 * res + x1];
-    const h0 = h00 * (1 - fx) + h10 * fx;
-    const h1 = h01 * (1 - fx) + h11 * fx;
-    return round4(baseY + h0 * (1 - fz) + h1 * fz);
-  }
-  return null;
-}
-
 function clampToBounds(pos, bounds) {
   const x = Math.max(bounds.min[0], Math.min(bounds.max[0], pos[0]));
   const y = Math.max(bounds.min[1], Math.min(bounds.max[1], pos[1]));
@@ -119,6 +72,43 @@ function clampToBounds(pos, bounds) {
   };
 }
 
+function computeSlopeAlignedRotation(normal, yawDeg) {
+  const up = new THREE.Vector3(0, 1, 0);
+  const n = new THREE.Vector3(normal[0], normal[1], normal[2]);
+  if (n.lengthSq() <= 1e-8) return [0, round4(yawDeg), 0];
+  n.normalize();
+  const qSlope = new THREE.Quaternion().setFromUnitVectors(up, n);
+  const qYaw = new THREE.Quaternion().setFromAxisAngle(up, (yawDeg * Math.PI) / 180);
+  const qTotal = qSlope.multiply(qYaw);
+  const euler = new THREE.Euler().setFromQuaternion(qTotal, 'XYZ');
+  return [
+    round4((euler.x * 180) / Math.PI),
+    round4((euler.y * 180) / Math.PI),
+    round4((euler.z * 180) / Math.PI),
+  ];
+}
+
+function buildCombinedQuerySource(worldState, resolvedZoneId, resolvedMode, pendingProcedural) {
+  const existingObjects =
+    worldState && resolvedZoneId && (resolvedMode === 'add_to_zone' || resolvedMode === 'replace_zone')
+      ? worldState.getObjectsInZone(resolvedZoneId).filter((o) => {
+          if (resolvedMode === 'replace_zone' && isAiObject(o) && !o.metadata?.generatedBy?.edited) {
+            return false;
+          }
+          return true;
+        })
+      : [];
+  const existingTerrains =
+    worldState && resolvedZoneId && (resolvedMode === 'add_to_zone' || resolvedMode === 'replace_zone')
+      ? worldState.getTerrains().filter((t) => t.zoneId === resolvedZoneId)
+      : [];
+
+  return {
+    objects: [...existingObjects, ...pendingProcedural],
+    terrains: existingTerrains,
+  };
+}
+
 export function expandBuildPlan(
   rawPlan,
   {
@@ -126,6 +116,7 @@ export function expandBuildPlan(
     assets = null,
     targetMode = null,
     targetZoneId = null,
+    smartGenerate = null,
     maxObjects = MAX_APPLY_OBJECTS,
   } = {}
 ) {
@@ -139,6 +130,7 @@ export function expandBuildPlan(
     assets: assetList,
     targetMode,
     targetZoneId,
+    smartGenerate,
   });
 
   if (!validation.valid) {
@@ -148,11 +140,28 @@ export function expandBuildPlan(
       warnings: validation.warnings,
       plan: validation.normalizedPlan,
       objects: [],
+      proceduralObjects: [],
+      terrainEdits: [],
+      environment: null,
+      missing: [],
+      autoGroundNeeded: false,
       lights: [],
       spawnPoints: [],
       triggers: [],
       materialOps: [],
-      stats: { opCount: 0, objectCount: 0, buildingCount: 0, lightCount: 0, spawnCount: 0, triggerCount: 0, materialOpCount: 0 },
+      stats: {
+        opCount: 0,
+        objectCount: 0,
+        assetObjectCount: 0,
+        proceduralCount: 0,
+        proceduralTypes: [],
+        totalTriangles: 0,
+        buildingCount: 0,
+        lightCount: 0,
+        spawnCount: 0,
+        triggerCount: 0,
+        materialOpCount: 0,
+      },
     };
   }
 
@@ -161,23 +170,205 @@ export function expandBuildPlan(
   const bounds = plan.target.bounds;
   const resolvedMode = plan.target.mode;
   const resolvedZoneId = plan.target.zoneId;
-  const terrains = worldState ? worldState.getTerrains() : [];
 
-  const getGroundY = (x, z, explicitOffset = 0) => {
-    const zTer = resolvedZoneId
-      ? sampleTerrainHeight(terrains, x, z, resolvedZoneId)
-      : null;
-    const anyTer = zTer !== null ? zTer : sampleTerrainHeight(terrains, x, z, null);
-    const baseY = anyTer !== null ? anyTer : bounds.min[1] <= 0 && bounds.max[1] >= 0 ? 0 : bounds.min[1];
-    return round4(Math.max(bounds.min[1], Math.min(bounds.max[1], baseY + explicitOffset)));
+  // Pass 1: Process procedural foundation generators in deterministic dependency order:
+  // environment -> terrain/ground -> water -> path (+carveDepth)
+  const genOps = plan.ops.filter((o) => o.op === 'generate');
+  let environmentSpec = null;
+  const proceduralObjects = [];
+  const terrainEdits = []; // Applied to existing Zone terrain if path carves into an existing terrain
+
+  const envOps = genOps.filter((o) => o.generator === 'environment');
+  if (envOps.length > 0) {
+    if (envOps.length > 1) {
+      warnings.push('Chỉ áp dụng 1 Environment mỗi World (dùng op Environment sau cùng).');
+    }
+    const lastEnv = envOps[envOps.length - 1];
+    environmentSpec = {
+      ...lastEnv.params,
+      seed: lastEnv.seed,
+    };
+  }
+
+  let procCounter = 0;
+  const makeProcName = (genType, customName) => {
+    procCounter += 1;
+    if (customName) return sanitizeObjectName(customName);
+    const labelMap = {
+      terrain: 'Terrain',
+      ground: 'Ground',
+      water: 'Water',
+      path: 'Path',
+      primitive: 'Primitive',
+    };
+    return `${labelMap[genType] || 'Generated'}_${String(procCounter).padStart(2, '0')}`;
   };
 
-  // Seed occupied footprints from existing objects in target zone (excluding AI objects on replace_zone)
+  for (const genType of ['terrain', 'ground', 'water']) {
+    for (const op of genOps.filter((o) => o.generator === genType)) {
+      const entry = GENERATOR_REGISTRY[genType];
+      const cost = entry ? entry.estimateCost(op.params) : { vertices: 0, triangles: 0 };
+      proceduralObjects.push({
+        isProcedural: true,
+        objectId: null,
+        type: genType,
+        name: makeProcName(genType, op.name),
+        assetId: null,
+        position: [0, 0, 0],
+        rotation: [0, 0, 0],
+        scale: [1, 1, 1],
+        generator: {
+          type: genType,
+          version: op.version || 1,
+          seed: op.seed,
+          params: op.params,
+        },
+        edits: [],
+        cost,
+      });
+    }
+  }
+
+  // Process path ops (can carve into newly generated terrains or existing zone terrains)
+  const pathOps = genOps.filter((o) => o.generator === 'path');
+  for (const op of pathOps) {
+    const entry = GENERATOR_REGISTRY.path;
+    const cost = entry ? entry.estimateCost(op.params) : { vertices: 0, triangles: 0 };
+    if (op.params.carveDepth > 0) {
+      const carveEdit = buildPathCarveEdit(op.params);
+      if (carveEdit) {
+        const planTerrains = proceduralObjects.filter((p) => p.type === 'terrain');
+        if (planTerrains.length > 0) {
+          for (const t of planTerrains) {
+            t.edits.push(carveEdit);
+          }
+        } else if (worldState && resolvedZoneId && resolvedMode !== 'new_zone') {
+          const existingTerrains = worldState
+            .getObjectsInZone(resolvedZoneId)
+            .filter((o) => o.type === 'terrain' || o.generator?.type === 'terrain');
+          for (const et of existingTerrains) {
+            terrainEdits.push({ targetObjectId: et.objectId, edit: carveEdit });
+          }
+        }
+      }
+    }
+    proceduralObjects.push({
+      isProcedural: true,
+      objectId: null,
+      type: 'path',
+      name: makeProcName('path', op.name),
+      assetId: null,
+      position: [0, 0, 0],
+      rotation: [0, 0, 0],
+      scale: [1, 1, 1],
+      generator: {
+        type: 'path',
+        version: op.version || 1,
+        seed: op.seed,
+        params: op.params,
+      },
+      edits: [],
+      cost,
+    });
+  }
+
+  // Build unified spatial query context combining existing Zone + newly created procedural layers
+  const querySource = buildCombinedQuerySource(
+    worldState,
+    resolvedZoneId,
+    resolvedMode,
+    proceduralObjects
+  );
+  // Apply pending terrainEdits virtually on cloned references inside querySource
+  if (terrainEdits.length > 0) {
+    querySource.objects = querySource.objects.map((o) => {
+      const matching = terrainEdits.filter((te) => te.targetObjectId === o.objectId);
+      if (matching.length === 0) return o;
+      return {
+        ...o,
+        edits: [...(Array.isArray(o.edits) ? o.edits : []), ...matching.map((m) => m.edit)],
+      };
+    });
+  }
+
+  const hasAnySurface = zoneHasGroundOrTerrain(querySource, null);
+  const activePaths = querySource.objects.filter(
+    (o) => o && o.visible !== false && (o.type === 'path' || o.generator?.type === 'path')
+  );
+  const terrainWaterLevelFallback = (() => {
+    const tWithWater = querySource.objects.find(
+      (o) => (o.type === 'terrain' || o.generator?.type === 'terrain') && Number.isFinite(o.generator?.params?.waterLevel)
+    );
+    return tWithWater ? Number(tWithWater.generator.params.waterLevel) : null;
+  })();
+
+  const getGroundY = (x, z, explicitOffset = 0) => {
+    const h = getHeightAt(x, z, querySource, null);
+    return round4(h + explicitOffset);
+  };
+
+  const getEffectiveWaterLevel = (x, z) => {
+    const wl = getWaterLevelAt(x, z, querySource, null);
+    if (wl !== null) return wl;
+    return terrainWaterLevelFallback;
+  };
+
+  const isNearAnyPath = (x, z, extraClearance = 0.6) => {
+    for (const pObj of activePaths) {
+      const pParams = pObj.generator?.params;
+      if (!pParams) continue;
+      const halfW = (Number(pParams.width) || 3) * 0.5 + extraClearance;
+      if (pointToPathDistance(x, z, pParams) <= halfW) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  // Pass 2: Primitives + asset ops
+  for (const op of genOps.filter((o) => o.generator === 'primitive')) {
+    const entry = GENERATOR_REGISTRY.primitive;
+    const cost = entry ? entry.estimateCost(op.params) : { vertices: 0, triangles: 0 };
+    const rawPos = Array.isArray(op.params.position) ? op.params.position : [0, 0, 0];
+    const { position: cPos } = clampToBounds(rawPos, bounds);
+    const snap = op.snapTo !== 'none' && Math.abs(rawPos[1]) < 1e-4;
+    const y = snap ? getGroundY(cPos[0], cPos[2], 0) : cPos[1];
+    proceduralObjects.push({
+      isProcedural: true,
+      objectId: null,
+      type: 'primitive',
+      name: makeProcName('primitive', op.name),
+      assetId: null,
+      position: [cPos[0], y, cPos[2]],
+      rotation: Array.isArray(op.params.rotation) ? [...op.params.rotation] : [0, 0, 0],
+      scale: [1, 1, 1],
+      snapped: snap,
+      generator: {
+        type: 'primitive',
+        version: op.version || 1,
+        seed: op.seed,
+        params: op.params,
+      },
+      edits: [],
+      cost,
+    });
+  }
+
+  // Seed occupied footprints from existing objects in target zone
   const occupied = [];
   if (worldState && resolvedZoneId && (resolvedMode === 'add_to_zone' || resolvedMode === 'replace_zone')) {
     const existing = worldState.getObjectsInZone(resolvedZoneId);
     for (const obj of existing) {
-      if (obj.type === 'group' || obj.type === 'building') continue;
+      if (
+        obj.type === 'group' ||
+        obj.type === 'building' ||
+        obj.type === 'ground' ||
+        obj.type === 'terrain' ||
+        obj.type === 'water' ||
+        obj.type === 'path'
+      ) {
+        continue;
+      }
       if (resolvedMode === 'replace_zone' && isAiObject(obj)) continue;
       const cat = obj.assetId ? assetMap.get(obj.assetId) : null;
       const scaleMax = Math.max(obj.transform.scale?.[0] || 1, obj.transform.scale?.[2] || 1);
@@ -225,6 +416,7 @@ export function expandBuildPlan(
 
   for (let opIdx = 0; opIdx < plan.ops.length; opIdx += 1) {
     const op = plan.ops[opIdx];
+    if (op.op === 'generate') continue;
     const opLabel = `Op #${opIdx + 1} (${op.op})`;
 
     if (op.op === 'place') {
@@ -236,7 +428,7 @@ export function expandBuildPlan(
       const scale = op.scale
         ? [round4(op.scale[0]), round4(op.scale[1]), round4(op.scale[2])]
         : [cat.defaultScale, cat.defaultScale, cat.defaultScale];
-      const rotation = op.rotation
+      const baseRot = op.rotation
         ? [round4(op.rotation[0]), round4(op.rotation[1]), round4(op.rotation[2])]
         : [0, 0, 0];
 
@@ -244,11 +436,16 @@ export function expandBuildPlan(
       if (clamped) {
         warnings.push(`${opLabel}: tọa độ ngoài bounds nên đã được kẹp vào trong Zone.`);
       }
-      const hasTerrain = terrains.length > 0;
-      const y =
-        cat.placement === 'ground' && (hasTerrain || Math.abs(op.position[1]) < 1e-6)
-          ? getGroundY(clampedXZ[0], clampedXZ[2], 0)
-          : clampedXZ[1];
+      const wantsSnap =
+        op.snapTo === 'ground' ||
+        (op.snapTo !== 'none' && cat.placement === 'ground' && (hasAnySurface || Math.abs(op.position[1]) < 1e-6));
+      const y = wantsSnap ? getGroundY(clampedXZ[0], clampedXZ[2], 0) : clampedXZ[1];
+
+      let rotation = baseRot;
+      if (op.alignToSlope && wantsSnap) {
+        const normal = getNormalAt(clampedXZ[0], clampedXZ[2], querySource, null);
+        rotation = computeSlopeAlignedRotation(normal, baseRot[1]);
+      }
 
       const radius = cat.footprintRadius * Math.max(scale[0], scale[2]);
       pushObject(
@@ -261,6 +458,7 @@ export function expandBuildPlan(
           rotation,
           scale,
           assetSize: [...cat.size],
+          snapped: Boolean(wantsSnap),
         },
         radius
       );
@@ -276,13 +474,29 @@ export function expandBuildPlan(
       const sMin = op.scaleRange ? Number(op.scaleRange[0]) : cat.defaultScale;
       const sMax = op.scaleRange ? Number(op.scaleRange[1]) : cat.defaultScale;
       const randomYaw = op.randomYaw !== false;
+      const wantsSnap = op.snapTo !== 'none';
+      const defaultMaxSlope =
+        cat.role === 'building' || cat.category === 'building' ? 15 : 35;
+      const maxSlope = Number.isFinite(Number(op.maxSlope))
+        ? Math.max(0, Math.min(90, Number(op.maxSlope)))
+        : defaultMaxSlope;
+      const alignToSlope = Boolean(op.alignToSlope);
+      const avoidWater = op.avoidWater !== false;
+      const avoidWaterBelow = Number.isFinite(Number(op.avoidWaterBelow))
+        ? Number(op.avoidWaterBelow)
+        : null;
+      const avoidPaths =
+        op.avoidPaths === true ||
+        typeof op.avoidPaths === 'number' ||
+        (op.avoidPaths !== false && activePaths.length > 0);
+      const pathClearance = typeof op.avoidPaths === 'number' ? Math.max(0, op.avoidPaths) : 0.6;
 
       let placedHere = 0;
       const desired = Math.min(op.count, maxObjects - objects.length);
       if (desired < op.count) {
         hitObjectCap = true;
       }
-      const maxAttempts = Math.min(Math.max(desired * 35, 120), 15000);
+      const maxAttempts = Math.min(Math.max(desired * 45, 160), 20000);
 
       for (let attempt = 0; attempt < maxAttempts && placedHere < desired; attempt += 1) {
         let rx, rz;
@@ -309,6 +523,27 @@ export function expandBuildPlan(
         if (avoidList.some((av) => pointInRegion(rx, rz, av))) {
           continue;
         }
+        if (avoidPaths && isNearAnyPath(rx, rz, pathClearance)) {
+          continue;
+        }
+
+        const groundY = wantsSnap ? getGroundY(rx, rz, 0) : 0;
+
+        if (avoidWaterBelow !== null && groundY < avoidWaterBelow) {
+          continue;
+        }
+        if (avoidWater) {
+          const wl = getEffectiveWaterLevel(rx, rz);
+          if (wl !== null && groundY < wl + 0.05) {
+            continue;
+          }
+        }
+        if (wantsSnap && maxSlope < 90) {
+          const slopeDeg = getSlopeDegreesAt(rx, rz, querySource, null);
+          if (slopeDeg > maxSlope) {
+            continue;
+          }
+        }
 
         const s = round4(sMin + rand() * (sMax - sMin));
         const yaw = randomYaw ? round4(rand() * 360) : 0;
@@ -318,15 +553,20 @@ export function expandBuildPlan(
           continue;
         }
 
-        const y = getGroundY(rx, rz, 0);
+        const rotation =
+          alignToSlope && wantsSnap
+            ? computeSlopeAlignedRotation(getNormalAt(rx, rz, querySource, null), yaw)
+            : [0, yaw, 0];
+
         const ok = pushObject(
           {
             assetId: cat.assetId,
             name: sanitizeObjectName(`${cat.name}_${String(objects.length + 1).padStart(3, '0')}`),
-            position: [round4(rx), y, round4(rz)],
-            rotation: [0, yaw, 0],
+            position: [round4(rx), groundY, round4(rz)],
+            rotation,
             scale: [s, s, s],
             assetSize: [...cat.size],
+            snapped: wantsSnap,
           },
           radius
         );
@@ -336,7 +576,7 @@ export function expandBuildPlan(
 
       if (placedHere < op.count) {
         warnings.push(
-          `${opLabel}: Đã đặt ${placedHere}/${op.count} đối tượng (${cat.name}) do khoảng trống hoặc giới hạn an toàn.`
+          `${opLabel}: Đã đặt ${placedHere}/${op.count} đối tượng (${cat.name}) do khoảng trống, độ dốc, nước hoặc giới hạn an toàn.`
         );
       }
     } else if (op.op === 'line') {
@@ -354,6 +594,7 @@ export function expandBuildPlan(
         ? [round4(op.scale[0]), round4(op.scale[1]), round4(op.scale[2])]
         : [cat.defaultScale, cat.defaultScale, cat.defaultScale];
       const radius = cat.footprintRadius * Math.max(scale[0], scale[2]);
+      const wantsSnap = op.snapTo !== 'none';
 
       let clampedAny = false;
       for (let i = 0; i < steps; i += 1) {
@@ -365,7 +606,7 @@ export function expandBuildPlan(
         const rawPos = [fx + dx * t, fy + dy * t, fz + dz * t];
         const { position: cPos, clamped } = clampToBounds(rawPos, bounds);
         if (clamped) clampedAny = true;
-        const y = getGroundY(cPos[0], cPos[2], 0);
+        const y = wantsSnap ? getGroundY(cPos[0], cPos[2], 0) : cPos[1];
         pushObject(
           {
             assetId: cat.assetId,
@@ -374,6 +615,7 @@ export function expandBuildPlan(
             rotation: [0, op.alignYaw === false ? 0 : yawDeg, 0],
             scale: [...scale],
             assetSize: [...cat.size],
+            snapped: wantsSnap,
           },
           radius
         );
@@ -393,6 +635,7 @@ export function expandBuildPlan(
         ? [round4(op.scale[0]), round4(op.scale[1]), round4(op.scale[2])]
         : [cat.defaultScale, cat.defaultScale, cat.defaultScale];
       const radius = cat.footprintRadius * Math.max(scale[0], scale[2]);
+      const wantsSnap = op.snapTo !== 'none';
       let clampedAny = false;
 
       for (let r = 0; r < rows; r += 1) {
@@ -404,7 +647,7 @@ export function expandBuildPlan(
           const rawPos = [startX + c * sx, origin[1], startZ + r * sz];
           const { position: cPos, clamped } = clampToBounds(rawPos, bounds);
           if (clamped) clampedAny = true;
-          const y = getGroundY(cPos[0], cPos[2], 0);
+          const y = wantsSnap ? getGroundY(cPos[0], cPos[2], 0) : cPos[1];
           pushObject(
             {
               assetId: cat.assetId,
@@ -413,6 +656,7 @@ export function expandBuildPlan(
               rotation: [0, 0, 0],
               scale: [...scale],
               assetSize: [...cat.size],
+              snapped: wantsSnap,
             },
             radius
           );
@@ -431,6 +675,7 @@ export function expandBuildPlan(
         ? [round4(op.scale[0]), round4(op.scale[1]), round4(op.scale[2])]
         : [cat.defaultScale, cat.defaultScale, cat.defaultScale];
       const objRadius = cat.footprintRadius * Math.max(scale[0], scale[2]);
+      const wantsSnap = op.snapTo !== 'none';
       let clampedAny = false;
 
       for (let i = 0; i < count; i += 1) {
@@ -443,7 +688,7 @@ export function expandBuildPlan(
         const z = cz + Math.sin(angle) * radiusRing;
         const { position: cPos, clamped } = clampToBounds([x, cy, z], bounds);
         if (clamped) clampedAny = true;
-        const y = getGroundY(cPos[0], cPos[2], 0);
+        const y = wantsSnap ? getGroundY(cPos[0], cPos[2], 0) : cPos[1];
         const yawDeg =
           op.faceCenter === false
             ? 0
@@ -456,6 +701,7 @@ export function expandBuildPlan(
             rotation: [0, yawDeg, 0],
             scale: [...scale],
             assetSize: [...cat.size],
+            snapped: wantsSnap,
           },
           objRadius
         );
@@ -498,7 +744,7 @@ export function expandBuildPlan(
       if (clamped) {
         warnings.push(`${opLabel}: origin của modular_building ngoài bounds nên đã kẹp vào Zone.`);
       }
-      const groundY = getGroundY(cOrigin[0], cOrigin[2], 0);
+
       const rotY = Number(op.rotationY) || 0;
       const rad = (rotY * Math.PI) / 180;
       const cos = Math.cos(rad);
@@ -509,6 +755,34 @@ export function expandBuildPlan(
       const floors = Math.max(1, Number(op.floors) || 1);
       const totalW = cols * stepX;
       const totalD = depthCols * stepZ;
+
+      const wantsSnap = op.snapTo !== 'none';
+      const maxSlopeBuilding = Number.isFinite(Number(op.maxSlope)) ? Number(op.maxSlope) : 15;
+      let groundY = cOrigin[1];
+      if (wantsSnap) {
+        const sampleOffsets = [
+          [0, 0],
+          [-totalW * 0.5, -totalD * 0.5],
+          [totalW * 0.5, -totalD * 0.5],
+          [-totalW * 0.5, totalD * 0.5],
+          [totalW * 0.5, totalD * 0.5],
+        ];
+        let sumH = 0;
+        let maxFoundSlope = 0;
+        for (const [lx, lz] of sampleOffsets) {
+          const wx = cOrigin[0] + lx * cos + lz * sin;
+          const wz = cOrigin[2] - lx * sin + lz * cos;
+          sumH += getGroundY(wx, wz, 0);
+          const sDeg = getSlopeDegreesAt(wx, wz, querySource, null);
+          if (sDeg > maxFoundSlope) maxFoundSlope = sDeg;
+        }
+        groundY = round4(sumH / sampleOffsets.length);
+        if (maxFoundSlope > maxSlopeBuilding) {
+          warnings.push(
+            `${opLabel}: nền dưới công trình có độ dốc ${round4(maxFoundSlope)}° > ${maxSlopeBuilding}°.`
+          );
+        }
+      }
 
       buildingCount += 1;
       const tempId = `bldg_temp_${opIdx}_${buildingCount}`;
@@ -523,6 +797,7 @@ export function expandBuildPlan(
           scale: [1, 1, 1],
           floors,
           tag: op.tag || 'Modular',
+          snapped: wantsSnap,
         },
         Math.max(totalW, totalD) * 0.55,
         { trackOccupied: true }
@@ -688,6 +963,17 @@ export function expandBuildPlan(
     warnings.push(`Đã chạm giới hạn tối đa ${maxObjects} Object mỗi lần Apply.`);
   }
 
+  const proceduralTypes = [...new Set(proceduralObjects.map((p) => p.type))];
+  if (environmentSpec && !proceduralTypes.includes('environment')) {
+    proceduralTypes.push('environment');
+  }
+  const proceduralCount = proceduralObjects.length + (environmentSpec ? 1 : 0);
+  const totalTriangles = proceduralObjects.reduce(
+    (sum, p) => sum + (p.cost?.triangles || 0),
+    0
+  );
+  const autoGroundNeeded = !hasAnySurface && objects.length > 0;
+
   return {
     ok: true,
     errors: [],
@@ -697,13 +983,23 @@ export function expandBuildPlan(
     seed: plan.seed,
     target: plan.target,
     objects,
+    proceduralObjects,
+    terrainEdits,
+    environment: environmentSpec,
+    missing: plan.missing || [],
+    autoGroundNeeded,
     lights,
     spawnPoints,
     triggers,
     materialOps,
     stats: {
       opCount: plan.ops.length,
-      objectCount: objects.length,
+      objectCount: objects.length + proceduralObjects.length,
+      assetObjectCount: objects.length,
+      proceduralObjectCount: proceduralObjects.length,
+      proceduralCount,
+      proceduralTypes,
+      totalTriangles,
       buildingCount,
       lightCount: lights.length,
       spawnCount: spawnPoints.length,

@@ -1,7 +1,9 @@
 /**
- * Validation Module (Phase 4 + Phase 5 Catalog & PromptHistory checks)
+ * Validation Module (Phase 4 + Phase 5 Catalog, PromptHistory & Smart Generate checks)
  * Enforces Data Integrity First across all Phase 1–5 entities.
  */
+
+import { PROCEDURAL_OBJECT_TYPES, isProceduralType } from './state.js';
 
 export function isValidVec3(vec) {
   return (
@@ -297,9 +299,16 @@ export function validateWorld(worldSnapshot) {
     if (worldSnapshot.promptHistory !== undefined && !Array.isArray(worldSnapshot.promptHistory)) {
       errors.push('promptHistory phải là một mảng hợp lệ.');
     }
+    if (
+      worldSnapshot.environment !== undefined &&
+      worldSnapshot.environment !== null &&
+      (typeof worldSnapshot.environment !== 'object' || Array.isArray(worldSnapshot.environment))
+    ) {
+      errors.push('environment phải là một object hợp lệ.');
+    }
   }
 
-  // 4. Objects / Groups / Buildings
+  // 4. Objects / Groups / Buildings / Procedural Objects
   const objectMap = new Map();
   for (let i = 0; i < worldSnapshot.objects.length; i += 1) {
     const obj = worldSnapshot.objects[i];
@@ -314,10 +323,11 @@ export function validateWorld(worldSnapshot) {
 
   for (const [objectId, obj] of objectMap.entries()) {
     const objType = obj.type ?? 'object';
-    if (!['object', 'group', 'building'].includes(objType)) {
+    if (!['object', 'group', 'building', ...PROCEDURAL_OBJECT_TYPES].includes(objType)) {
       errors.push(`Object "${objectId}" có type không hợp lệ: "${objType}".`);
     }
     const isContainer = objType === 'group' || objType === 'building';
+    const isProcedural = isProceduralType(objType);
 
     if (typeof obj.name !== 'string' || !obj.name.trim()) {
       errors.push(`Object "${objectId}" có tên rỗng hoặc không hợp lệ.`);
@@ -326,6 +336,23 @@ export function validateWorld(worldSnapshot) {
     if (isContainer) {
       if (obj.assetId !== null && obj.assetId !== undefined) {
         errors.push(`${objType} "${objectId}" phải có assetId = null.`);
+      }
+    } else if (isProcedural) {
+      if (obj.assetId !== null && obj.assetId !== undefined) {
+        errors.push(`Procedural object "${objectId}" (${objType}) phải có assetId = null.`);
+      }
+      if (
+        !obj.generator ||
+        typeof obj.generator !== 'object' ||
+        typeof obj.generator.type !== 'string' ||
+        !obj.generator.type.trim() ||
+        !obj.generator.params ||
+        typeof obj.generator.params !== 'object'
+      ) {
+        errors.push(`Procedural object "${objectId}" thiếu trường generator { type, params } hợp lệ.`);
+      }
+      if (obj.edits !== undefined && !Array.isArray(obj.edits)) {
+        errors.push(`Procedural object "${objectId}" có edits phải là mảng.`);
       }
     } else if (typeof obj.assetId !== 'string' || !assetMap.has(obj.assetId)) {
       errors.push(

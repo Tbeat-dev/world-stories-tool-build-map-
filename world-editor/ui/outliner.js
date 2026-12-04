@@ -8,11 +8,13 @@
 
 import {
   ChangeObjectZoneCommand,
+  DeleteObjectsCommand,
   DuplicateObjectCommand,
   ReparentObjectCommand,
   UpdateObjectCommand,
 } from '../commands.js';
 import { isAiObject } from '../ai/provenance.js';
+import { isProceduralObject } from '../state.js';
 import { ICONS, STRINGS } from '../strings.js';
 
 export class OutlinerController {
@@ -98,6 +100,10 @@ export class OutlinerController {
   _formatTypeLabel(obj) {
     if (obj.type === 'building') return 'Building';
     if (obj.type === 'group') return 'Group';
+    if (isProceduralObject(obj)) {
+      const cap = obj.type.charAt(0).toUpperCase() + obj.type.slice(1);
+      return `${cap} · Gen`;
+    }
     if (isAiObject(obj)) return 'AI Object';
     return 'Object';
   }
@@ -240,11 +246,12 @@ export class OutlinerController {
         }
         row.draggable = this._inlineEditingId !== obj.objectId;
 
-        // Col 1: Visibility Eye button
+        // Col 1: Visibility Eye button (progressive disclosure on hover or when hidden)
         const eyeBtn = document.createElement('button');
         eyeBtn.type = 'button';
         eyeBtn.className = `tree-eye-btn${obj.visible ? '' : ' is-hidden'}`;
-        eyeBtn.title = STRINGS.tooltips.toggleEye;
+        eyeBtn.dataset.tooltip = STRINGS.tooltips.toggleEye;
+        eyeBtn.setAttribute('aria-label', STRINGS.tooltips.toggleEye);
         eyeBtn.innerHTML = obj.visible ? ICONS.eyeOpen : ICONS.eyeOff;
         eyeBtn.addEventListener('click', (e) => {
           e.stopPropagation();
@@ -274,7 +281,11 @@ export class OutlinerController {
         // Col 3: Type icon
         const icon = document.createElement('span');
         icon.className = 'tree-icon';
-        icon.innerHTML = isContainer ? ICONS.grid : ICONS.cube;
+        icon.innerHTML = isContainer
+          ? ICONS.grid
+          : isProceduralObject(obj)
+          ? ICONS.terrain
+          : ICONS.cube;
 
         // Col 4: Label (or inline rename input)
         let labelNode;
@@ -325,7 +336,7 @@ export class OutlinerController {
             obj.type === 'building'
               ? `[B:${obj.metadata?.floors ?? 1}F] ${obj.name}`
               : obj.name;
-          nameEl.title = `${obj.name} (${obj.objectId})`;
+          nameEl.dataset.tooltip = `${obj.name} (${obj.objectId})`;
           nameEl.addEventListener('dblclick', (e) => {
             e.stopPropagation();
             this.startInlineRename(obj.objectId);
@@ -333,13 +344,55 @@ export class OutlinerController {
           labelNode = nameEl;
         }
 
-        // Col 5: Type label
+        // Col 5: Type label + progressive-disclosure hover actions
+        const rightSlot = document.createElement('div');
+        rightSlot.className = 'tree-right-slot';
+
         const typeEl = document.createElement('span');
         typeEl.className = 'tree-type-col';
         typeEl.textContent = this._formatTypeLabel(obj);
-        typeEl.title = obj.objectId;
 
-        row.append(eyeBtn, toggleEl, icon, labelNode, typeEl);
+        const hoverActions = document.createElement('div');
+        hoverActions.className = 'tree-hover-actions';
+
+        const dupRowBtn = document.createElement('button');
+        dupRowBtn.type = 'button';
+        dupRowBtn.className = 'tree-action-btn';
+        dupRowBtn.dataset.tooltip = STRINGS.tooltips.duplicate;
+        dupRowBtn.setAttribute('aria-label', `Duplicate ${obj.name}`);
+        dupRowBtn.innerHTML = ICONS.duplicate;
+        dupRowBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          try {
+            ui.commandManager.execute(
+              new DuplicateObjectCommand({ objectIds: [obj.objectId] })
+            );
+          } catch (err) {
+            ui.showToast(err.message, true);
+          }
+        });
+
+        const delRowBtn = document.createElement('button');
+        delRowBtn.type = 'button';
+        delRowBtn.className = 'tree-action-btn danger';
+        delRowBtn.dataset.tooltip = STRINGS.tooltips.delete;
+        delRowBtn.setAttribute('aria-label', `Delete ${obj.name}`);
+        delRowBtn.innerHTML = ICONS.trash;
+        delRowBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          try {
+            ui.commandManager.execute(
+              new DeleteObjectsCommand({ objectIds: [obj.objectId] })
+            );
+          } catch (err) {
+            ui.showToast(err.message, true);
+          }
+        });
+
+        hoverActions.append(dupRowBtn, delRowBtn);
+        rightSlot.append(typeEl, hoverActions);
+
+        row.append(eyeBtn, toggleEl, icon, labelNode, rightSlot);
 
         row.addEventListener('click', (e) => {
           if (this._inlineEditingId === obj.objectId) return;

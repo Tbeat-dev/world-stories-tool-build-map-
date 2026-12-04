@@ -16,13 +16,18 @@ import {
   ChangeObjectZoneCommand,
   DuplicateObjectCommand,
   ReparentObjectCommand,
+  ResnapToSurfaceCommand,
+  SetEnvironmentCommand,
   UpdateObjectCollisionCommand,
   UpdateObjectCommand,
   UpdateObjectsBatchCommand,
+  UpdateProceduralParamsCommand,
   runWorldTransaction,
 } from '../commands.js';
+import { GENERATOR_REGISTRY, getDefaultGeneratorParams } from '../ai/generators/registry.js';
 import { isAiObject, isEditedAiObject } from '../ai/provenance.js';
-import { ICONS, STRINGS } from '../strings.js';
+import { isProceduralObject } from '../state.js';
+import { ICONS, STRINGS, resolveCssVarHex } from '../strings.js';
 
 const DETAILS_ACCORDION_KEY = 'tbeat_ue5_details_acc_v1';
 
@@ -38,6 +43,7 @@ export class DetailsController {
     this.searchQuery = '';
     this.accordionState = {
       transform: true,
+      procedural: true,
       rendering: true,
       asset: true,
       hierarchy: true,
@@ -46,6 +52,8 @@ export class DetailsController {
       general: true,
       advanced: false,
     };
+    this._pendingResnapZoneId = null;
+    this._procDebounceTimer = null;
     this._loadAccordionState();
   }
 
@@ -180,6 +188,10 @@ export class DetailsController {
       if (ui.el.btnInspectorLock) ui.el.btnInspectorLock.style.display = 'none';
       if (ui.el.inspectorTabs) ui.el.inspectorTabs.style.display = 'none';
       body.innerHTML = `<div class="inspector-empty">${ICONS.cube}<span>${STRINGS.empty.inspector}</span></div>`;
+      const env = ws.getEnvironment();
+      if (env) {
+        body.appendChild(this._buildEnvironmentSummaryCard(env));
+      }
       return;
     }
 
@@ -206,9 +218,8 @@ export class DetailsController {
 
           const head = document.createElement('div');
           head.className = 'tf-row-head';
-          const lbl = document.createElement('label');
-          lbl.className = 'field-label';
-          lbl.style.marginBottom = '0';
+          const lbl = document.createElement('span');
+          lbl.className = 'tf-row-title';
           lbl.textContent = labelText;
 
           const actions = document.createElement('div');
@@ -220,7 +231,7 @@ export class DetailsController {
             spaceBtn.id = 'btn-details-loc-space';
             spaceBtn.className = `tf-mini-btn${this.locationSpace === 'local' ? ' active' : ''}`;
             spaceBtn.textContent = this.locationSpace === 'local' ? 'Local' : 'World';
-            spaceBtn.title = 'Chuyển Location giữa World và Local';
+            spaceBtn.dataset.tooltip = 'Toggle World / Local Space';
             spaceBtn.addEventListener('click', () => {
               this.locationSpace = this.locationSpace === 'world' ? 'local' : 'world';
               this.render();
@@ -232,9 +243,10 @@ export class DetailsController {
             const lockBtn = document.createElement('button');
             lockBtn.type = 'button';
             lockBtn.id = 'btn-details-scale-lock';
-            lockBtn.className = `tf-mini-btn${this.uniformScaleLock ? ' active' : ''}`;
-            lockBtn.textContent = '🔗';
-            lockBtn.title = 'Khóa tỉ lệ đồng nhất (Uniform Scale)';
+            lockBtn.className = `tf-mini-btn icon-only${this.uniformScaleLock ? ' active' : ''}`;
+            lockBtn.innerHTML = ICONS.link;
+            lockBtn.dataset.tooltip = 'Uniform Scale Lock';
+            lockBtn.setAttribute('aria-label', 'Uniform Scale Lock');
             lockBtn.addEventListener('click', () => {
               this.uniformScaleLock = !this.uniformScaleLock;
               lockBtn.classList.toggle('active', this.uniformScaleLock);
@@ -245,9 +257,10 @@ export class DetailsController {
           const resetBtn = document.createElement('button');
           resetBtn.type = 'button';
           resetBtn.id = `btn-details-reset-${key}`;
-          resetBtn.className = 'tf-mini-btn';
-          resetBtn.textContent = '↺';
-          resetBtn.title = `Reset ${labelText} về mặc định`;
+          resetBtn.className = 'tf-mini-btn icon-only';
+          resetBtn.innerHTML = ICONS.refresh;
+          resetBtn.dataset.tooltip = `Reset ${labelText}`;
+          resetBtn.setAttribute('aria-label', `Reset ${labelText}`);
           resetBtn.disabled = ui.transformLocked;
           resetBtn.addEventListener('click', () => {
             const latest = ws.getObject(obj.objectId);
@@ -281,13 +294,14 @@ export class DetailsController {
             const tag = document.createElement('span');
             tag.className = `axis-tag ${axisClasses[idx]}`;
             tag.dataset.scrub = `${key}-${axis.toLowerCase()}`;
-            tag.title = STRINGS.tooltips.scrubAxis;
+            tag.dataset.tooltip = STRINGS.tooltips.scrubAxis;
             tag.textContent = axis;
 
             const input = document.createElement('input');
             input.type = 'text';
             input.inputMode = 'decimal';
             input.id = `inspector-${key}-${axis.toLowerCase()}`;
+            input.placeholder = '0.0';
             input.value = String(formatNum(values[idx]));
             input.disabled = ui.transformLocked;
 
@@ -419,6 +433,12 @@ export class DetailsController {
     );
     if (tfAcc) body.appendChild(tfAcc);
 
+    const isProc = isProceduralObject(obj);
+    if (isProc) {
+      const procAcc = this._buildProceduralSection(obj);
+      if (procAcc) body.appendChild(procAcc);
+    }
+
     // 2. Rendering Section
     const isContainer = obj.type === 'group' || obj.type === 'building';
     const renAcc = this._buildAccordion(
@@ -448,23 +468,25 @@ export class DetailsController {
         visRow.appendChild(visLabel);
         accBody.appendChild(visRow);
 
-        if (!isContainer) {
+        if (!isContainer && !isProc) {
           const mats = ws.getMaterials();
           const matRow = document.createElement('div');
           matRow.className = 'field-row';
           matRow.dataset.searchTerms = 'material override shader color roughness metalness';
           const matSelOpts = [
-            `<option value="">Mặc định Asset (null)</option>`,
+            `<option value="">Material: Default</option>`,
             ...mats.map(
               (m) =>
-                `<option value="${ui._escape(m.materialId)}"${obj.materialRef === m.materialId ? ' selected' : ''}>${ui._escape(m.name)} (${ui._escape(m.color)})</option>`
+                `<option value="${ui._escape(m.materialId)}"${obj.materialRef === m.materialId ? ' selected' : ''}>${ui._escape(m.name)}</option>`
             ),
           ].join('');
           matRow.innerHTML = `
-            <label class="field-label">Material Override</label>
             <div style="display:flex;gap:4px;">
-              <select id="insp-mat-select" style="flex:1;">${matSelOpts}</select>
-              <button id="insp-mat-mgr-btn" type="button">Quản lý</button>
+              <div class="input-prefix-wrap" style="flex:1;" data-tooltip="Material Override">
+                <span class="input-prefix">Mat</span>
+                <select id="insp-mat-select" aria-label="Material Override">${matSelOpts}</select>
+              </div>
+              <button id="insp-mat-mgr-btn" class="icon-btn" type="button" data-tooltip="Material Manager" aria-label="Material Manager">${ICONS.settings}</button>
             </div>
           `;
           accBody.appendChild(matRow);
@@ -513,13 +535,16 @@ export class DetailsController {
         assetRow.className = 'field-row';
         assetRow.dataset.searchTerms = 'asset glb gltf model mesh browse';
         if (isContainer) {
-          assetRow.innerHTML = `<label class="field-label">Static Mesh / Asset</label><div class="readonly-value">null (${obj.type === 'building' ? 'Building' : 'Group'} container)</div>`;
+          assetRow.innerHTML = `<div class="readonly-value">${obj.type === 'building' ? 'Building' : 'Group'}</div>`;
+        } else if (isProc) {
+          const genType = obj.generator?.type || obj.type;
+          const genVer = obj.generator?.version || 1;
+          assetRow.innerHTML = `<div class="readonly-value">${ui._escape(genType)} · v${genVer}</div>`;
         } else {
           assetRow.innerHTML = `
-            <label class="field-label">assetId • Used by: <strong>${assetUsedBy}</strong> Instance(s)</label>
             <div class="readonly-row">
-              <div class="readonly-value">${ui._escape(obj.assetId)}${asset ? ` (${ui._escape(asset.name)})` : ''}</div>
-              <button id="btn-browse-to-asset" type="button" title="Mở và định vị Asset trong Content Browser">🔍 Browse</button>
+              <div class="readonly-value" data-tooltip="${ui._escape(obj.assetId)} • ${assetUsedBy} inst">${ui._escape(asset ? asset.name : obj.assetId)} (${assetUsedBy})</div>
+              <button id="btn-browse-to-asset" class="icon-btn" type="button" data-tooltip="Browse to Asset" aria-label="Browse to Asset">${ICONS.search}</button>
             </div>
           `;
           assetRow.querySelector('#btn-browse-to-asset')?.addEventListener('click', () => {
@@ -528,7 +553,7 @@ export class DetailsController {
         }
         accBody.appendChild(assetRow);
       },
-      { searchTerms: 'asset static mesh model browse' }
+      { searchTerms: 'asset static mesh model browse procedural generator' }
     );
     if (assetAcc) body.appendChild(assetAcc);
 
@@ -542,35 +567,46 @@ export class DetailsController {
         const idRow = document.createElement('div');
         idRow.className = 'field-row';
         idRow.dataset.searchTerms = 'objectid id copy type';
-        const idLbl = document.createElement('label');
-        idLbl.className = 'field-label';
-        idLbl.textContent = `objectId (${obj.type === 'building' ? 'Building' : obj.type === 'group' ? 'Group' : 'Object'})`;
+        const typeDesc =
+          obj.type === 'building'
+            ? 'Building'
+            : obj.type === 'group'
+            ? 'Group'
+            : isProc
+            ? `${obj.type} · procedural`
+            : 'Object';
         const roWrap = document.createElement('div');
         roWrap.className = 'readonly-row';
         const idVal = document.createElement('div');
         idVal.className = 'readonly-value';
+        idVal.dataset.tooltip = typeDesc;
         idVal.textContent = obj.objectId;
         const copyBtn = document.createElement('button');
         copyBtn.type = 'button';
         copyBtn.className = 'icon-btn';
-        copyBtn.title = STRINGS.tooltips.copyId;
+        copyBtn.dataset.tooltip = STRINGS.tooltips.copyId;
+        copyBtn.setAttribute('aria-label', STRINGS.tooltips.copyId);
         copyBtn.innerHTML = ICONS.copy;
         copyBtn.addEventListener('click', () => {
           navigator.clipboard?.writeText(obj.objectId);
           ui.showToast(`Đã sao chép ${obj.objectId}`);
         });
         roWrap.append(idVal, copyBtn);
-        idRow.append(idLbl, roWrap);
+        idRow.appendChild(roWrap);
 
         const nameRow = document.createElement('div');
         nameRow.className = 'field-row';
         nameRow.dataset.searchTerms = 'name label rename';
-        const nameLabel = document.createElement('label');
-        nameLabel.className = 'field-label';
-        nameLabel.textContent = 'Name';
+        const nameWrap = document.createElement('div');
+        nameWrap.className = 'input-prefix-wrap';
+        nameWrap.dataset.tooltip = 'Object Name';
+        const namePrefix = document.createElement('span');
+        namePrefix.className = 'input-prefix';
+        namePrefix.textContent = 'Name';
         const nameInput = document.createElement('input');
         nameInput.type = 'text';
         nameInput.id = 'inspector-name';
+        nameInput.placeholder = 'Name';
         nameInput.value = obj.name;
         nameInput.addEventListener('change', () => {
           try {
@@ -586,16 +622,21 @@ export class DetailsController {
             nameInput.value = obj.name;
           }
         });
-        nameRow.append(nameLabel, nameInput);
+        nameWrap.append(namePrefix, nameInput);
+        nameRow.appendChild(nameWrap);
 
         const parentRow = document.createElement('div');
         parentRow.className = 'field-row';
         parentRow.dataset.searchTerms = 'parent hierarchy root';
-        const parentLabel = document.createElement('label');
-        parentLabel.className = 'field-label';
-        parentLabel.textContent = 'Parent (cùng Zone)';
+        const parentWrap = document.createElement('div');
+        parentWrap.className = 'input-prefix-wrap';
+        parentWrap.dataset.tooltip = 'Parent Object';
+        const parentPrefix = document.createElement('span');
+        parentPrefix.className = 'input-prefix';
+        parentPrefix.textContent = 'Parent';
         const parentSelect = document.createElement('select');
         parentSelect.id = 'inspector-parent';
+        parentSelect.setAttribute('aria-label', 'Parent');
         const rootOpt = document.createElement('option');
         rootOpt.value = '';
         rootOpt.textContent = 'Root (null)';
@@ -624,23 +665,25 @@ export class DetailsController {
             parentSelect.value = obj.parentId || '';
           }
         });
-        parentRow.append(parentLabel, parentSelect);
+        parentWrap.append(parentPrefix, parentSelect);
+        parentRow.appendChild(parentWrap);
 
         const childRow = document.createElement('div');
         childRow.className = 'field-row';
         childRow.dataset.searchTerms = 'children child hierarchy';
-        const childrenLabel = document.createElement('label');
-        childrenLabel.className = 'field-label';
-        childrenLabel.textContent = `Children count: ${children.length}`;
         const childrenWrap = document.createElement('div');
         childrenWrap.className = 'children-chips';
         if (children.length === 0) {
           const none = document.createElement('span');
           none.style.color = 'var(--text-faint)';
           none.style.fontSize = '11px';
-          none.textContent = 'Không có Children';
+          none.textContent = 'No children';
           childrenWrap.appendChild(none);
+          childRow.appendChild(childrenWrap);
         } else {
+          const childHdr = document.createElement('div');
+          childHdr.className = 'tf-row-head';
+          childHdr.innerHTML = `<span class="tf-row-title">Children (${children.length})</span>`;
           for (const child of children) {
             const chip = document.createElement('button');
             chip.type = 'button';
@@ -651,8 +694,8 @@ export class DetailsController {
             });
             childrenWrap.appendChild(chip);
           }
+          childRow.append(childHdr, childrenWrap);
         }
-        childRow.append(childrenLabel, childrenWrap);
 
         accBody.append(idRow, nameRow, parentRow, childRow);
       },
@@ -664,16 +707,20 @@ export class DetailsController {
     const zones = ws.getZones();
     const zcAcc = this._buildAccordion(
       'zoneCollision',
-      'Zone & Collision',
+      'Zone',
       (accBody) => {
         const zoneRow = document.createElement('div');
         zoneRow.className = 'field-row';
         zoneRow.dataset.searchTerms = 'zone area level';
-        const zoneLbl = document.createElement('label');
-        zoneLbl.className = 'field-label';
-        zoneLbl.textContent = 'Zone';
+        const zoneWrap = document.createElement('div');
+        zoneWrap.className = 'input-prefix-wrap';
+        zoneWrap.dataset.tooltip = 'Object Zone';
+        const zonePrefix = document.createElement('span');
+        zonePrefix.className = 'input-prefix';
+        zonePrefix.textContent = 'Zone';
         const zoneSelect = document.createElement('select');
         zoneSelect.id = 'inspector-zone';
+        zoneSelect.setAttribute('aria-label', 'Zone');
         for (const z of zones) {
           const opt = document.createElement('option');
           opt.value = z.zoneId;
@@ -694,7 +741,8 @@ export class DetailsController {
             zoneSelect.value = obj.zoneId;
           }
         });
-        zoneRow.append(zoneLbl, zoneSelect);
+        zoneWrap.append(zonePrefix, zoneSelect);
+        zoneRow.appendChild(zoneWrap);
         accBody.appendChild(zoneRow);
 
         if (!isContainer) {
@@ -703,12 +751,14 @@ export class DetailsController {
           colRow.className = 'field-row';
           colRow.dataset.searchTerms = 'collision physics box bounds';
           colRow.innerHTML = `
-            <label class="field-label">Collision</label>
-            <div style="display:flex;gap:6px;align-items:center;">
-              <select id="insp-col-type" style="width:92px;">
-                <option value="box"${col.type === 'box' ? ' selected' : ''}>Box</option>
-                <option value="none"${col.type === 'none' ? ' selected' : ''}>None</option>
-              </select>
+            <div style="display:flex;gap:4px;align-items:center;">
+              <div class="input-prefix-wrap" style="width:116px;" data-tooltip="Collision Mode">
+                <span class="input-prefix">Col</span>
+                <select id="insp-col-type" aria-label="Collision Type">
+                  <option value="box"${col.type === 'box' ? ' selected' : ''}>Box</option>
+                  <option value="none"${col.type === 'none' ? ' selected' : ''}>None</option>
+                </select>
+              </div>
               <span class="readonly-value" style="flex:1;">[${(col.size || [0, 0, 0]).join(', ')}]</span>
             </div>
           `;
@@ -729,10 +779,9 @@ export class DetailsController {
           pfRow.className = 'field-row';
           pfRow.dataset.searchTerms = 'prefab link blueprint';
           pfRow.innerHTML = `
-            <label class="field-label">Prefab Link</label>
-            <div style="display:flex;gap:4px;align-items:center;">
-              <span class="readonly-value" style="flex:1;">${ui._escape(pf?.name || obj.prefabRef.prefabId)}</span>
-              <button id="insp-edit-prefab" type="button">Edit</button>
+            <div class="readonly-row">
+              <span class="readonly-value" data-tooltip="Prefab">${ui._escape(pf?.name || obj.prefabRef.prefabId)}</span>
+              <button id="insp-edit-prefab" class="icon-btn" type="button" data-tooltip="Edit Prefab" aria-label="Edit Prefab">${ICONS.edit}</button>
             </div>
           `;
           accBody.appendChild(pfRow);
@@ -748,17 +797,22 @@ export class DetailsController {
     // 6. Tags / Metadata Section
     const metaAcc = this._buildAccordion(
       'metadata',
-      'Tags / Metadata',
+      'Metadata',
       (accBody) => {
         if (obj.type === 'building') {
           const bRow = document.createElement('div');
           bRow.className = 'field-row';
           bRow.dataset.searchTerms = 'building floors tag metadata';
           bRow.innerHTML = `
-            <label class="field-label">Building Metadata</label>
-            <div style="display:flex;gap:6px;">
-              <input id="insp-bldg-floors" type="number" min="1" step="1" value="${Number(obj.metadata?.floors ?? 1)}" style="width:68px;" title="Số tầng" />
-              <input id="insp-bldg-tag" type="text" value="${ui._escape(obj.metadata?.tag ?? 'Building')}" placeholder="Tag" style="flex:1;" />
+            <div style="display:flex;gap:4px;">
+              <div class="input-prefix-wrap" style="width:76px;" data-tooltip="Building Floors">
+                <span class="input-prefix">Flr</span>
+                <input id="insp-bldg-floors" type="number" min="1" step="1" value="${Number(obj.metadata?.floors ?? 1)}" placeholder="1" aria-label="Floors" />
+              </div>
+              <div class="input-prefix-wrap" style="flex:1;" data-tooltip="Building Tag">
+                <span class="input-prefix">Tag</span>
+                <input id="insp-bldg-tag" type="text" value="${ui._escape(obj.metadata?.tag ?? 'Building')}" placeholder="Tag" aria-label="Tag" />
+              </div>
             </div>
           `;
           accBody.appendChild(bRow);
@@ -789,7 +843,7 @@ export class DetailsController {
           const emptyMeta = document.createElement('div');
           emptyMeta.style.color = 'var(--text-faint)';
           emptyMeta.style.fontSize = '11px';
-          emptyMeta.textContent = 'Metadata trống ({})';
+          emptyMeta.textContent = 'No metadata';
           metaRow.appendChild(emptyMeta);
         } else {
           const tbl = document.createElement('div');
@@ -810,7 +864,7 @@ export class DetailsController {
     if (this.searchQuery && body.children.length === 0) {
       const empty = document.createElement('div');
       empty.className = 'inspector-empty';
-      empty.textContent = `Không tìm thấy thuộc tính khớp "${this.searchQuery}".`;
+      empty.innerHTML = `${ICONS.search}<span>No matches</span>`;
       body.appendChild(empty);
     }
   }
@@ -849,31 +903,33 @@ export class DetailsController {
 
     body.innerHTML = `
       <div class="accordion-group">
-        <div class="accordion-header"><span>Multi-Select (${selectedObjs.length} Objects)</span></div>
+        <div class="accordion-header"><span>Selection (${selectedObjs.length})</span></div>
         <div class="accordion-body">
           <div class="children-chips">${chips}</div>
           <div class="field-row" style="margin-top:8px;">
-            <label class="field-label">Batch Location (đặt cùng tọa độ)</label>
+            <div class="tf-row-head"><span class="tf-row-title">Location</span></div>
             <div class="vec3-grid">
-              <div class="vec3-cell"><span class="axis-tag axis-x">X</span><input id="multi-pos-x" type="text" placeholder="—" value="${samePosX ? selectedObjs[0].transform.position[0] : ''}" /></div>
-              <div class="vec3-cell"><span class="axis-tag axis-y">Y</span><input id="multi-pos-y" type="text" placeholder="—" value="${samePosY ? selectedObjs[0].transform.position[1] : ''}" /></div>
-              <div class="vec3-cell"><span class="axis-tag axis-z">Z</span><input id="multi-pos-z" type="text" placeholder="—" value="${samePosZ ? selectedObjs[0].transform.position[2] : ''}" /></div>
+              <div class="vec3-cell"><span class="axis-tag axis-x">X</span><input id="multi-pos-x" type="text" placeholder="0.0" value="${samePosX ? selectedObjs[0].transform.position[0] : ''}" /></div>
+              <div class="vec3-cell"><span class="axis-tag axis-y">Y</span><input id="multi-pos-y" type="text" placeholder="0.0" value="${samePosY ? selectedObjs[0].transform.position[1] : ''}" /></div>
+              <div class="vec3-cell"><span class="axis-tag axis-z">Z</span><input id="multi-pos-z" type="text" placeholder="0.0" value="${samePosZ ? selectedObjs[0].transform.position[2] : ''}" /></div>
             </div>
           </div>
           <div class="field-row">
             <label class="checkbox-row">
               <input id="multi-visible" type="checkbox" ${allVis ? 'checked' : ''} />
-              <span>Visible (${selectedObjs.length} Objects)</span>
+              <span>Visible (${selectedObjs.length})</span>
             </label>
           </div>
           <div class="field-row">
-            <label class="field-label">Batch Zone</label>
-            <select id="multi-zone">${zoneOpts}</select>
+            <div class="input-prefix-wrap" data-tooltip="Batch Zone">
+              <span class="input-prefix">Zone</span>
+              <select id="multi-zone" aria-label="Batch Zone">${zoneOpts}</select>
+            </div>
           </div>
-          <div style="display:flex;gap:6px;margin-top:10px;flex-wrap:wrap;">
-            <button id="insp-multi-group" class="primary" type="button">Group (${selectedObjs.length})</button>
-            <button id="insp-multi-dup" type="button">Duplicate</button>
-            <button id="insp-multi-del" class="danger" type="button">Delete</button>
+          <div style="display:flex;gap:4px;margin-top:8px;flex-wrap:wrap;">
+            <button id="insp-multi-group" class="primary" type="button" data-tooltip="Group Selected">Group</button>
+            <button id="insp-multi-dup" class="icon-btn" type="button" data-tooltip="Duplicate (Ctrl+D)" aria-label="Duplicate">${ICONS.duplicate}</button>
+            <button id="insp-multi-del" class="icon-btn danger" type="button" data-tooltip="Delete (Del)" aria-label="Delete">${ICONS.trash}</button>
           </div>
         </div>
       </div>
@@ -949,5 +1005,482 @@ export class DetailsController {
     body.querySelector('#insp-multi-del')?.addEventListener('click', () => {
       ui.requestDeleteMultiple(selection);
     });
+  }
+
+  _buildEnvironmentSummaryCard(env) {
+    const ui = this.ui;
+    const entry = GENERATOR_REGISTRY.environment;
+    const card = document.createElement('div');
+    card.className = 'accordion-group';
+    card.innerHTML = `
+      <div class="accordion-header"><span>Environment</span></div>
+      <div class="accordion-body">
+        <div class="field-row">
+          <div class="input-prefix-wrap" data-tooltip="Time of Day">
+            <span class="input-prefix">Time</span>
+            <select id="env-time-of-day" aria-label="Time of Day">
+              ${entry.schema.fields.timeOfDay.options
+                .map(
+                  (opt) =>
+                    `<option value="${opt}"${env.timeOfDay === opt ? ' selected' : ''}>${opt}</option>`
+                )
+                .join('')}
+            </select>
+          </div>
+        </div>
+        <div class="form-grid-2 field-row">
+          <div class="input-prefix-wrap" data-tooltip="Sun Intensity">
+            <span class="input-prefix">Sun</span>
+            <input id="env-sun-intensity" type="number" min="0" max="10" step="0.1" value="${Number(env.sunIntensity ?? 2)}" placeholder="2.0" aria-label="Sun Intensity" />
+          </div>
+          <div class="input-prefix-wrap" data-tooltip="Ambient Light">
+            <span class="input-prefix">Amb</span>
+            <input id="env-ambient" type="number" min="0" max="4" step="0.05" value="${Number(env.ambient ?? 0.75)}" placeholder="0.75" aria-label="Ambient" />
+          </div>
+        </div>
+        <div class="field-row">
+          <div class="input-prefix-wrap" data-tooltip="Fog Density">
+            <span class="input-prefix">Fog</span>
+            <input id="env-fog-density" type="number" min="0" max="0.05" step="0.0005" value="${Number(env.fog?.density ?? 0.0025)}" placeholder="0.0025" aria-label="Fog Density" />
+          </div>
+        </div>
+        <div style="display:flex;gap:4px;margin-top:6px;">
+          <button id="env-apply-btn" class="primary" type="button" style="flex:1;" data-tooltip="Apply Environment">Apply</button>
+          <button id="env-reset-btn" class="icon-btn danger" type="button" data-tooltip="Reset Environment" aria-label="Reset Environment">${ICONS.refresh}</button>
+        </div>
+      </div>
+    `;
+
+    card.querySelector('#env-apply-btn')?.addEventListener('click', () => {
+      const timeOfDay = card.querySelector('#env-time-of-day')?.value || env.timeOfDay;
+      const sunIntensity = Number(card.querySelector('#env-sun-intensity')?.value);
+      const ambient = Number(card.querySelector('#env-ambient')?.value);
+      const density = Number(card.querySelector('#env-fog-density')?.value);
+      const { params } = entry.validate({
+        ...env,
+        timeOfDay,
+        sunIntensity,
+        ambient,
+        fog: { ...(env.fog || {}), density },
+      });
+      ui.commandManager.execute(
+        new SetEnvironmentCommand({ environment: params, label: 'Update World Environment' })
+      );
+    });
+
+    card.querySelector('#env-reset-btn')?.addEventListener('click', () => {
+      ui.commandManager.execute(
+        new SetEnvironmentCommand({ environment: null, label: 'Reset World Environment' })
+      );
+    });
+
+    return card;
+  }
+
+  _buildProceduralSection(obj) {
+    const ui = this.ui;
+    const ws = ui.worldState;
+    const gen = obj.generator || {};
+    const entry = GENERATOR_REGISTRY[gen.type];
+    if (!entry) return null;
+
+    const params = gen.params || {};
+    const cost = entry.estimateCost(params);
+
+    const commitUpdate = (paramsPatch, nextSeed = undefined, { mayChangeHeight = false, debounce = false } = {}) => {
+      const run = () => {
+        const latest = ws.getObject(obj.objectId);
+        if (!latest) return;
+        const hasSnappedInZone =
+          mayChangeHeight &&
+          (latest.type === 'terrain' || latest.type === 'ground') &&
+          ws.getObjectsInZone(latest.zoneId).some(
+            (o) => o.objectId !== latest.objectId && o.metadata?.snapped === true
+          );
+        if (hasSnappedInZone) {
+          this._pendingResnapZoneId = latest.zoneId;
+        }
+        ui.commandManager.execute(
+          new UpdateProceduralParamsCommand({
+            objectId: obj.objectId,
+            paramsPatch,
+            seed: nextSeed,
+          })
+        );
+      };
+
+      clearTimeout(this._procDebounceTimer);
+      if (debounce) {
+        this._procDebounceTimer = setTimeout(run, 180);
+      } else {
+        run();
+      }
+    };
+
+    return this._buildAccordion(
+      'procedural',
+      `Procedural: ${entry.schema?.label || gen.type}`,
+      (accBody) => {
+        const costBar = document.createElement('div');
+        costBar.className = 'proc-cost-bar';
+        costBar.innerHTML = `<span>~${cost.triangles.toLocaleString()} tris • ${cost.vertices.toLocaleString()} verts</span><span>v${gen.version || 1}</span>`;
+        accBody.appendChild(costBar);
+
+        if (
+          this._pendingResnapZoneId &&
+          this._pendingResnapZoneId === obj.zoneId &&
+          (obj.type === 'terrain' || obj.type === 'ground')
+        ) {
+          const snappedCount = ws
+            .getObjectsInZone(obj.zoneId)
+            .filter((o) => o.objectId !== obj.objectId && o.metadata?.snapped === true).length;
+          if (snappedCount > 0) {
+            const banner = document.createElement('div');
+            banner.className = 'proc-resnap-banner';
+            banner.id = 'proc-resnap-banner';
+            banner.innerHTML = `
+              <span>Cập nhật vị trí ${snappedCount} Object đã bám địa hình theo địa hình mới?</span>
+              <div style="display:flex;gap:4px;">
+                <button id="btn-proc-resnap-yes" class="primary" type="button">Cập nhật</button>
+                <button id="btn-proc-resnap-no" type="button">Giữ nguyên</button>
+              </div>
+            `;
+            banner.querySelector('#btn-proc-resnap-yes')?.addEventListener('click', () => {
+              this._pendingResnapZoneId = null;
+              ui.commandManager.execute(new ResnapToSurfaceCommand({ zoneId: obj.zoneId }));
+              ui.showToast(`Đã cập nhật vị trí ${snappedCount} Object theo địa hình mới.`);
+            });
+            banner.querySelector('#btn-proc-resnap-no')?.addEventListener('click', () => {
+              this._pendingResnapZoneId = null;
+              this.render();
+            });
+            accBody.appendChild(banner);
+          }
+        }
+
+        const heightFields = new Set(['size', 'center', 'resolution', 'maxHeight', 'noise']);
+
+        const renderField = (fieldKey, spec, currentVal, onChangeVal) => {
+          const mayChangeHeight = heightFields.has(fieldKey) || fieldKey.startsWith('noise.');
+          const row = document.createElement('div');
+          row.className = 'field-row';
+          row.dataset.searchTerms = `procedural ${gen.type} ${fieldKey} ${spec.label || ''}`;
+          const fieldLabel = spec.label || fieldKey;
+          const shortPrefix = fieldLabel.length > 10 ? fieldKey.split('.').pop().slice(0, 6) : fieldLabel;
+
+          if (spec.type === 'select') {
+            const wrap = document.createElement('div');
+            wrap.className = 'input-prefix-wrap';
+            wrap.dataset.tooltip = fieldLabel;
+            const prefix = document.createElement('span');
+            prefix.className = 'input-prefix';
+            prefix.textContent = shortPrefix;
+            const sel = document.createElement('select');
+            sel.id = `proc-field-${fieldKey}`;
+            sel.setAttribute('aria-label', fieldLabel);
+            for (const optVal of spec.options || []) {
+              const opt = document.createElement('option');
+              opt.value = String(optVal);
+              opt.textContent = String(optVal);
+              if (String(currentVal) === String(optVal)) opt.selected = true;
+              sel.appendChild(opt);
+            }
+            sel.addEventListener('change', () => {
+              const next = typeof spec.options?.[0] === 'number' ? Number(sel.value) : sel.value;
+              onChangeVal(next, { mayChangeHeight });
+            });
+            wrap.append(prefix, sel);
+            row.appendChild(wrap);
+          } else if (spec.type === 'boolean') {
+            const chkLbl = document.createElement('label');
+            chkLbl.className = 'checkbox-row';
+            const cb = document.createElement('input');
+            cb.type = 'checkbox';
+            cb.id = `proc-field-${fieldKey}`;
+            cb.checked = Boolean(currentVal);
+            cb.addEventListener('change', () => {
+              onChangeVal(cb.checked, { mayChangeHeight });
+            });
+            const sp = document.createElement('span');
+            sp.textContent = fieldLabel;
+            chkLbl.append(cb, sp);
+            row.appendChild(chkLbl);
+          } else if (spec.type === 'vec2') {
+            const head = document.createElement('div');
+            head.className = 'tf-row-head';
+            head.innerHTML = `<span class="tf-row-title">${ui._escape(fieldLabel)}</span>`;
+            const grid = document.createElement('div');
+            grid.className = 'proc-vec2-grid';
+            const vals = Array.isArray(currentVal) ? currentVal : spec.default || [0, 0];
+            const axes = fieldKey === 'size' ? ['W', 'D'] : ['X', 'Z'];
+            const inputs = axes.map((ax, idx) => {
+              const cell = document.createElement('div');
+              cell.className = 'vec3-cell';
+              const tag = document.createElement('span');
+              tag.className = `axis-tag ${idx === 0 ? 'axis-x' : 'axis-z'}`;
+              tag.textContent = ax;
+              const inp = document.createElement('input');
+              inp.type = 'number';
+              inp.id = `proc-field-${fieldKey}-${idx}`;
+              inp.min = String(spec.min?.[idx] ?? -10000);
+              inp.max = String(spec.max?.[idx] ?? 10000);
+              inp.step = '1';
+              inp.placeholder = '0';
+              inp.value = String(formatNum(Number(vals[idx] ?? 0)));
+              cell.append(tag, inp);
+              grid.appendChild(cell);
+              return inp;
+            });
+            const commitVec2 = () => {
+              const v0 = Number(inputs[0].value);
+              const v1 = Number(inputs[1].value);
+              if (Number.isFinite(v0) && Number.isFinite(v1)) {
+                onChangeVal([v0, v1], { mayChangeHeight });
+              }
+            };
+            inputs.forEach((inp) => inp.addEventListener('change', commitVec2));
+            row.append(head, grid);
+          } else if (spec.type === 'vec3') {
+            const head = document.createElement('div');
+            head.className = 'tf-row-head';
+            head.innerHTML = `<span class="tf-row-title">${ui._escape(fieldLabel)}</span>`;
+            const grid = document.createElement('div');
+            grid.className = 'vec3-grid';
+            const vals = Array.isArray(currentVal) ? currentVal : spec.default || [1, 1, 1];
+            const axes = ['X', 'Y', 'Z'];
+            const inputs = axes.map((ax, idx) => {
+              const cell = document.createElement('div');
+              cell.className = 'vec3-cell';
+              const tag = document.createElement('span');
+              tag.className = `axis-tag axis-${ax.toLowerCase()}`;
+              tag.textContent = ax;
+              const inp = document.createElement('input');
+              inp.type = 'number';
+              inp.id = `proc-field-${fieldKey}-${idx}`;
+              inp.min = String(spec.min?.[idx] ?? 0.1);
+              inp.max = String(spec.max?.[idx] ?? 200);
+              inp.step = '0.25';
+              inp.placeholder = '1';
+              inp.value = String(formatNum(Number(vals[idx] ?? 1)));
+              cell.append(tag, inp);
+              grid.appendChild(cell);
+              return inp;
+            });
+            const commitVec3 = () => {
+              const next = inputs.map((i) => Number(i.value));
+              if (next.every(Number.isFinite)) {
+                onChangeVal(next, { mayChangeHeight });
+              }
+            };
+            inputs.forEach((inp) => inp.addEventListener('change', commitVec3));
+            row.append(head, grid);
+          } else if (spec.type === 'color') {
+            const wrap = document.createElement('div');
+            wrap.style.display = 'flex';
+            wrap.style.gap = '6px';
+            wrap.style.alignItems = 'center';
+            const titleEl = document.createElement('span');
+            titleEl.className = 'tf-row-title';
+            titleEl.style.flex = '1';
+            titleEl.textContent = fieldLabel;
+            const inp = document.createElement('input');
+            inp.type = 'color';
+            inp.id = `proc-field-${fieldKey}`;
+            const defaultColorHex = resolveCssVarHex('--text-muted');
+            inp.value = /^#[0-9a-fA-F]{6}$/.test(String(currentVal || ''))
+              ? currentVal
+              : defaultColorHex;
+            inp.style.width = '46px';
+            inp.style.padding = '2px';
+            inp.dataset.tooltip = fieldLabel;
+            inp.addEventListener('change', () => onChangeVal(inp.value, { mayChangeHeight: false }));
+            const clrBtn = document.createElement('button');
+            clrBtn.type = 'button';
+            clrBtn.textContent = 'Preset';
+            clrBtn.dataset.tooltip = 'Use Preset Color';
+            clrBtn.disabled = !currentVal;
+            clrBtn.addEventListener('click', () => onChangeVal('', { mayChangeHeight: false }));
+            wrap.append(titleEl, inp, clrBtn);
+            row.appendChild(wrap);
+          } else if (spec.type === 'number_nullable') {
+            const wrap = document.createElement('div');
+            wrap.className = 'input-prefix-wrap';
+            wrap.dataset.tooltip = fieldLabel;
+            const prefix = document.createElement('span');
+            prefix.className = 'input-prefix';
+            prefix.textContent = shortPrefix;
+            const inp = document.createElement('input');
+            inp.type = 'number';
+            inp.id = `proc-field-${fieldKey}`;
+            inp.min = String(spec.min ?? -100);
+            inp.max = String(spec.max ?? 300);
+            inp.step = String(spec.step ?? 0.5);
+            inp.placeholder = 'null';
+            inp.setAttribute('aria-label', fieldLabel);
+            inp.value = currentVal === null || currentVal === undefined ? '' : String(currentVal);
+            inp.addEventListener('change', () => {
+              const trimmed = inp.value.trim();
+              if (!trimmed) onChangeVal(null, { mayChangeHeight: false });
+              else if (Number.isFinite(Number(trimmed))) onChangeVal(Number(trimmed), { mayChangeHeight: false });
+            });
+            wrap.append(prefix, inp);
+            row.appendChild(wrap);
+          } else {
+            const head = document.createElement('div');
+            head.className = 'tf-row-head';
+            head.innerHTML = `<span class="tf-row-title">${ui._escape(fieldLabel)}</span>`;
+            const wrap = document.createElement('div');
+            wrap.className = 'proc-range-row';
+            const min = spec.min ?? 0;
+            const max = spec.max ?? 100;
+            const step = spec.step ?? 0.1;
+            const val = Number(currentVal ?? spec.default ?? 0);
+
+            const slider = document.createElement('input');
+            slider.type = 'range';
+            slider.min = String(min);
+            slider.max = String(max);
+            slider.step = String(step);
+            slider.value = String(val);
+
+            const numInp = document.createElement('input');
+            numInp.type = 'number';
+            numInp.id = `proc-field-${fieldKey}`;
+            numInp.min = String(min);
+            numInp.max = String(max);
+            numInp.step = String(step);
+            numInp.placeholder = '0';
+            numInp.value = String(formatNum(val));
+
+            slider.addEventListener('input', () => {
+              numInp.value = slider.value;
+              onChangeVal(Number(slider.value), { mayChangeHeight, debounce: true });
+            });
+            numInp.addEventListener('change', () => {
+              const v = Number(numInp.value);
+              if (Number.isFinite(v)) {
+                slider.value = String(v);
+                onChangeVal(v, { mayChangeHeight, debounce: false });
+              }
+            });
+            wrap.append(slider, numInp);
+            row.append(head, wrap);
+          }
+
+          accBody.appendChild(row);
+        };
+
+        for (const [fKey, fSpec] of Object.entries(entry.schema.fields || {})) {
+          if (fKey === 'noise' && !fSpec.type) {
+            const curNoise = params.noise || {};
+            for (const [nKey, nSpec] of Object.entries(fSpec)) {
+              renderField(`noise.${nKey}`, nSpec, curNoise[nKey] ?? nSpec.default, (nextVal, opts) => {
+                commitUpdate({ noise: { ...curNoise, [nKey]: nextVal } }, undefined, opts);
+              });
+            }
+          } else {
+            renderField(fKey, fSpec, params[fKey] ?? fSpec.default, (nextVal, opts) => {
+              commitUpdate({ [fKey]: nextVal }, undefined, opts);
+            });
+          }
+        }
+
+        if (gen.type === 'path' && Array.isArray(params.points)) {
+          const ptsRow = document.createElement('div');
+          ptsRow.className = 'field-row';
+          ptsRow.dataset.searchTerms = 'path points waypoints coordinates';
+          const ptsHead = document.createElement('div');
+          ptsHead.className = 'tf-row-head';
+          ptsHead.innerHTML = `<span class="tf-row-title">Waypoints (${params.points.length})</span>`;
+          const addPtBtn = document.createElement('button');
+          addPtBtn.type = 'button';
+          addPtBtn.className = 'tf-mini-btn icon-only';
+          addPtBtn.innerHTML = ICONS.plus;
+          addPtBtn.dataset.tooltip = 'Add Waypoint';
+          addPtBtn.setAttribute('aria-label', 'Add Waypoint');
+          addPtBtn.addEventListener('click', () => {
+            const last = params.points[params.points.length - 1] || [0, 0];
+            const nextPts = [...params.points.map((pt) => [...pt]), [last[0] + 6, last[1]]];
+            commitUpdate({ points: nextPts });
+          });
+          ptsHead.appendChild(addPtBtn);
+          ptsRow.appendChild(ptsHead);
+
+          const ptsList = document.createElement('div');
+          ptsList.className = 'proc-points-list';
+          params.points.forEach((pt, idx) => {
+            const pr = document.createElement('div');
+            pr.className = 'proc-point-row';
+            const ix = document.createElement('input');
+            ix.type = 'number';
+            ix.step = '0.5';
+            ix.placeholder = 'X';
+            ix.value = String(formatNum(pt[0]));
+            const iz = document.createElement('input');
+            iz.type = 'number';
+            iz.step = '0.5';
+            iz.placeholder = 'Z';
+            iz.value = String(formatNum(pt[1]));
+            const updatePt = () => {
+              const nx = Number(ix.value);
+              const nz = Number(iz.value);
+              if (Number.isFinite(nx) && Number.isFinite(nz)) {
+                const nextPts = params.points.map((p, i) => (i === idx ? [nx, nz] : [...p]));
+                commitUpdate({ points: nextPts });
+              }
+            };
+            ix.addEventListener('change', updatePt);
+            iz.addEventListener('change', updatePt);
+
+            const delBtn = document.createElement('button');
+            delBtn.type = 'button';
+            delBtn.className = 'tf-mini-btn icon-only';
+            delBtn.innerHTML = ICONS.close;
+            delBtn.dataset.tooltip = 'Remove Waypoint';
+            delBtn.setAttribute('aria-label', 'Remove Waypoint');
+            delBtn.disabled = params.points.length <= 2;
+            delBtn.addEventListener('click', () => {
+              if (params.points.length <= 2) return;
+              const nextPts = params.points.filter((_, i) => i !== idx);
+              commitUpdate({ points: nextPts });
+            });
+            pr.append(ix, iz, delBtn);
+            ptsList.appendChild(pr);
+          });
+          ptsRow.appendChild(ptsList);
+          accBody.appendChild(ptsRow);
+        }
+
+        // Seed & Regenerate / Reset controls
+        const seedRow = document.createElement('div');
+        seedRow.className = 'field-row';
+        seedRow.dataset.searchTerms = 'seed regenerate reset procedural';
+        seedRow.innerHTML = `
+          <div style="display:flex;gap:4px;">
+            <div class="input-prefix-wrap" style="width:104px;" data-tooltip="Seed">
+              <span class="input-prefix">Seed</span>
+              <input id="proc-seed-input" type="number" min="1" step="1" value="${Number(gen.seed ?? params.seed ?? 12345)}" placeholder="12345" aria-label="Seed" />
+            </div>
+            <button id="btn-proc-regenerate" class="primary" type="button" style="flex:1;" data-tooltip="New Seed & Regenerate">Regenerate</button>
+            <button id="btn-proc-reset" class="icon-btn" type="button" data-tooltip="Reset Parameters" aria-label="Reset Parameters">${ICONS.refresh}</button>
+          </div>
+        `;
+        const seedInp = seedRow.querySelector('#proc-seed-input');
+        seedInp?.addEventListener('change', () => {
+          const val = Math.floor(Math.abs(Number(seedInp.value))) || 12345;
+          commitUpdate(null, val, { mayChangeHeight: obj.type === 'terrain' });
+        });
+        seedRow.querySelector('#btn-proc-regenerate')?.addEventListener('click', () => {
+          const nextSeed = Math.floor(10000 + Math.random() * 89999);
+          commitUpdate(null, nextSeed, { mayChangeHeight: obj.type === 'terrain' });
+        });
+        seedRow.querySelector('#btn-proc-reset')?.addEventListener('click', () => {
+          const def = getDefaultGeneratorParams(gen.type, {}, 12345);
+          commitUpdate(def.params, def.seed, { mayChangeHeight: obj.type === 'terrain' || obj.type === 'ground' });
+        });
+        accBody.appendChild(seedRow);
+      },
+      { searchTerms: `procedural ${gen.type} params seed regenerate` }
+    );
   }
 }

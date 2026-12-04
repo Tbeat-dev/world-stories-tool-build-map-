@@ -7,6 +7,7 @@
  */
 
 import { CreateObjectCommand } from '../commands.js';
+import { ICONS } from '../strings.js';
 
 export class ViewportUIController {
   constructor({ ui }) {
@@ -279,7 +280,11 @@ export class ViewportUIController {
     };
     const norm = labels[preset] ? preset : 'perspective';
     if (this.ui.el.cameraSelect) this.ui.el.cameraSelect.value = norm;
-    if (this.el.btnCamera) this.el.btnCamera.textContent = `${labels[norm]} ▾`;
+    if (this.el.btnCamera) {
+      this.el.btnCamera.dataset.tooltip = `Camera View: ${labels[norm]}`;
+      this.el.btnCamera.setAttribute('aria-label', `Camera View: ${labels[norm]}`);
+      this.el.btnCamera.classList.toggle('active-toggle', norm !== 'perspective');
+    }
     this.ui.viewport.setCameraPreset(norm);
   }
 
@@ -287,7 +292,11 @@ export class ViewportUIController {
     const labels = { lit: 'Lit', unlit: 'Unlit', wireframe: 'Wireframe' };
     const norm = labels[mode] ? mode : 'lit';
     if (this.ui.el.shadingSelect) this.ui.el.shadingSelect.value = norm;
-    if (this.el.btnLit) this.el.btnLit.textContent = `${labels[norm]} ▾`;
+    if (this.el.btnLit) {
+      this.el.btnLit.dataset.tooltip = `Shading: ${labels[norm]}`;
+      this.el.btnLit.setAttribute('aria-label', `Shading: ${labels[norm]}`);
+      this.el.btnLit.classList.toggle('active-toggle', norm !== 'lit');
+    }
     this.ui.viewport.setShadingMode(norm);
   }
 
@@ -296,7 +305,10 @@ export class ViewportUIController {
     const next = forceSpace || (cur === 'world' ? 'local' : 'world');
     this.ui.viewport.setGizmoSpace?.(next);
     if (this.el.btnGizmoSpace) {
-      this.el.btnGizmoSpace.textContent = next === 'local' ? '📦 Local' : '🌐 World';
+      const label = next === 'local' ? 'Local' : 'World';
+      this.el.btnGizmoSpace.innerHTML = next === 'local' ? ICONS.cube : ICONS.globe;
+      this.el.btnGizmoSpace.dataset.tooltip = `Gizmo Space: ${label}`;
+      this.el.btnGizmoSpace.setAttribute('aria-label', `Gizmo Space: ${label}`);
       this.el.btnGizmoSpace.classList.toggle('active-toggle', next === 'local');
     }
     return next;

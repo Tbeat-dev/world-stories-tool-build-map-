@@ -41,6 +41,11 @@
   min-height: 44px;
   overflow-x: auto;
   overflow-y: hidden;
+  scrollbar-width: none; /* Ẩn thanh cuộn thô trên toolbar ở Firefox */
+}
+
+.toolbar::-webkit-scrollbar {
+  height: 3px; /* Thanh cuộn siêu mảnh nếu màn hình quá hẹp */
 }
 
 /* Workspace Grid */
@@ -90,12 +95,21 @@
   min-height: 0;
   min-width: 0;
   overflow: hidden;
-  transition: border-color var(--transition-fast), box-shadow var(--transition-fast);
+  transition: border-color var(--transition-fast), background-color var(--transition-fast);
 }
 
+/* Viền focus dịu hơn, tránh phát sáng cả mảng lớn gây chói mắt */
 .panel:focus-within {
-  border-color: var(--accent);
-  box-shadow: var(--accent-glow);
+  border-color: rgba(16, 185, 129, 0.45);
+}
+
+.panel.collapsed {
+  cursor: pointer;
+}
+
+.panel.collapsed:hover {
+  background: var(--bg-panel-2);
+  border-color: var(--border-strong);
 }
 
 .panel.collapsed .panel-body,
@@ -114,19 +128,50 @@
   justify-content: flex-end;
   padding: 12px 8px;
   border-bottom: none;
+  color: var(--text-muted);
 }
 
-/* Resize Splitters */
-.splitter-v {
-  cursor: col-resize;
+.panel.collapsed:hover .panel-header {
+  color: var(--accent-hover);
+}
+
+/* Resize Splitters với vạch chỉ báo trung tâm (Handle Pill) */
+.splitter-v,
+.splitter-h {
+  position: relative;
   border-radius: var(--radius-sm);
   transition: background var(--transition-fast);
+}
+
+.splitter-v {
+  cursor: col-resize;
 }
 
 .splitter-h {
   cursor: row-resize;
-  border-radius: var(--radius-sm);
-  transition: background var(--transition-fast);
+}
+
+.splitter-v::after,
+.splitter-h::after {
+  content: "";
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  background: var(--border-strong);
+  border-radius: 99px;
+  opacity: 0;
+  transition: opacity var(--transition-fast), background var(--transition-fast);
+}
+
+.splitter-v::after {
+  width: 2px;
+  height: 28px;
+}
+
+.splitter-h::after {
+  width: 28px;
+  height: 2px;
 }
 
 .splitter-v:hover,
@@ -134,6 +179,14 @@
 .splitter-v.dragging,
 .splitter-h.dragging {
   background: var(--accent-soft);
+}
+
+.splitter-v:hover::after,
+.splitter-h:hover::after,
+.splitter-v.dragging::after,
+.splitter-h.dragging::after {
+  opacity: 1;
+  background: var(--accent);
 }
 
 /* Bottom Dock */
@@ -146,11 +199,21 @@
   height: 184px;
   min-height: 34px;
   overflow: hidden;
-  transition: border-color var(--transition-fast);
+  transition: border-color var(--transition-fast), background-color var(--transition-fast);
+}
+
+.bottom-dock:focus-within {
+  border-color: rgba(16, 185, 129, 0.45);
 }
 
 .bottom-dock.collapsed {
   height: 34px;
+  cursor: pointer;
+}
+
+.bottom-dock.collapsed:hover {
+  background: var(--bg-panel-2);
+  border-color: var(--border-strong);
 }
 
 .bottom-dock.collapsed .bottom-content {

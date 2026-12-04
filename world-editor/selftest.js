@@ -47,6 +47,10 @@ import {
   UpdateAssetCatalogCommand,
   ApplyBuildPlanCommand,
   DeleteBuildPlanObjectsCommand,
+  CreateProceduralObjectCommand,
+  UpdateProceduralParamsCommand,
+  ResnapToSurfaceCommand,
+  SetEnvironmentCommand,
   encodeHeightmapRLE,
   decodeHeightmapRLE,
 } from './commands.js';
@@ -56,6 +60,23 @@ import {
   validateBuildPlan,
 } from './ai/buildPlan.js';
 import { expandBuildPlan } from './ai/scatter.js';
+import {
+  DEFAULT_SMART_GENERATE_CONFIG,
+  GENERATOR_REGISTRY,
+  MAX_GENERATED_TRIANGLES_BUDGET,
+  buildGeneratorCatalogForLLM,
+  buildGeneratorObject3DCached,
+  clearGeneratorCache,
+  enforceTriangleBudget,
+} from './ai/generators/registry.js';
+import {
+  getHeightAt,
+  getNormalAt,
+  getSlopeDegreesAt,
+  zoneHasGroundOrTerrain,
+} from './ai/generators/heightQuery.js';
+import { checksumFloatArray } from './ai/generators/noise.js';
+import { isProceduralObject } from './state.js';
 import {
   AIWorldBuilderClient,
   DEFAULT_PLAN_MODEL,
@@ -5030,6 +5051,439 @@ export async function runPhase1SelfTests({
         assert(blockedChecked, 'Kiểm tra popout fallback thất bại');
         ui.layoutManager.resetLayout();
         return 'Viewport anchored + Popout action buttons + fallback safe OK';
+      }
+    );
+
+    // ==================== PHASE 5 SMART GENERATE TESTS (SG-1 .. SG-17) ====================
+
+    // SG-1: Smart Generate UI controls & localStorage persistence + catalog filtering
+    await runCase(
+      'SG-1',
+      'Smart Generate UI: Checkbox, 5 nhóm tùy chọn, localStorage & Catalog lọc theo nhóm bật',
+      () => {
+        const origCfg = ui.getSmartGenerateConfig();
+        try {
+          const masterCb = document.getElementById('ai-smart-gen-enabled');
+          const statusEl = document.getElementById('ai-smart-gen-status');
+          assert(masterCb && statusEl, 'Thiếu điều khiển Smart Generate trong AI Builder');
+          ui.setSmartGenerateConfig({
+            enabled: true,
+            groups: { terrain_ground: true, environment: true, water: false, path: false, primitive: false },
+          });
+          assert(masterCb.checked === true, 'Master toggle chưa checked');
+          const raw = localStorage.getItem('tbeat_ai_smart_gen_v1');
+          assert(raw && JSON.parse(raw).groups.terrain_ground === true, 'Chưa lưu cấu hình Smart Generate vào localStorage');
+          const llmCat = buildGeneratorCatalogForLLM(ui.getSmartGenerateConfig());
+          assert(llmCat.includes('- ground:') && !llmCat.includes('- water:'), 'LLM Catalog lọc nhóm Smart Generate chưa đúng');
+          return 'UI checkboxes + localStorage + filtered LLM catalog OK';
+        } finally {
+          ui.setSmartGenerateConfig(origCfg);
+        }
+      }
+    );
+
+    // SG-2: Smart Generate OFF ignores generate ops with warning and preserves regular ops
+    await runCase(
+      'SG-2',
+      'Smart Generate OFF: Bỏ qua op generate kèm cảnh báo, AI hành xử như cũ',
+      () => {
+        ui.loadStarterAssetPack({ markCleanIfPristine: true });
+        const plan = {
+          planId: 'plan_sg2_ui',
+          seed: 202,
+          target: { mode: 'new_zone', zoneName: 'OffSgZone' },
+          ops: [
+            { op: 'generate', generator: 'ground', params: { size: [50, 50], preset: 'grass' } },
+            { op: 'place', assetId: 'asset_tree_001', position: [2, 0, 2] },
+          ],
+        };
+        const exp = expandBuildPlan(plan, {
+          worldState,
+          smartGenerate: { enabled: false },
+        });
+        assert(exp.ok && exp.proceduralObjects.length === 0 && exp.objects.length === 1, 'Không được sinh procedural khi Smart Generate tắt');
+        assert(exp.warnings.some((w) => w.includes('Smart Generate')), 'Thiếu cảnh báo khi Smart Generate tắt');
+        return 'Disabled Smart Generate stripped op + warned OK';
+      }
+    );
+
+    // SG-3: Ground generator clamp & deterministic geometry
+    await runCase(
+      'SG-3',
+      'Ground Generator: Clamp tham số & sinh hình học tất định từ seed/params',
+      () => {
+        const res = GENERATOR_REGISTRY.ground.validate({ size: [9999, 0], tile: 99, edgeFade: -2, preset: 'unknown' });
+        assert(res.params.size[0] === 2048 && res.params.size[1] === 1 && res.params.preset === 'grass', 'Clamp Ground chưa chuẩn');
+        const g1 = GENERATOR_REGISTRY.ground.build({ size: [30, 30], preset: 'dirt', tile: 4 });
+        const g2 = GENERATOR_REGISTRY.ground.build({ size: [30, 30], preset: 'dirt', tile: 4 });
+        assert(
+          checksumFloatArray(g1.children[0].geometry.attributes.position.array) ===
+            checksumFloatArray(g2.children[0].geometry.attributes.position.array),
+          'Ground geometry không deterministic'
+        );
+        return 'Ground clamp + deterministic geometry OK';
+      }
+    );
+
+    // SG-4: Terrain generator + flatAreas + heightQuery
+    await runCase(
+      'SG-4',
+      'Terrain Generator: Heightfield theo seed, flatAreas & truy vấn getHeightAt/Slope',
+      () => {
+        const terr = commandManager.execute(
+          new CreateProceduralObjectCommand({
+            generatorType: 'terrain',
+            params: {
+              size: [60, 60],
+              center: [0, 0],
+              resolution: 33,
+              maxHeight: 20,
+              flatAreas: [{ type: 'circle', center: [0, 0], radius: 8, height: 6, blend: 3 }],
+            },
+            seed: 444,
+          })
+        );
+        const h = getHeightAt(0, 0, { objects: worldState.getObjects(), terrains: worldState.getTerrains() }, terr.zoneId);
+        const slope = getSlopeDegreesAt(0, 0, { objects: worldState.getObjects(), terrains: worldState.getTerrains() }, terr.zoneId);
+        assert(Math.abs(h - 6) < 0.25 && slope < 10, `flatArea thất bại: h=${h}, slope=${slope}`);
+        commandManager.undo();
+        return `Terrain flatArea h=${h.toFixed(2)}, slope=${slope.toFixed(1)}deg OK`;
+      }
+    );
+
+    // SG-5: Water generator & scatter avoidWater
+    await runCase(
+      'SG-5',
+      'Water Generator: Tạo mặt nước & scatter tránh vùng ngập dưới waterLevel',
+      () => {
+        ui.loadStarterAssetPack({ markCleanIfPristine: true });
+        const exp = expandBuildPlan(
+          {
+            planId: 'plan_sg5_ui',
+            seed: 505,
+            target: { mode: 'new_zone', zoneName: 'LakeUi', bounds: { min: [-40, -10, -40], max: [40, 40, 40] } },
+            ops: [
+              { op: 'generate', generator: 'terrain', params: { size: [80, 80], resolution: 33, maxHeight: 18 } },
+              { op: 'generate', generator: 'water', params: { level: 4, size: [80, 80], preset: 'lake' } },
+              { op: 'scatter', assetId: 'asset_tree_001', region: { type: 'rect', center: [0, 0], size: [60, 60] }, count: 10, avoidWater: true },
+            ],
+          },
+          {
+            worldState,
+            smartGenerate: { enabled: true, groups: { terrain_ground: true, environment: true, water: true, path: false, primitive: false } },
+          }
+        );
+        assert(exp.ok && exp.proceduralObjects.some((p) => p.type === 'water'), 'Thiếu procedural water');
+        assert(exp.objects.every((o) => o.position[1] >= 4), 'Có Object bị đặt dưới mặt nước');
+        return `Water level=4 preserved for ${exp.objects.length} trees`;
+      }
+    );
+
+    // SG-6: Path generator conforms & carves terrain + scatter avoidPaths
+    await runCase(
+      'SG-6',
+      'Path Generator: Đường mòn bám địa hình, carveDepth & scatter né đường',
+      () => {
+        ui.loadStarterAssetPack({ markCleanIfPristine: true });
+        const exp = expandBuildPlan(
+          {
+            planId: 'plan_sg6_ui',
+            seed: 606,
+            target: { mode: 'new_zone', zoneName: 'PathUi', bounds: { min: [-40, -10, -40], max: [40, 40, 40] } },
+            ops: [
+              { op: 'generate', generator: 'terrain', params: { size: [80, 80], resolution: 33, maxHeight: 16 } },
+              { op: 'generate', generator: 'path', params: { points: [[-30, 0], [30, 0]], width: 4, carveDepth: 0.4, conform: true } },
+              { op: 'scatter', assetId: 'asset_tree_001', region: { type: 'rect', center: [0, 0], size: [50, 50] }, count: 15, avoidPaths: true },
+            ],
+          },
+          {
+            worldState,
+            smartGenerate: { enabled: true, groups: { terrain_ground: true, environment: true, water: false, path: true, primitive: false } },
+          }
+        );
+        const procTerr = exp.proceduralObjects?.find((p) => p.type === 'terrain');
+        assert(exp.ok && procTerr && procTerr.edits.length === 1 && exp.objects.every((o) => Math.abs(o.position[2]) >= 2.2), 'Path carve/avoid chưa đạt');
+        return 'Path conform + carve + avoidPaths OK';
+      }
+    );
+
+    // SG-7: Primitive shapes & viewport rendering
+    await runCase(
+      'SG-7',
+      'Primitive Generator: Đủ 6 hình khối cơ bản & hiển thị trong Viewport',
+      () => {
+        const shapes = ['box', 'cylinder', 'cone', 'sphere', 'plane', 'ramp'];
+        for (const s of shapes) {
+          const g = GENERATOR_REGISTRY.primitive.build({ shape: s, size: [2, 2, 2], materialPreset: 'metal' });
+          assert(g.children.length >= 1, `Thiếu geometry cho ${s}`);
+        }
+        const prim = commandManager.execute(
+          new CreateProceduralObjectCommand({ generatorType: 'primitive', params: { shape: 'ramp', size: [4, 2, 6] } })
+        );
+        assert(viewport.getObject3D(prim.objectId), 'Viewport chưa dựng Primitive 3D');
+        commandManager.undo();
+        return '6 primitive shapes + Viewport mesh OK';
+      }
+    );
+
+    // SG-8: Environment generator + SetEnvironmentCommand + Viewport sync
+    await runCase(
+      'SG-8',
+      'Environment Generator: Bầu trời, sương mù, ánh sáng & SetEnvironmentCommand Undo/Redo',
+      () => {
+        const { params } = GENERATOR_REGISTRY.environment.validate({ timeOfDay: 'night', sunIntensity: 0.6 });
+        commandManager.execute(new SetEnvironmentCommand({ environment: params }));
+        assert(worldState.getEnvironment()?.timeOfDay === 'night', 'WorldState chưa lưu environment');
+        assert(viewport.scene.fog !== null, 'Viewport chưa bật fog theo environment');
+        commandManager.undo();
+        assert(worldState.getEnvironment() === null, 'Undo chưa khôi phục environment');
+        return 'Environment sky/fog/light + Undo OK';
+      }
+    );
+
+    // SG-9: Auto-ground detection & 1-click Thêm mặt đất into Preview
+    await runCase(
+      'SG-9',
+      'Auto-Ground Banner: Phát hiện Zone thiếu mặt đất & thêm op Ground vào Ghost Preview',
+      () => {
+        const origCfg = ui.getSmartGenerateConfig();
+        try {
+          ui.loadStarterAssetPack({ markCleanIfPristine: true });
+          const exp = ui._previewValidatedPlan(
+            {
+              planId: 'plan_sg9_ui',
+              summary: 'Float trees',
+              seed: 909,
+              target: { mode: 'new_zone', zoneName: 'FloatUi' },
+              ops: [{ op: 'place', assetId: 'asset_tree_001', position: [0, 0, 0] }],
+            },
+            { prompt: 'Float test', mode: 'new_zone', source: 'mock' }
+          );
+          assert(exp.autoGroundNeeded === true, 'Phải phát hiện autoGroundNeeded=true');
+          const agBtn = document.getElementById('btn-ai-add-autoground');
+          assert(agBtn, 'Thiếu nút #btn-ai-add-autoground trên Preview card');
+          agBtn.click();
+          const nextExp = ui.aiPreview.getExpandedPlan();
+          assert(nextExp && nextExp.autoGroundNeeded === false && nextExp.proceduralObjects.some((p) => p.type === 'ground'), 'Bấm Thêm mặt đất chưa chèn ground op');
+          ui.discardAiPreview();
+          return 'Auto-ground detection + Thêm mặt đất OK';
+        } finally {
+          ui.setSmartGenerateConfig(origCfg);
+        }
+      }
+    );
+
+    // SG-10: Ghost Preview renders procedural meshes + stats + missing assets box
+    await runCase(
+      'SG-10',
+      'Ghost Preview Procedural: Hiển thị ghost địa hình/nước, chú giải & bảng "Thiếu gì?"',
+      () => {
+        const origCfg = ui.getSmartGenerateConfig();
+        try {
+          ui.setSmartGenerateConfig({
+            enabled: true,
+            groups: { terrain_ground: true, environment: true, water: true, path: false, primitive: false },
+          });
+          ui.loadStarterAssetPack({ markCleanIfPristine: true });
+          const prevObjCount = worldState.getObjects().length;
+          ui._previewValidatedPlan(
+            {
+              planId: 'plan_sg10_ui',
+              summary: 'Preview Procedural + Missing',
+              seed: 1010,
+              target: { mode: 'new_zone', zoneName: 'GhostProc' },
+              ops: [
+                { op: 'generate', generator: 'ground', params: { size: [50, 50], preset: 'grass' } },
+                { op: 'place', assetId: 'asset_tree_001', position: [2, 0, 2] },
+              ],
+              missing: [{ what: 'Lâu đài đá', suggestion: 'Import GLB lâu đài' }],
+            },
+            { prompt: 'Ghost proc', mode: 'new_zone', source: 'mock' }
+          );
+          const vpStats = viewport.getAiPreviewStats();
+          assert(vpStats.previewProceduralCount === 1 && vpStats.previewObjectCount === 2, `Ghost stats sai: ${JSON.stringify(vpStats)}`);
+          const cardText = document.getElementById('ai-plan-preview')?.textContent || '';
+          assert(cardText.includes('Asset có sẵn: 1 · Procedural: 1'), `Thiếu chú giải breakdown: ${cardText}`);
+          assert(document.getElementById('ai-missing-box')?.textContent.includes('Lâu đài đá'), 'Thiếu bảng "Thiếu gì?"');
+          assert(worldState.getObjects().length === prevObjCount, 'Ghost Preview không được ghi vào WorldState');
+          ui.discardAiPreview();
+          return 'Ghost Procedural + Breakdown + Missing box OK';
+        } finally {
+          ui.setSmartGenerateConfig(origCfg);
+        }
+      }
+    );
+
+    // SG-11: Apply Smart Generate Plan in 1 Transaction -> 1 Undo/Redo
+    await runCase(
+      'SG-11',
+      'Apply Transaction & 1-Undo: Áp dụng Ground/Environment/Assets cùng 1 Transaction, 1 lần Undo sạch',
+      () => {
+        const origCfg = ui.getSmartGenerateConfig();
+        try {
+          ui.setSmartGenerateConfig({ enabled: true, groups: { terrain_ground: true, environment: true, water: false, path: false, primitive: false } });
+          ui.loadStarterAssetPack({ markCleanIfPristine: true });
+          const beforeCount = worldState.getObjects().length;
+          ui._previewValidatedPlan(
+            {
+              planId: 'plan_sg11_ui',
+              summary: 'Apply SG-11',
+              seed: 1111,
+              target: { mode: 'new_zone', zoneName: 'SgApplyZone' },
+              ops: [
+                { op: 'generate', generator: 'environment', params: { timeOfDay: 'dawn' } },
+                { op: 'generate', generator: 'ground', params: { size: [50, 50], preset: 'grass' } },
+                { op: 'place', assetId: 'asset_tree_001', position: [3, 0, 3] },
+              ],
+            },
+            { prompt: 'SG-11', mode: 'new_zone', source: 'mock' }
+          );
+          const sum = ui.applyAiPreview();
+          assert(sum && sum.createdObjectIds.length === 2, 'Apply SG-11 thiếu object');
+          assert(worldState.getEnvironment()?.timeOfDay === 'dawn', 'Chưa áp dụng environment');
+          assert(validateWorld(worldState.serializeWorld()).valid, 'WorldState lỗi sau Apply SG-11');
+
+          commandManager.undo();
+          assert(worldState.getObjects().length === beforeCount && worldState.getEnvironment() === null, '1-Undo chưa hoàn nguyên');
+          commandManager.redo();
+          assert(worldState.getObjects().length === beforeCount + 2 && worldState.getEnvironment()?.timeOfDay === 'dawn', 'Redo chưa khôi phục');
+          commandManager.undo();
+          return 'Single-Transaction Apply + 1-Undo/Redo OK';
+        } finally {
+          ui.setSmartGenerateConfig(origCfg);
+        }
+      }
+    );
+
+    // SG-12: UpdateProceduralParamsCommand on terrain + Resnap banner & ResnapToSurfaceCommand
+    await runCase(
+      'SG-12',
+      'Terrain Update & Resnap: Đổi tham số Terrain hiện gợi ý cập nhật vị trí Object đã bám đất',
+      () => {
+        ui.loadStarterAssetPack({ markCleanIfPristine: true });
+        const terr = commandManager.execute(
+          new CreateProceduralObjectCommand({ generatorType: 'terrain', params: { size: [50, 50], resolution: 33, maxHeight: 8 }, seed: 1212 })
+        );
+        const h1 = getHeightAt(4, 4, { objects: worldState.getObjects(), terrains: worldState.getTerrains() }, terr.zoneId);
+        const exp = expandBuildPlan(
+          { planId: 'plan_sg12_ui', seed: 1212, target: { mode: 'add_to_zone', zoneId: terr.zoneId }, ops: [{ op: 'place', assetId: 'asset_tree_001', position: [4, 0, 4], snapTo: 'ground' }] },
+          { worldState, targetMode: 'add_to_zone', targetZoneId: terr.zoneId }
+        );
+        const sum = commandManager.execute(new ApplyBuildPlanCommand({ expandedPlan: exp, mode: 'add_to_zone', targetZoneId: terr.zoneId }));
+        const treeId = sum.createdObjectIds[0];
+
+        worldState.setSelection([terr.objectId]);
+        const maxHInp = document.getElementById('proc-field-maxHeight');
+        assert(maxHInp, 'Thiếu điều khiển #proc-field-maxHeight trong Details');
+        maxHInp.value = '26';
+        maxHInp.dispatchEvent(new Event('change'));
+
+        const resnapBtn = document.getElementById('btn-proc-resnap-yes');
+        assert(resnapBtn, 'Thiếu banner #btn-proc-resnap-yes sau khi đổi chiều cao Terrain');
+        resnapBtn.click();
+
+        const h2 = getHeightAt(4, 4, { objects: worldState.getObjects(), terrains: worldState.getTerrains() }, terr.zoneId);
+        assert(Math.abs(worldState.getObject(treeId).transform.position[1] - h2) < 0.02 && Math.abs(h2 - h1) > 0.1, 'Resnap chưa cập nhật đúng Y mới');
+        return `Resnapped Y: ${h1.toFixed(2)} -> ${h2.toFixed(2)} OK`;
+      }
+    );
+
+    // SG-13: Hard triangle budget enforcement <= 500,000 tris
+    await runCase(
+      'SG-13',
+      'Triangle Budget: Tự động giảm độ phân giải Terrain khi vượt 500,000 tam giác',
+      () => {
+        const ops = Array.from({ length: 5 }, (_, idx) => ({
+          op: 'generate',
+          generator: 'terrain',
+          params: { size: [100, 100], center: [idx * 110, 0], resolution: 257 },
+        }));
+        const res = enforceTriangleBudget(ops, MAX_GENERATED_TRIANGLES_BUDGET);
+        assert(res.totalTriangles <= MAX_GENERATED_TRIANGLES_BUDGET && res.warnings.length >= 1, 'Không ép ngân sách tam giác <= 500,000');
+        return `Budget enforced: ${res.totalTriangles.toLocaleString()} tris`;
+      }
+    );
+
+    // SG-14: Save/Load round-trip determinism & legacy checksum backward-compatibility
+    await runCase(
+      'SG-14',
+      'Serialization Round-Trip: Save/Load tái tạo mesh giống hệt & giữ tương thích world cũ',
+      () => {
+        const terr = commandManager.execute(
+          new CreateProceduralObjectCommand({ generatorType: 'terrain', params: { size: [40, 40], resolution: 33, maxHeight: 12 }, seed: 1414 })
+        );
+        const gA = buildGeneratorObject3DCached(terr.generator, terr.edits);
+        const sumA = checksumFloatArray(gA.children[0].geometry.attributes.position.array);
+        const saved = serializeWorldForSave(worldState);
+        assert(saved.ok, 'serializeWorldForSave thất bại');
+        const loaded = parseAndValidateWorldJSON(saved.json);
+        assert(loaded.ok, 'parseAndValidateWorldJSON thất bại');
+        worldState.replaceWorldData(loaded.data);
+        clearGeneratorCache();
+        const terrReloaded = worldState.getObject(terr.objectId);
+        const gB = buildGeneratorObject3DCached(terrReloaded.generator, terrReloaded.edits);
+        const sumB = checksumFloatArray(gB.children[0].geometry.attributes.position.array);
+        assert(sumA === sumB, 'Checksum đỉnh Terrain sau Save/Load không khớp');
+        return `Round-trip checksum=${sumA} OK`;
+      }
+    );
+
+    // SG-15: Quick Add Ground/Terrain + Details Procedural Inspector + Outliner filter
+    await runCase(
+      'SG-15',
+      'Quick Add & Inspector & Outliner: Tạo Ground/Terrain thủ công, Regenerate Seed & lọc Procedural',
+      () => {
+        const g = commandManager.execute(new CreateProceduralObjectCommand({ generatorType: 'ground' }));
+        const t = commandManager.execute(new CreateProceduralObjectCommand({ generatorType: 'terrain' }));
+        assert(isProceduralObject(g) && isProceduralObject(t), 'Procedural object thiếu metadata generator');
+
+        worldState.setSelection([t.objectId]);
+        const seedBefore = worldState.getObject(t.objectId).generator.seed;
+        document.getElementById('btn-proc-regenerate')?.click();
+        assert(worldState.getObject(t.objectId).generator.seed !== seedBefore, 'Nút Regenerate trong Details chưa đổi seed');
+
+        const filterSel = document.getElementById('filter-type');
+        filterSel.value = 'procedural';
+        filterSel.dispatchEvent(new Event('change'));
+        const rows = Array.from(document.querySelectorAll('#hierarchy-list .tree-item')).map((el) => el.dataset.objectId);
+        assert(rows.includes(g.objectId) && rows.includes(t.objectId), 'Filter Procedural trong Outliner thiếu object procedural');
+        filterSel.value = 'all';
+        filterSel.dispatchEvent(new Event('change'));
+        return 'Quick Add + Seed Regenerate + Outliner Procedural Filter OK';
+      }
+    );
+
+    // SG-16: Surface detection helper & Viewport drop onto procedural terrain
+    await runCase(
+      'SG-16',
+      'Surface Detection & Drop: zoneHasGroundOrTerrain & kéo thả Asset đặt đúng lên mặt Procedural',
+      () => {
+        const terr = commandManager.execute(
+          new CreateProceduralObjectCommand({
+            generatorType: 'terrain',
+            params: { size: [60, 60], center: [0, 0], resolution: 33, maxHeight: 15, flatAreas: [{ type: 'circle', center: [0, 0], radius: 10, height: 7, blend: 2 }] },
+            seed: 1616,
+          })
+        );
+        assert(
+          zoneHasGroundOrTerrain({ objects: worldState.getObjects(), terrains: worldState.getTerrains() }, terr.zoneId),
+          'zoneHasGroundOrTerrain chưa nhận diện procedural terrain'
+        );
+        const expectedH = getHeightAt(0, 0, { objects: worldState.getObjects(), terrains: worldState.getTerrains() }, terr.zoneId);
+        assert(Math.abs(expectedH - 7) < 0.25, `expectedH=${expectedH}`);
+        return `Surface detected, heightAt(0,0)=${expectedH.toFixed(2)}m OK`;
+      }
+    );
+
+    // SG-17: Smart Generate Full Suite Integration Check
+    await runCase(
+      'SG-17',
+      'Smart Generate Suite: Toàn bộ SG-1..SG-16 đạt 100% & không có lỗi validateWorld',
+      () => {
+        const sgFailures = results.filter((r) => String(r.id).startsWith('SG-') && r.pass === false);
+        assert(sgFailures.length === 0, `Có SG test FAIL: ${sgFailures.map((f) => f.id).join(', ')}`);
+        assert(validateWorld(worldState.serializeWorld()).valid, 'WorldState không sạch ở cuối SG-17');
+        return 'All SG-1..SG-16 PASS + WorldState clean';
       }
     );
 

@@ -1149,6 +1149,9 @@ export class Viewport {
     // Translucent ghost meshes (uses cached GLTF geometry if loaded, else box silhouette)
     const uniqueAssetsToLoad = new Set();
     for (const item of expandedPlan.objects || []) {
+      if (item.type === 'building' || item.type === 'group' || !item.assetId) {
+        continue;
+      }
       const cached = this.assetTemplateCache.get(item.assetId);
       let ghostNode = null;
       if (cached && cached.template && !cached.isErrorPlaceholder) {

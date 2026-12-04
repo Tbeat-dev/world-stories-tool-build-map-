@@ -6,6 +6,16 @@
  * - Filters sensitive fields (paths, binary refs) before passing catalog to LLM.
  */
 
+import {
+  ASSET_ROLES,
+  FACING_DIRECTIONS,
+  PIVOT_TYPES,
+  inferRoleFromText,
+  inferStyleFromText,
+  normalizeAssetMaterials,
+} from './assetAnalyzer.js';
+
+export { ASSET_ROLES, FACING_DIRECTIONS, PIVOT_TYPES };
 export const PLACEMENT_TYPES = ['ground', 'surface', 'air'];
 
 const TAG_SYNONYMS = [
@@ -195,6 +205,42 @@ export function normalizeAssetCatalog(asset) {
     tags = known ? [...known.tags] : suggestTagsFromName(asset?.name, asset?.path);
   }
 
+  const role =
+    typeof asset?.role === 'string' && ASSET_ROLES.includes(asset.role.trim().toLowerCase())
+      ? asset.role.trim().toLowerCase()
+      : inferRoleFromText(asset?.name, asset?.path, tags);
+
+  const style =
+    typeof asset?.style === 'string' && asset.style.trim()
+      ? asset.style.trim().toLowerCase().slice(0, 40)
+      : inferStyleFromText(asset?.name, asset?.path, tags);
+
+  const rawMod = asset?.module && typeof asset.module === 'object' ? asset.module : {};
+  const moduleDims = {
+    width: round4(Math.max(0.05, Number(rawMod.width ?? size[0]) || size[0])),
+    height: round4(Math.max(0.05, Number(rawMod.height ?? size[1]) || size[1])),
+    depth: round4(Math.max(0.05, Number(rawMod.depth ?? size[2]) || size[2])),
+  };
+
+  const pivot = PIVOT_TYPES.includes(asset?.pivot)
+    ? asset.pivot
+    : role === 'corner'
+    ? 'corner'
+    : placement === 'ground'
+    ? 'bottom_center'
+    : 'center';
+
+  const facing = FACING_DIRECTIONS.includes(asset?.facing)
+    ? asset.facing
+    : ['tree', 'rock', 'grass', 'bush', 'other'].includes(role)
+    ? 'none'
+    : '+Z';
+
+  const materials = normalizeAssetMaterials(asset?.materials);
+  const confirmed = Boolean(asset?.confirmed);
+  const analysis =
+    asset?.analysis && typeof asset.analysis === 'object' ? { ...asset.analysis } : null;
+
   return {
     assetId: asset.assetId,
     name: asset.name,
@@ -204,6 +250,14 @@ export function normalizeAssetCatalog(asset) {
     footprintRadius,
     defaultScale,
     placement,
+    role,
+    style,
+    module: moduleDims,
+    pivot,
+    facing,
+    materials,
+    confirmed,
+    analysis,
   };
 }
 
@@ -213,11 +267,23 @@ export function buildAssetCatalogForLLM(assets) {
     return {
       assetId: norm.assetId,
       name: norm.name,
+      role: norm.role,
+      style: norm.style,
       tags: [...norm.tags],
       size: [...norm.size],
+      module: { ...norm.module },
+      pivot: norm.pivot,
+      facing: norm.facing,
       footprintRadius: norm.footprintRadius,
       defaultScale: norm.defaultScale,
       placement: norm.placement,
+      materials: norm.materials.map((m) => ({
+        name: m.name,
+        color: m.color,
+        roughness: m.roughness,
+        metalness: m.metalness,
+      })),
+      confirmed: norm.confirmed,
     };
   });
 }

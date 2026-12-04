@@ -34,6 +34,8 @@
   grid-template-columns: 1fr 0px 0px;
 }
 
+.app-shell.viewport-maximized #panel-ai-builder,
+.app-shell.viewport-maximized #splitter-ai,
 .app-shell.viewport-maximized .right-column,
 .app-shell.viewport-maximized #splitter-right,
 .app-shell.viewport-maximized #splitter-bottom,
@@ -71,7 +73,7 @@
   z-index: 50;
 }
 
-/* Row 3: Workspace = Viewport + Right Column */
+/* Row 3: Workspace = (Optional AI Builder) + Viewport + Right Column */
 .workspace {
   display: grid;
   grid-template-columns: minmax(0, 1fr) 5px var(--right-width, 340px);
@@ -81,8 +83,21 @@
   position: relative;
 }
 
+.workspace.ai-open {
+  grid-template-columns: var(--ai-width, 320px) 5px minmax(0, 1fr) 5px var(--right-width, 340px);
+}
+
 .workspace.right-collapsed {
   grid-template-columns: minmax(0, 1fr) 0px 34px;
+}
+
+.workspace.ai-open.right-collapsed {
+  grid-template-columns: var(--ai-width, 320px) 5px minmax(0, 1fr) 0px 34px;
+}
+
+.ai-builder-panel[hidden],
+.ai-splitter[hidden] {
+  display: none !important;
 }
 
 /* Right Column: World Outliner (40%) + Splitter + Details / AI Builder (60%) */
@@ -222,8 +237,22 @@
 }
 
 @media (max-width: 1099px) {
-  .workspace {
+  .workspace,
+  .workspace.ai-open {
     grid-template-columns: minmax(0, 1fr) 5px minmax(240px, 280px);
+  }
+
+  .ai-builder-panel {
+    position: absolute;
+    left: 0;
+    top: 0;
+    bottom: 0;
+    width: min(320px, 88vw);
+    z-index: 45;
+  }
+
+  .ai-splitter {
+    display: none !important;
   }
 
   .right-column {
@@ -291,15 +320,119 @@
   }
 }
 
-/* Compact vertical proportions on 720p laptop viewports so Outliner list stays spacious */
+/* Compact vertical proportions on 720p laptop viewports while keeping Content Browser unclipped */
 @media (max-height: 820px) and (min-width: 1100px) {
-  .app-shell:not(.bottom-collapsed):not(.viewport-maximized) {
-    grid-template-rows: 28px 44px minmax(0, 1fr) 5px clamp(140px, min(var(--bottom-height, 240px), 21vh), 240px) 24px;
+  .app-shell:not(.bottom-collapsed):not(.viewport-maximized):not(.dockview-active) {
+    grid-template-rows: 28px 44px minmax(0, 1fr) 5px clamp(196px, min(var(--bottom-height, 240px), 30vh), 280px) 24px;
   }
 
   .right-column {
-    grid-template-rows: minmax(248px, var(--outliner-ratio, 45fr)) 5px minmax(180px, var(--details-ratio, 55fr));
+    grid-template-rows: minmax(220px, var(--outliner-ratio, 45fr)) 5px minmax(170px, var(--details-ratio, 55fr));
   }
+}
+
+/* Dockview Workbench Mode (dock / float / popout) — zero hex literals */
+.dock-workbench,
+#dock-staging {
+  display: none;
+}
+
+.app-shell.dockview-active {
+  grid-template-rows: 28px 44px minmax(0, 1fr) 24px !important;
+}
+
+.app-shell.dockview-active .dock-workbench {
+  display: block;
+  min-height: 0;
+  min-width: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  position: relative;
+}
+
+.app-shell.dockview-active #workspace,
+.app-shell.dockview-active #splitter-bottom {
+  display: none !important;
+}
+
+.dock-workbench .dv-dockview,
+.dv-dockview {
+  width: 100%;
+  height: 100%;
+  --dv-background-color: var(--bg-canvas);
+  --dv-group-view-background-color: var(--bg-panel);
+  --dv-tabs-and-actions-container-background-color: var(--bg-panel-header);
+  --dv-activegroup-visiblepanel-tab-background-color: var(--bg-panel);
+  --dv-activegroup-hiddenpanel-tab-background-color: var(--bg-panel-header);
+  --dv-inactivegroup-visiblepanel-tab-background-color: var(--bg-panel);
+  --dv-inactivegroup-hiddenpanel-tab-background-color: var(--bg-panel-header);
+  --dv-activegroup-visiblepanel-tab-color: var(--text-primary);
+  --dv-activegroup-hiddenpanel-tab-color: var(--text-muted);
+  --dv-inactivegroup-visiblepanel-tab-color: var(--text-secondary);
+  --dv-inactivegroup-hiddenpanel-tab-color: var(--text-muted);
+  --dv-tabs-and-actions-container-height: 26px;
+  --dv-tabs-and-actions-container-font-size: 11px;
+  --dv-separator-border: var(--border);
+  --dv-tab-divider-color: var(--border);
+  --dv-active-sash-color: var(--accent);
+  --dv-drag-over-background-color: var(--accent-soft);
+  --dv-drag-over-border-color: var(--accent);
+  --dv-floating-box-shadow: var(--shadow-panel);
+  --dv-floating-titlebar-background-color: var(--bg-panel-header);
+}
+
+.dv-tbeat-panel-host {
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.dv-tbeat-panel-host > .panel,
+.dv-tbeat-panel-host > .bottom-dock {
+  flex: 1 1 auto;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  min-width: 0;
+  border-radius: 0;
+  border-left: none;
+  border-right: none;
+  border-bottom: none;
+}
+
+.dv-tbeat-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 0 4px;
+  height: 100%;
+}
+
+.dv-tbeat-action-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 11px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.dv-tbeat-action-btn:hover {
+  background: var(--bg-control-hover);
+  color: var(--accent);
+  border-color: var(--border-strong);
 }
 
 

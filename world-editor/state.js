@@ -287,6 +287,13 @@ export class WorldState {
       totalLights: this._lights.length,
       totalSpawns: this._spawnPoints.length,
       totalTriggers: this._triggers.length,
+      materials: this._materials.map((m) => ({
+        materialId: m.materialId,
+        name: m.name,
+        color: m.color,
+        roughness: m.roughness,
+        metalness: m.metalness,
+      })),
       zones: this._zones.map((z) => {
         const zObjs = this._objects.filter((o) => o.zoneId === z.zoneId);
         const aiCount = zObjs.filter(isAiObject).length;

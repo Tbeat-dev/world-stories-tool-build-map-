@@ -897,12 +897,34 @@ export class AddAssetCommand {
     footprintRadius = undefined,
     defaultScale = undefined,
     placement = undefined,
+    role = undefined,
+    style = undefined,
+    module = undefined,
+    pivot = undefined,
+    facing = undefined,
+    materials = undefined,
+    confirmed = undefined,
+    analysis = undefined,
   }) {
     this.label = 'Import Asset';
     this.name = name;
     this.path = path;
     this.assetId = assetId;
-    this.catalogFields = { tags, size, footprintRadius, defaultScale, placement };
+    this.catalogFields = {
+      tags,
+      size,
+      footprintRadius,
+      defaultScale,
+      placement,
+      role,
+      style,
+      module,
+      pivot,
+      facing,
+      materials,
+      confirmed,
+      analysis,
+    };
     this._assetSnapshot = null;
   }
 
@@ -995,6 +1017,34 @@ export class UpdateAssetCatalogCommand {
       }
     }
 
+    if (this.after.role !== undefined) {
+      this.after.role = String(this.after.role || 'prop').trim().toLowerCase();
+    }
+    if (this.after.style !== undefined) {
+      this.after.style = String(this.after.style || 'standard').trim().toLowerCase();
+    }
+    if (this.after.module !== undefined && this.after.module && typeof this.after.module === 'object') {
+      const w = Number(this.after.module.width);
+      const h = Number(this.after.module.height);
+      const d = Number(this.after.module.depth);
+      if (!Number.isFinite(w) || w <= 0 || !Number.isFinite(h) || h <= 0 || !Number.isFinite(d) || d <= 0) {
+        throw new Error('Asset module {width, height, depth} phải > 0.');
+      }
+      this.after.module = { width: round4(w), height: round4(h), depth: round4(d) };
+    }
+    if (this.after.pivot !== undefined && !['bottom_center', 'center', 'corner'].includes(this.after.pivot)) {
+      throw new Error(`pivot không hợp lệ: "${this.after.pivot}".`);
+    }
+    if (this.after.facing !== undefined && !['+Z', '-Z', '+X', '-X', 'none'].includes(this.after.facing)) {
+      throw new Error(`facing không hợp lệ: "${this.after.facing}".`);
+    }
+    if (this.after.materials !== undefined && !Array.isArray(this.after.materials)) {
+      throw new Error('Asset materials phải là danh sách object.');
+    }
+    if (this.after.confirmed !== undefined) {
+      this.after.confirmed = Boolean(this.after.confirmed);
+    }
+
     if (!this.before) {
       this.before = {
         tags: [...(cur.tags || [])],
@@ -1002,6 +1052,14 @@ export class UpdateAssetCatalogCommand {
         footprintRadius: cur.footprintRadius,
         defaultScale: cur.defaultScale,
         placement: cur.placement,
+        role: cur.role,
+        style: cur.style,
+        module: cur.module ? deepClone(cur.module) : undefined,
+        pivot: cur.pivot,
+        facing: cur.facing,
+        materials: Array.isArray(cur.materials) ? deepClone(cur.materials) : [],
+        confirmed: Boolean(cur.confirmed),
+        analysis: cur.analysis ? deepClone(cur.analysis) : null,
       };
     }
 
@@ -3629,39 +3687,86 @@ export class ApplyBuildPlanCommand {
       const createdLightIds = [];
       const createdSpawnIds = [];
       const createdTriggerIds = [];
+      const createdMaterialIds = [];
+      let assignedMaterialCount = 0;
+      const tempIdMap = new Map();
+      const objRoleById = new Map();
       const objectsToCreate = this.expandedPlan.objects || [];
       const halfIdx = Math.max(1, Math.floor(objectsToCreate.length / 2));
 
       for (let i = 0; i < objectsToCreate.length; i += 1) {
         const item = objectsToCreate[i];
-        if (!worldState.hasAsset(item.assetId)) {
+        const isContainer = item.type === 'building' || item.type === 'group';
+        if (!isContainer && !worldState.hasAsset(item.assetId)) {
           throw new Error(`Asset "${item.assetId}" không tồn tại trong Asset Library.`);
         }
         const objectId = worldState.generateObjectId();
-        const asset = worldState.getAsset(item.assetId);
-        const baseSize = item.assetSize || asset?.size || [1, 1, 1];
-        const snap = {
-          objectId,
-          type: 'object',
-          name: item.name || worldState.generateObjectName(),
-          assetId: item.assetId,
-          zoneId: resolvedZoneId,
-          parentId: null,
-          materialRef: null,
-          prefabRef: null,
-          collision: createDefaultCollision(
-            computeCollisionBoxSize(baseSize, item.rotation, item.scale)
-          ),
-          transform: {
-            position: [...item.position],
-            rotation: [...item.rotation],
-            scale: [...item.scale],
-          },
-          visible: true,
-          metadata: deepClone(provenanceMeta),
-        };
+        if (item.tempId) {
+          tempIdMap.set(item.tempId, objectId);
+        }
+        const parentId = item.parentTempId ? tempIdMap.get(item.parentTempId) || null : null;
+        const pos = parentId && Array.isArray(item.localPosition) ? item.localPosition : item.position;
+        const rot = parentId && Array.isArray(item.localRotation) ? item.localRotation : item.rotation;
+        const scale = Array.isArray(item.scale) ? item.scale : [1, 1, 1];
+
+        let snap;
+        if (isContainer) {
+          snap = {
+            objectId,
+            type: item.type,
+            name: item.name || (item.type === 'building' ? worldState.generateBuildingName() : worldState.generateGroupName()),
+            assetId: null,
+            zoneId: resolvedZoneId,
+            parentId,
+            materialRef: null,
+            prefabRef: null,
+            collision: null,
+            transform: {
+              position: [...pos],
+              rotation: [...rot],
+              scale: [...scale],
+            },
+            visible: true,
+            metadata: {
+              ...deepClone(provenanceMeta),
+              ...(item.type === 'building'
+                ? {
+                    floors: Math.max(1, Number(item.floors) || 1),
+                    tag: item.tag || 'Modular',
+                  }
+                : {}),
+            },
+          };
+        } else {
+          const asset = worldState.getAsset(item.assetId);
+          const baseSize = item.assetSize || asset?.size || [1, 1, 1];
+          snap = {
+            objectId,
+            type: 'object',
+            name: item.name || worldState.generateObjectName(),
+            assetId: item.assetId,
+            zoneId: resolvedZoneId,
+            parentId,
+            materialRef: null,
+            prefabRef: null,
+            collision: createDefaultCollision(
+              computeCollisionBoxSize(baseSize, rot, scale)
+            ),
+            transform: {
+              position: [...pos],
+              rotation: [...rot],
+              scale: [...scale],
+            },
+            visible: true,
+            metadata: deepClone(provenanceMeta),
+          };
+        }
         worldState._insertObject(snap);
         createdObjectIds.push(objectId);
+        if (!isContainer) {
+          const a = worldState.getAsset(item.assetId);
+          objRoleById.set(objectId, item.role || a?.role || null);
+        }
 
         if (this.simulateMidError && i + 1 >= halfIdx) {
           throw new Error('Simulated mid-transaction failure during ApplyBuildPlan');
@@ -3717,6 +3822,69 @@ export class ApplyBuildPlanCommand {
         createdTriggerIds.push(triggerId);
       }
 
+      const createdSet = new Set(createdObjectIds);
+      for (const mOp of this.expandedPlan.materialOps || []) {
+        let resolvedMatId =
+          mOp.materialId && worldState.hasMaterial(mOp.materialId) ? mOp.materialId : null;
+        if (!resolvedMatId) {
+          const existing = worldState
+            .getMaterials()
+            .find(
+              (m) =>
+                m.name.toLowerCase() === String(mOp.name || '').toLowerCase() &&
+                m.color.toLowerCase() === String(mOp.color || '').toLowerCase()
+            );
+          if (existing) {
+            resolvedMatId = existing.materialId;
+          } else {
+            resolvedMatId = worldState.generateMaterialId();
+            worldState._insertMaterial({
+              materialId: resolvedMatId,
+              name: mOp.name || worldState.generateMaterialName(),
+              color: mOp.color || '#94a3b8',
+              roughness: Number.isFinite(mOp.roughness) ? mOp.roughness : 0.65,
+              metalness: Number.isFinite(mOp.metalness) ? mOp.metalness : 0.08,
+              metadata: deepClone(provenanceMeta),
+            });
+            createdMaterialIds.push(resolvedMatId);
+          }
+        }
+
+        const hasTargets = Array.isArray(mOp.targets) && mOp.targets.length > 0;
+        const hasSelector = Boolean(hasTargets || mOp.assetId || mOp.role || mOp.targetName);
+        const candidates =
+          createdObjectIds.length > 0 && !hasTargets
+            ? createdObjectIds.map((id) => worldState.getObject(id)).filter(Boolean)
+            : worldState.getObjectsInZone(resolvedZoneId);
+
+        const targetNameLow = mOp.targetName ? mOp.targetName.toLowerCase() : '';
+        for (const obj of candidates) {
+          if (!obj || obj.type === 'building' || obj.type === 'group') continue;
+          if (!hasSelector && !createdSet.has(obj.objectId)) continue;
+          if (
+            hasTargets &&
+            !mOp.targets.includes(obj.objectId) &&
+            !mOp.targets.includes(obj.name) &&
+            !mOp.targets.includes(obj.assetId)
+          ) {
+            continue;
+          }
+          if (mOp.assetId && obj.assetId !== mOp.assetId) continue;
+          if (mOp.role) {
+            const objRole = objRoleById.get(obj.objectId) || worldState.getAsset(obj.assetId)?.role;
+            if (objRole !== mOp.role) continue;
+          }
+          if (targetNameLow) {
+            const parentObj = obj.parentId ? worldState.getObject(obj.parentId) : null;
+            const matchSelf = obj.name.toLowerCase().includes(targetNameLow);
+            const matchParent = parentObj ? parentObj.name.toLowerCase().includes(targetNameLow) : false;
+            if (!matchSelf && !matchParent) continue;
+          }
+          worldState._patchObject(obj.objectId, { materialRef: resolvedMatId });
+          assignedMaterialCount += 1;
+        }
+      }
+
       worldState._appendPromptHistory({
         promptId,
         planId,
@@ -3729,6 +3897,7 @@ export class ApplyBuildPlanCommand {
         createdLightIds,
         createdSpawnIds,
         createdTriggerIds,
+        createdMaterialIds,
         objectCount: createdObjectIds.length,
         createdAt: Date.now(),
       });
@@ -3745,6 +3914,8 @@ export class ApplyBuildPlanCommand {
         createdLightIds,
         createdSpawnIds,
         createdTriggerIds,
+        createdMaterialIds,
+        assignedMaterialCount,
       };
 
       worldState.emit('world:changed', {

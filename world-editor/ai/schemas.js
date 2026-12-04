@@ -42,6 +42,8 @@ export const BUILD_PLAN_SCHEMA = {
               'line',
               'grid',
               'ring',
+              'modular_building',
+              'set_material',
               'add_light',
               'add_spawn',
               'add_trigger',
@@ -85,12 +87,33 @@ export const BUILD_PLAN_SCHEMA = {
           origin: { type: 'array', items: { type: 'number' } },
           rows: { type: 'integer' },
           cols: { type: 'integer' },
+          depthCols: { type: 'integer' },
+          floors: { type: 'integer' },
+          rotationY: { type: 'number' },
+          moduleSize: { type: 'array', items: { type: 'number' } },
+          parts: {
+            type: 'object',
+            properties: {
+              wall: { type: 'string' },
+              corner: { type: 'string' },
+              door: { type: 'string' },
+              window: { type: 'string' },
+              floor: { type: 'string' },
+              roof: { type: 'string' },
+            },
+          },
           center: { type: 'array', items: { type: 'number' } },
           radius: { type: 'number' },
           faceCenter: { type: 'boolean' },
           kind: { type: 'string', enum: ['directional', 'point', 'ambient'] },
           color: { type: 'string' },
           intensity: { type: 'number' },
+          materialId: { type: 'string' },
+          roughness: { type: 'number' },
+          metalness: { type: 'number' },
+          role: { type: 'string' },
+          targetName: { type: 'string' },
+          targets: { type: 'array', items: { type: 'string' } },
           tag: { type: 'string' },
           bounds: {
             type: 'object',
@@ -149,6 +172,11 @@ export const ASSET_CLASSIFY_SCHEMA = {
       type: 'string',
       enum: ['tree', 'rock', 'grass', 'bush', 'building', 'fence', 'prop', 'character', 'other'],
     },
+    role: {
+      type: 'string',
+      enum: ['wall', 'corner', 'door', 'window', 'floor', 'roof', 'pillar', 'stairs', 'tree', 'rock', 'grass', 'bush', 'fence', 'building', 'prop', 'character', 'other'],
+    },
+    style: { type: 'string' },
     tags: {
       type: 'array',
       items: { type: 'string' },
@@ -168,31 +196,15 @@ export const SCHEMA_MODES = ['mode_a', 'mode_b', 'mode_b_legacy', 'plain_json'];
 export function buildGenerationConfig({
   schemaMode = 'mode_a',
   schema = null,
-  temperature = 0.2,
-  maxOutputTokens = 8192,
 } = {}) {
-  const safeTemp = Number.isFinite(Number(temperature))
-    ? Math.min(2, Math.max(0, Number(temperature)))
-    : 0.2;
-  const safeMaxTokens = Number.isFinite(Number(maxOutputTokens))
-    ? Math.max(256, Math.min(65536, Math.round(Number(maxOutputTokens))))
-    : 8192;
-
-  const base = {
-    temperature: safeTemp,
-    maxOutputTokens: safeMaxTokens,
-  };
-
   if (!schema || schemaMode === 'plain_json') {
     return {
-      ...base,
       responseMimeType: 'application/json',
     };
   }
 
   if (schemaMode === 'mode_b') {
     return {
-      ...base,
       responseMimeType: 'application/json',
       responseJsonSchema: schema,
     };
@@ -200,15 +212,13 @@ export function buildGenerationConfig({
 
   if (schemaMode === 'mode_b_legacy') {
     return {
-      ...base,
       responseMimeType: 'application/json',
       responseSchema: schema,
     };
   }
 
-  // Mode A (preferred for newer Gemini models)
+  // Mode A (preferred for newer Gemini models; omits temperature & maxOutputTokens for Hydrogen compatibility)
   return {
-    ...base,
     responseFormat: {
       text: {
         mimeType: 'application/json',

@@ -4,14 +4,14 @@
  * connection testing, dynamic model dropdowns, parameters, and session counters.
  */
 
-import { DEFAULT_PLAN_MODEL, DEFAULT_VISION_MODEL, sanitizeSecretText } from '../ai/llmClient.js';
+import {
+  ALLOWED_FREE_MODELS,
+  DEFAULT_PLAN_MODEL,
+  DEFAULT_VISION_MODEL,
+  sanitizeSecretText,
+} from '../ai/llmClient.js';
 
-const CURATED_FALLBACK_MODELS = [
-  'gemini-2.5-flash',
-  'gemini-2.5-pro',
-  'gemini-2.5-flash-lite',
-  'gemini-2.0-flash',
-];
+const CURATED_FALLBACK_MODELS = ALLOWED_FREE_MODELS.map((m) => m.id);
 
 export class AISettingsController {
   constructor({ ui }) {
@@ -45,8 +45,6 @@ export class AISettingsController {
       connResult: document.getElementById('ai-conn-result'),
       modelPlan: document.getElementById('ai-model-plan'),
       modelVision: document.getElementById('ai-model-vision'),
-      tempInput: document.getElementById('ai-temp-input'),
-      maxTokensInput: document.getElementById('ai-max-tokens-input'),
       visionDelayInput: document.getElementById('ai-vision-delay-input'),
       sessionStats: document.getElementById('ai-session-stats'),
       visionPausedRow: document.getElementById('ai-vision-paused-row'),
@@ -118,22 +116,20 @@ export class AISettingsController {
     });
 
     this.el.modelPlan?.addEventListener('change', () => {
-      this.client?.updateSettings?.({ modelPlan: this.el.modelPlan.value });
+      try {
+        this.client?.updateSettings?.({ modelPlan: this.el.modelPlan.value });
+      } catch (err) {
+        this.ui.showToast(err.message, true);
+      }
       this.syncFromClient();
     });
 
     this.el.modelVision?.addEventListener('change', () => {
-      this.client?.updateSettings?.({ modelVision: this.el.modelVision.value });
-      this.syncFromClient();
-    });
-
-    this.el.tempInput?.addEventListener('change', () => {
-      this.client?.updateSettings?.({ temperature: Number(this.el.tempInput.value) });
-      this.syncFromClient();
-    });
-
-    this.el.maxTokensInput?.addEventListener('change', () => {
-      this.client?.updateSettings?.({ maxOutputTokens: Number(this.el.maxTokensInput.value) });
+      try {
+        this.client?.updateSettings?.({ modelVision: this.el.modelVision.value });
+      } catch (err) {
+        this.ui.showToast(err.message, true);
+      }
       this.syncFromClient();
     });
 
@@ -218,14 +214,8 @@ export class AISettingsController {
     if (!client) return;
 
     const dynamic = Array.isArray(client.availableModels) ? client.availableModels : [];
-    const options =
-      dynamic.length > 0
-        ? dynamic
-        : CURATED_FALLBACK_MODELS.map((id) => ({
-            id,
-            displayName: id,
-            supportsVision: true,
-          }));
+    const freeFallback = ALLOWED_FREE_MODELS;
+    const options = dynamic.length > 0 ? dynamic : freeFallback;
 
     const fillSelect = (selectEl, selectedId, visionOnly = false) => {
       if (!selectEl) return;
@@ -298,12 +288,6 @@ export class AISettingsController {
     if (this.el.rememberCheckbox) {
       this.el.rememberCheckbox.checked = Boolean(client.rememberKey);
     }
-    if (this.el.tempInput && document.activeElement !== this.el.tempInput) {
-      this.el.tempInput.value = String(client.temperature ?? 0.2);
-    }
-    if (this.el.maxTokensInput && document.activeElement !== this.el.maxTokensInput) {
-      this.el.maxTokensInput.value = String(client.maxOutputTokens ?? 8192);
-    }
     if (this.el.visionDelayInput && document.activeElement !== this.el.visionDelayInput) {
       this.el.visionDelayInput.value = String(client.visionDelayMs ?? 4000);
     }
@@ -311,10 +295,12 @@ export class AISettingsController {
     this.renderModelOptions();
 
     const stats = client.stats || {};
+    const quota = client.getDailyQuotaInfo ? client.getDailyQuotaInfo() : null;
     if (this.el.sessionStats) {
+      const quotaText = quota ? ` • Free hôm nay: ${quota.count}/${quota.limit}` : '';
       this.el.sessionStats.textContent =
         `Requests: ${stats.requests || 0} • Tokens: ${stats.promptTokens || 0} in / ` +
-        `${stats.candidateTokens || 0} out • Lỗi: ${stats.errors || 0}`;
+        `${stats.candidateTokens || 0} out • Lỗi: ${stats.errors || 0}${quotaText}`;
     }
 
     if (this.el.visionPausedRow) {

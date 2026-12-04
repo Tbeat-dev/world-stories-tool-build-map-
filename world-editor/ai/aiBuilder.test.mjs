@@ -14,12 +14,16 @@ import {
 } from '../commands.js';
 import { validateWorld } from '../validation.js';
 import { buildAssetCatalogForLLM, normalizeAssetCatalog, STARTER_PACK_ASSETS } from './catalog.js';
+import { analyzeAssetMetadata } from './assetAnalyzer.js';
 import { MAX_PLAN_OPS, MAX_APPLY_OBJECTS, validateBuildPlan } from './buildPlan.js';
 import { expandBuildPlan } from './scatter.js';
 import {
   AIWorldBuilderClient,
   DEFAULT_PLAN_MODEL,
+  FALLBACK_MODEL_CHAIN,
   GEMINI_API_BASE,
+  HYDROGEN_MODEL_ID,
+  assertAllowedModel,
   maskApiKey,
   parsePlanResponse,
   prepareVisionImages,
@@ -394,8 +398,9 @@ test('Gemini REST client sends key only in header, strips thought/fences, tracks
   );
   assert.equal(requests[0].url.includes(fakeKey), false);
   assert.equal(requests[0].init.headers['x-goog-api-key'], fakeKey);
-  assert.equal(requests[0].body.generationConfig.temperature, 0.2);
-  assert.equal(requests[0].body.generationConfig.maxOutputTokens, 8192);
+  assert.equal(DEFAULT_PLAN_MODEL, HYDROGEN_MODEL_ID);
+  assert.equal(requests[0].body.generationConfig.temperature, undefined);
+  assert.equal(requests[0].body.generationConfig.maxOutputTokens, undefined);
   assert.equal(
     requests[0].body.contents[0].parts.some((p) => Boolean(p.inlineData)),
     false
@@ -501,8 +506,9 @@ test('Gemini REST client handles SAFETY block, MAX_TOKENS, 429 Retry-After backo
   client.setApiKey('AIzaSyRetryTestKey123456');
 
   const models = await client.listModels();
-  assert.deepEqual(models.map((m) => m.id), ['gemini-2.5-flash', 'gemini-2.5-pro']);
+  assert.deepEqual(models.map((m) => m.id), ['gemini-2.5-flash']);
 
+  client.enableFallbackChain = false;
   const ok = await client.generatePlan({ prompt: 'retry', assetCatalog: [{ assetId: 'asset_tree_001' }] });
   assert.equal(ok.plan.planId, 'p_ok');
   assert.deepEqual(waits, [1000, 1000]);
@@ -577,4 +583,267 @@ test('Vision classifyAsset enforces max 4 images, <=1024px, sequential queue del
   client.resumeVisionQueue();
   assert.equal(client.visionQueuePaused, false);
 });
+
+test('Free-only guard blocks paid models before fetch and Hydrogen falls back on 503', async () => {
+  const storage = createMemoryStorage();
+  const calledUrls = [];
+  const client = new AIWorldBuilderClient({
+    storage,
+    sleepFn: async () => {},
+    fetchImpl: async (url) => {
+      calledUrls.push(url);
+      if (url.includes(`models/${HYDROGEN_MODEL_ID}:generateContent`)) {
+        return new Response(JSON.stringify({ error: { message: 'Overloaded' } }), { status: 503 });
+      }
+      return makeGeminiOkResponse(
+        '{"planId":"p_fb","summary":"Fallback OK","seed":9,"target":{"mode":"new_zone"},"ops":[{"op":"place","assetId":"asset_tree_001","position":[0,0,0]}]}'
+      );
+    },
+  });
+  client.setApiKey('AIzaSyFreeGuardTest123');
+
+  assert.throws(() => assertAllowedModel('gemini-2.5-pro'), (err) => err.code === 'DISALLOWED_MODEL');
+  await assert.rejects(
+    () =>
+      client.generatePlan({
+        model: 'gemini-2.5-pro',
+        prompt: 'blocked',
+        assetCatalog: [{ assetId: 'asset_tree_001' }],
+      }),
+    (err) => err.code === 'DISALLOWED_MODEL'
+  );
+  assert.equal(calledUrls.length, 0);
+
+  const res = await client.generatePlan({
+    prompt: 'fallback on 503',
+    assetCatalog: [{ assetId: 'asset_tree_001' }],
+    maxRetries: 0,
+  });
+  assert.equal(res.plan.planId, 'p_fb');
+  assert.equal(res.model, FALLBACK_MODEL_CHAIN[1]);
+  assert.equal(calledUrls.length, 2);
+
+  client.dailyLimit = 2;
+  await assert.rejects(
+    () => client.generatePlan({ prompt: 'quota', assetCatalog: [{ assetId: 'asset_tree_001' }] }),
+    (err) => err.code === 'FREE_QUOTA_REACHED'
+  );
+});
+
+test('Tolerant validator normalizes avoid region aliases, keeps valid ops with warnings, and expands/applies modular_building', () => {
+  const { ws, cm } = createSeededState();
+  ws._insertAsset(normalizeAssetCatalog({ assetId: 'asset_wall_001', name: 'Wall_Brick', path: 'virtual://starter/wall.glb', size: [2, 3, 0.4] }));
+  ws._insertAsset(normalizeAssetCatalog({ assetId: 'asset_door_001', name: 'Door_Oak', path: 'virtual://starter/door.glb', size: [2, 3, 0.4] }));
+  ws._insertAsset(normalizeAssetCatalog({ assetId: 'asset_roof_001', name: 'Roof_Tile', path: 'virtual://starter/roof.glb', size: [2, 0.8, 2] }));
+
+  const tolerantRes = validateBuildPlan(
+    {
+      planId: 'plan_tolerant_1',
+      seed: 33,
+      ops: [
+        {
+          op: 'scatter',
+          assetId: 'asset_tree_001',
+          region: { type: 'box', center: [0, 0], size: [30, 30] },
+          count: 10,
+          avoid: [
+            { type: 'sphere', center: [0, 0], radius: 4 },
+            { type: 'polygon_invalid_xyz', points: [] },
+          ],
+        },
+        { op: 'place', assetId: 'asset_missing_999', position: [1, 0, 1] },
+      ],
+    },
+    { worldState: ws }
+  );
+
+  assert.equal(tolerantRes.valid, true);
+  assert.equal(tolerantRes.validOps.length, 1);
+  assert.equal(tolerantRes.validOps[0].region.type, 'rect');
+  assert.equal(tolerantRes.validOps[0].avoid.length, 1);
+  assert.equal(tolerantRes.validOps[0].avoid[0].type, 'circle');
+  assert.ok(tolerantRes.warnings.length >= 2);
+  assert.equal(tolerantRes.skippedOps.length, 1);
+
+  const modExpanded = expandBuildPlan(
+    {
+      planId: 'plan_mod_1',
+      seed: 44,
+      target: { mode: 'new_zone', zoneName: 'ModVillage', bounds: { min: [-30, 0, -30], max: [30, 30, 30] } },
+      ops: [
+        {
+          op: 'modular_building',
+          name: 'Cottage_01',
+          origin: [0, 0, 0],
+          cols: 2,
+          depthCols: 2,
+          floors: 1,
+          rotationY: 0,
+          parts: { wall: 'asset_wall_001', door: 'asset_door_001', roof: 'asset_roof_001' },
+        },
+      ],
+    },
+    { worldState: ws }
+  );
+
+  assert.equal(modExpanded.ok, true);
+  assert.equal(modExpanded.stats.buildingCount, 1);
+  const bldgPreview = modExpanded.objects.find((o) => o.type === 'building');
+  assert.ok(bldgPreview);
+  const childPreviews = modExpanded.objects.filter((o) => o.parentTempId === bldgPreview.tempId);
+  assert.ok(childPreviews.length >= 12);
+
+  const applied = cm.execute(
+    new ApplyBuildPlanCommand({
+      expandedPlan: modExpanded,
+      prompt: 'Build modular cottage',
+      mode: 'new_zone',
+    })
+  );
+  const bldgState = ws.getObjects().find((o) => o.type === 'building' && o.name === 'Cottage_01');
+  assert.ok(bldgState);
+  const childrenInState = ws.getObjects().filter((o) => o.parentId === bldgState.objectId);
+  assert.equal(childrenInState.length, childPreviews.length);
+  assert.equal(validateWorld(ws.serializeWorld()).valid, true);
+
+  cm.undo();
+  assert.equal(ws.hasObject(bldgState.objectId), false);
+  cm.redo();
+  assert.equal(ws.getObjects().some((o) => o.objectId === applied.createdObjectIds[0]), true);
+});
+
+test('Asset Analyzer extracts role/style/module/materials and set_material op creates/assigns Material with 1-Undo', () => {
+  const { ws, cm } = createSeededState();
+  const wallRaw = {
+    assetId: 'asset_brick_wall_01',
+    name: 'Exterior_Brick_Wall',
+    path: 'virtual://kit/brick_wall.glb',
+    size: [2, 3, 0.4],
+  };
+  const analyzed = analyzeAssetMetadata(wallRaw, {
+    meshNames: ['WallMesh'],
+    materialInfos: [{ name: 'Brick_Red', color: '#b45309', roughness: 0.8, metalness: 0.05 }],
+  });
+  assert.equal(analyzed.role, 'wall');
+  assert.equal(analyzed.style, 'brick');
+  assert.deepEqual(analyzed.module, { width: 2, height: 3, depth: 0.4 });
+  assert.equal(analyzed.pivot, 'bottom_center');
+  assert.equal(analyzed.facing, '+Z');
+  assert.equal(analyzed.materials[0].name, 'Brick_Red');
+
+  ws._insertAsset(normalizeAssetCatalog({ ...wallRaw, ...analyzed }));
+  const llmCat = buildAssetCatalogForLLM(ws.getAssets());
+  const wallLlm = llmCat.find((a) => a.assetId === 'asset_brick_wall_01');
+  assert.equal('path' in wallLlm, false);
+  assert.equal(wallLlm.role, 'wall');
+  assert.equal(wallLlm.materials[0].color, '#b45309');
+
+  const matPlan = expandBuildPlan(
+    {
+      planId: 'plan_mat_1',
+      seed: 88,
+      target: { mode: 'new_zone', zoneName: 'MatZone' },
+      ops: [
+        {
+          op: 'modular_building',
+          name: 'Brick_Tower',
+          origin: [0, 0, 0],
+          cols: 1,
+          depthCols: 1,
+          floors: 1,
+          parts: { wall: 'asset_brick_wall_01', roof: 'asset_rock_001' },
+        },
+        {
+          op: 'set_material',
+          name: 'Mossy_Brick',
+          color: '#65a30d',
+          roughness: 0.85,
+          metalness: 0.05,
+          role: 'wall',
+          targetName: 'Brick_Tower',
+        },
+      ],
+    },
+    { worldState: ws }
+  );
+  assert.equal(matPlan.ok, true);
+  assert.equal(matPlan.stats.materialOpCount, 1);
+
+  const summary = cm.execute(
+    new ApplyBuildPlanCommand({
+      expandedPlan: matPlan,
+      prompt: 'Brick tower with mossy walls',
+      mode: 'new_zone',
+    })
+  );
+  assert.equal(summary.createdMaterialIds.length, 1);
+  assert.equal(summary.assignedMaterialCount, 4);
+  const newMatId = summary.createdMaterialIds[0];
+  const wallObjs = ws.getObjects().filter((o) => o.assetId === 'asset_brick_wall_01');
+  assert.ok(wallObjs.every((o) => o.materialRef === newMatId));
+  const roofObjs = ws.getObjects().filter((o) => o.assetId === 'asset_rock_001');
+  assert.ok(roofObjs.every((o) => o.materialRef === null));
+  assert.equal(validateWorld(ws.serializeWorld()).valid, true);
+
+  cm.undo();
+  assert.equal(ws.hasMaterial(newMatId), false);
+});
+
+test('404 triggers live free-model discovery fallback and masks AQ. keys without falling back to paid models', async () => {
+  const storage = createMemoryStorage();
+  const calledModels = [];
+  const fakeAqKey = 'AQ.TestSecretToken_1234567890_PMFw';
+  assert.equal(sanitizeSecretText(`Err ${fakeAqKey}`), 'Err AQ.T****…PMFw');
+
+  const client = new AIWorldBuilderClient({
+    storage,
+    sleepFn: async () => {},
+    fetchImpl: async (url) => {
+      if (url.includes('/models?')) {
+        return new Response(
+          JSON.stringify({
+            models: [
+              { name: 'models/gemini-2.5-pro', displayName: 'Pro Paid', supportedGenerationMethods: ['generateContent'] },
+              { name: 'models/gemini-flash-latest', displayName: 'Gemini Flash Latest', supportedGenerationMethods: ['generateContent'] },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.endsWith('/models')) {
+        return new Response(
+          JSON.stringify({
+            models: [
+              { name: 'models/gemini-2.5-pro', displayName: 'Pro Paid', supportedGenerationMethods: ['generateContent'] },
+              { name: 'models/gemini-flash-latest', displayName: 'Gemini Flash Latest', supportedGenerationMethods: ['generateContent'] },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      const match = url.match(/\/models\/([^:]+):generateContent/);
+      const modelId = decodeURIComponent(match?.[1] || '');
+      calledModels.push(modelId);
+      if (modelId === 'gemini-flash-latest') {
+        return makeGeminiOkResponse(
+          '{"planId":"p_live_disc","summary":"Live fallback OK","seed":12,"target":{"mode":"new_zone"},"ops":[{"op":"place","assetId":"asset_tree_001","position":[0,0,0]}]}'
+        );
+      }
+      return new Response(JSON.stringify({ error: { message: `Model ${modelId} not found` } }), { status: 404 });
+    },
+  });
+  client.setApiKey(fakeAqKey, { remember: false });
+
+  const res = await client.generatePlan({
+    prompt: 'discover live free model after 404',
+    assetCatalog: [{ assetId: 'asset_tree_001' }],
+    maxRetries: 0,
+  });
+
+  assert.equal(res.model, 'gemini-flash-latest');
+  assert.equal(res.plan.planId, 'p_live_disc');
+  assert.deepEqual(calledModels, [HYDROGEN_MODEL_ID, 'gemini-flash-latest']);
+  assert.equal(calledModels.includes('gemini-2.5-pro'), false);
+});
+
 

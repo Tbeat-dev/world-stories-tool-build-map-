@@ -58,7 +58,11 @@ import {
 import { expandBuildPlan } from './ai/scatter.js';
 import {
   AIWorldBuilderClient,
+  DEFAULT_PLAN_MODEL,
+  FALLBACK_MODEL_CHAIN,
   GEMINI_API_BASE,
+  HYDROGEN_MODEL_ID,
+  assertAllowedModel,
   maskApiKey,
   parsePlanResponse,
   prepareVisionImages,
@@ -3966,14 +3970,17 @@ export async function runPhase1SelfTests({
         assert(captured.length === 1, 'Phải gọi fetch đúng 1 lần');
         const req = captured[0];
         assert(
-          req.url === `${GEMINI_API_BASE}/models/gemini-2.5-flash:generateContent`,
+          req.url === `${GEMINI_API_BASE}/models/${DEFAULT_PLAN_MODEL}:generateContent`,
           `Sai endpoint: ${req.url}`
         );
         assert(!req.url.includes(fakeKey) && !req.url.includes('key='), 'Key bị rò rỉ trên URL!');
         assert(req.headers['x-goog-api-key'] === fakeKey, 'Thiếu header x-goog-api-key');
         assert(Boolean(req.body.systemInstruction?.parts?.[0]?.text), 'Thiếu systemInstruction');
-        assert(req.body.generationConfig?.temperature === 0.2, 'Sai temperature mặc định');
-        assert(req.body.generationConfig?.maxOutputTokens === 8192, 'Sai maxOutputTokens mặc định');
+        assert(
+          req.body.generationConfig?.temperature === undefined &&
+            req.body.generationConfig?.maxOutputTokens === undefined,
+          'Hydrogen không được gửi temperature / maxOutputTokens'
+        );
         assert(
           !req.body.contents[0].parts.some((p) => Boolean(p.inlineData)),
           'generatePlan không được gửi ảnh inlineData'
@@ -4058,7 +4065,7 @@ export async function runPhase1SelfTests({
         assert(r1.plan.planId === 'plan_mode_b', 'Fallback Mode B thất bại');
         assert('responseFormat' in sentConfigs[0], 'Lần 1 phải thử Mode A');
         assert(sentConfigs[1].responseMimeType === 'application/json' && Boolean(sentConfigs[1].responseJsonSchema), 'Lần 2 phải chuyển Mode B');
-        assert(client.getSchemaMode('gemini-2.5-flash') === 'mode_b', 'Chưa lưu mode_b cho model');
+        assert(client.getSchemaMode(DEFAULT_PLAN_MODEL) === 'mode_b', 'Chưa lưu mode_b cho model');
 
         // Second call uses Mode B immediately (1 request)
         await client.generatePlan({ prompt: 'b', assetCatalog: [{ assetId: 'asset_tree_001' }] });
@@ -4141,6 +4148,7 @@ export async function runPhase1SelfTests({
           async (ms) => waits.push(ms)
         );
         client.setApiKey('AIzaSyGem5TestKey');
+        client.enableFallbackChain = false;
         const res = await client.generatePlan({ prompt: 'p', assetCatalog: [{ assetId: 'asset_tree_001' }] });
         assert(res.plan.planId === 'p_429_ok' && n === 3, 'Retry 429 không thành công ở lần 3');
         assert(waits.length === 2 && waits[0] === 2000 && waits[1] === 2000, 'Không tôn trọng Retry-After');
@@ -4155,6 +4163,7 @@ export async function runPhase1SelfTests({
           async () => {}
         );
         failClient.setApiKey('AIzaSyGem5FailKey');
+        failClient.enableFallbackChain = false;
         let got429 = false;
         try {
           await failClient.generatePlan({ prompt: 'p', assetCatalog: [{ assetId: 'asset_tree_001' }] });
@@ -4207,10 +4216,11 @@ export async function runPhase1SelfTests({
         client.setApiKey('AIzaSyGem6Key');
 
         const models = await client.listModels();
-        assert(models.length === 2, `Phải lọc còn 2 model hợp lệ, nhận ${models.length}`);
-        assert(models[0].id === 'gemini-2.5-flash' && models[1].id === 'gemini-2.5-pro', 'Sai danh sách model sau lọc');
+        assert(models.length === 1, `Phải lọc chỉ giữ model free hợp lệ, nhận ${models.length}`);
+        assert(models[0].id === 'gemini-2.5-flash', 'Sai danh sách model free sau lọc');
 
-        client.updateSettings({ modelPlan: 'gemini-old-removed' });
+        client.updateSettings({ modelPlan: 'gemini-2.0-flash-lite' });
+        client.enableFallbackChain = false;
         const prevCalls = modelListCalls;
         let caught404 = false;
         try {
@@ -4218,9 +4228,9 @@ export async function runPhase1SelfTests({
         } catch (err) {
           caught404 = err.code === 'MODEL_NOT_FOUND' && err.refreshModels === true;
         }
-        assert(caught404 && modelListCalls > prevCalls, '404 chưa tự xóa model cũ & gọi làm mới listModels');
-        assert(client.modelPlan !== 'gemini-old-removed', 'Chưa thay modelPlan 404 bằng model mới');
-        return 'listModels pagination/filter + 404 refresh OK';
+        assert(caught404 && modelListCalls > prevCalls, '404 chưa tự reset model & gọi làm mới listModels');
+        assert(client.modelPlan !== 'gemini-2.0-flash-lite', 'Chưa thay modelPlan 404 bằng model mới');
+        return 'listModels free-only filter + 404 refresh OK';
       }
     );
 
@@ -4479,6 +4489,550 @@ export async function runPhase1SelfTests({
       }
     );
 
+    // ==================== UX STAGE 1 TESTS (UX-1 .. UX-3) ====================
+
+    // UX-1: AI Builder separated from Details so both can be visible simultaneously
+    await runCase(
+      'UX-1',
+      'UX-1: AI Builder tách riêng khỏi Details — mở AI Builder vẫn thấy Details & nút Generate không khuất',
+      async () => {
+        ui.setAiPanelOpen(true);
+        await new Promise((r) => setTimeout(r, 40));
+        const aiPanel = document.getElementById('panel-ai-builder');
+        const outlinerPanel = document.getElementById('panel-hierarchy');
+        const detailsPanel = document.getElementById('panel-inspector');
+        const vpPanel = document.getElementById('panel-viewport');
+        const genBtn = document.getElementById('btn-ai-generate');
+        const cancelBtn = document.getElementById('btn-ai-cancel');
+        assert(aiPanel && !aiPanel.hidden && aiPanel.getBoundingClientRect().width >= 240, 'Panel AI Builder chưa mở hoặc quá hẹp');
+        assert(
+          outlinerPanel && outlinerPanel.getBoundingClientRect().width >= 200,
+          `Panel World Outliner bị bóp nghẹt khi mở AI Builder (${Math.round(outlinerPanel?.getBoundingClientRect().width || 0)}px)`
+        );
+        assert(
+          detailsPanel && detailsPanel.getBoundingClientRect().height > 0 && detailsPanel.getBoundingClientRect().width >= 200,
+          `Panel Details bị ẩn hoặc bị bóp nghẹt khi mở AI Builder (${Math.round(detailsPanel?.getBoundingClientRect().width || 0)}px)`
+        );
+        assert(
+          vpPanel && vpPanel.getBoundingClientRect().width >= 300,
+          `Viewport bị ép quá hẹp (${Math.round(vpPanel?.getBoundingClientRect().width || 0)}px)`
+        );
+        assert(
+          cancelBtn && cancelBtn.hidden && cancelBtn.getBoundingClientRect().width === 0,
+          'Nút Hủy (#btn-ai-cancel) đang hidden nhưng vẫn hiển thị'
+        );
+        const aiRect = aiPanel.getBoundingClientRect();
+        const genRect = genBtn.getBoundingClientRect();
+        assert(
+          genRect.height > 0 && genRect.bottom <= aiRect.bottom + 2 && genRect.bottom <= window.innerHeight + 2,
+          `Nút Generate bị khuất ngoài panel AI Builder (${genRect.bottom} vs ${aiRect.bottom})`
+        );
+        ui.setAiPanelOpen(false);
+        return 'AI Builder + Details đồng thời & nút Generate sticky OK';
+      }
+    );
+
+    // UX-2: Content Browser asset grid is not clipped and scrolls cleanly
+    await runCase(
+      'UX-2',
+      'UX-2: Content Browser hiển thị thẻ Asset không bị cắt & cuộn được',
+      async () => {
+        ui.loadStarterAssetPack({ markCleanIfPristine: true });
+        ui.openBottomTab('assets');
+        await new Promise((r) => setTimeout(r, 40));
+        const assetList = document.getElementById('asset-list');
+        const card = assetList?.querySelector('.asset-card');
+        assert(assetList && card, 'Không có Asset Card trong Content Browser');
+        const listRect = assetList.getBoundingClientRect();
+        const cardRect = card.getBoundingClientRect();
+        assert(
+          listRect.height >= cardRect.height - 2,
+          `Lưới Asset bị cắt chiều cao (${listRect.height} < ${cardRect.height})`
+        );
+        return `Asset grid ${Math.round(listRect.height)}px >= card ${Math.round(cardRect.height)}px`;
+      }
+    );
+
+    // UX-3: Duplicate buttons removed from Content Browser topbar & Bottom Header while + Import works
+    await runCase(
+      'UX-3',
+      'UX-3: Dọn nút trùng lặp ở Content Browser & Bottom Header, giữ #btn-cb-import hoạt động',
+      () => {
+        const importGlb = document.getElementById('btn-import-glb');
+        const importFolder = document.getElementById('btn-import-folder');
+        const cbSaveAll = document.getElementById('btn-cb-save-all');
+        const bottomSelfTest = document.getElementById('btn-bottom-selftest');
+        const cbImport = document.getElementById('btn-cb-import');
+        assert(cbImport && cbImport.getBoundingClientRect().width > 0, 'Thiếu nút + Import');
+        assert(
+          !importGlb || (importGlb.hidden && importGlb.getBoundingClientRect().width === 0),
+          'Nút Import GLB trùng lặp vẫn hiện trên giao diện'
+        );
+        assert(
+          !importFolder || (importFolder.hidden && importFolder.getBoundingClientRect().width === 0),
+          'Nút Import Folder trùng lặp vẫn hiện trên giao diện'
+        );
+        assert(!cbSaveAll, 'Nút Save All trùng lặp vẫn tồn tại');
+        assert(!bottomSelfTest, 'Nút Run Self-Test trùng lặp ở Bottom Header vẫn tồn tại');
+        return 'Duplicate toolbars cleaned';
+      }
+    );
+
+    // ==================== FREE-ONLY & HYDROGEN TESTS (GEM2-1 .. GEM2-4) ====================
+
+    // GEM2-1: assertAllowedModel blocks paid/disallowed models before fetch
+    await runCase(
+      'GEM2-1',
+      'Free-Only Guard: assertAllowedModel chặn model trả phí/lạ trước khi fetch',
+      async () => {
+        let fetched = 0;
+        const { client } = createIsolatedGeminiClient(async () => {
+          fetched += 1;
+          return new Response('{}', { status: 200 });
+        });
+        client.setApiKey('AIzaSyGem2GuardKey');
+        assert(DEFAULT_PLAN_MODEL === HYDROGEN_MODEL_ID, 'Mặc định phải là gemini-4-hydrogen');
+
+        let blockedSync = false;
+        try {
+          assertAllowedModel('gemini-2.5-pro');
+        } catch (err) {
+          blockedSync = err.code === 'DISALLOWED_MODEL';
+        }
+        assert(blockedSync, 'assertAllowedModel không chặn gemini-2.5-pro');
+
+        let blockedCall = false;
+        try {
+          await client.generatePlan({
+            model: 'gemini-2.5-pro',
+            prompt: 'test',
+            assetCatalog: [{ assetId: 'asset_tree_001' }],
+          });
+        } catch (err) {
+          blockedCall = err.code === 'DISALLOWED_MODEL';
+        }
+        assert(blockedCall && fetched === 0, 'generatePlan vẫn gọi fetch với model bị cấm');
+        return 'Paid/disallowed model blocked before fetch';
+      }
+    );
+
+    // GEM2-2: Hydrogen omits temperature & maxOutputTokens and UI dropdowns only list free models
+    await runCase(
+      'GEM2-2',
+      'Hydrogen Config: Bỏ temperature/maxOutputTokens & UI Settings chỉ liệt kê model free',
+      () => {
+        const planSelect = document.getElementById('ai-model-plan');
+        const visionSelect = document.getElementById('ai-model-vision');
+        assert(planSelect && visionSelect, 'Thiếu dropdown model');
+        const planOpts = Array.from(planSelect.options).map((o) => o.value);
+        assert(planOpts.includes(HYDROGEN_MODEL_ID), 'Dropdown thiếu gemini-4-hydrogen');
+        assert(!planOpts.some((v) => /pro/i.test(v)), 'Dropdown vẫn chứa model Pro trả phí');
+        assert(!document.getElementById('ai-temp-input'), 'Vẫn còn input Temp cũ');
+        assert(!document.getElementById('ai-max-tokens-input'), 'Vẫn còn input Max Tokens cũ');
+        return `Free dropdown (${planOpts.length} models) + Hydrogen config OK`;
+      }
+    );
+
+    // GEM2-3: Fallback chain switches from Hydrogen to next free model on HTTP 503 overload
+    await runCase(
+      'GEM2-3',
+      'Fallback Chain: Tự chuyển từ gemini-4-hydrogen sang Flash free khi gặp HTTP 503',
+      async () => {
+        const urls = [];
+        const { client } = createIsolatedGeminiClient(async (url) => {
+          urls.push(url);
+          if (url.includes(`models/${HYDROGEN_MODEL_ID}:generateContent`)) {
+            return new Response(JSON.stringify({ error: { message: 'Overloaded' } }), { status: 503 });
+          }
+          return new Response(
+            JSON.stringify({
+              candidates: [
+                {
+                  finishReason: 'STOP',
+                  content: {
+                    parts: [
+                      {
+                        text: '{"planId":"plan_fb","summary":"Fallback OK","seed":7,"target":{"mode":"new_zone"},"ops":[{"op":"place","assetId":"asset_tree_001","position":[0,0,0]}]}',
+                      },
+                    ],
+                  },
+                },
+              ],
+            }),
+            { status: 200 }
+          );
+        });
+        client.setApiKey('AIzaSyGem2FallbackKey');
+        const res = await client.generatePlan({
+          prompt: 'test fallback',
+          assetCatalog: [{ assetId: 'asset_tree_001' }],
+          maxRetries: 0,
+        });
+        assert(res.plan.planId === 'plan_fb', 'Fallback không tạo được Plan');
+        assert(res.model === FALLBACK_MODEL_CHAIN[1], `Phải fallback sang ${FALLBACK_MODEL_CHAIN[1]}, nhận ${res.model}`);
+        assert(urls.length === 2, `Phải thử đúng 2 model, thực tế ${urls.length}`);
+        return `Fallback ${HYDROGEN_MODEL_ID} -> ${res.model} OK`;
+      }
+    );
+
+    // GEM2-4: Per-project free daily quota guard blocks requests beyond limit
+    await runCase(
+      'GEM2-4',
+      'Free Quota Guard: Đếm và chặn khi vượt hạn mức free trong ngày theo project',
+      async () => {
+        const { client } = createIsolatedGeminiClient(async () =>
+          new Response(
+            JSON.stringify({
+              candidates: [
+                {
+                  finishReason: 'STOP',
+                  content: {
+                    parts: [
+                      {
+                        text: '{"planId":"plan_q","summary":"Quota OK","seed":1,"target":{"mode":"new_zone"},"ops":[{"op":"place","assetId":"asset_tree_001","position":[0,0,0]}]}',
+                      },
+                    ],
+                  },
+                },
+              ],
+            }),
+            { status: 200 }
+          )
+        );
+        client.setApiKey('AIzaSyGem2QuotaKey');
+        client.dailyLimit = 1;
+        await client.generatePlan({ prompt: 'q1', assetCatalog: [{ assetId: 'asset_tree_001' }] });
+        let blocked = false;
+        try {
+          await client.generatePlan({ prompt: 'q2', assetCatalog: [{ assetId: 'asset_tree_001' }] });
+        } catch (err) {
+          blocked = err.code === 'FREE_QUOTA_REACHED';
+        }
+        assert(blocked, 'Không chặn khi vượt hạn mức free trong ngày');
+        return 'Per-project daily free quota guard OK';
+      }
+    );
+
+    // ==================== PHASE 5 FIX & MODULAR TESTS (P5F-1 .. P5F-3) ====================
+
+    // P5F-1: Tolerant Build Plan Validator handles avoid.region.type aliases & partial bad ops cleanly
+    await runCase(
+      'P5F-1',
+      'Phase 5 Fix: Validator khoan dung avoid.region.type & giữ op hợp lệ kèm cảnh báo',
+      () => {
+        ui.loadStarterAssetPack({ markCleanIfPristine: true });
+        const plan = {
+          planId: 'plan_p5f_tolerant',
+          summary: 'Tolerant Scatter + Partial Skip',
+          seed: 551,
+          target: { mode: 'add_to_zone', zoneId: 'zone_0001' },
+          ops: [
+            {
+              op: 'scatter',
+              assetId: 'asset_tree_001',
+              region: { type: 'box', center: [0, 0], size: [26, 26] },
+              count: 8,
+              avoid: [
+                { type: 'sphere', center: [0, 0], radius: 3 },
+                { type: 'weird_unknown_shape', center: [1, 1] },
+              ],
+            },
+            { op: 'place', assetId: 'asset_ghost_missing', position: [0, 0, 0] },
+          ],
+        };
+        const expanded = ui._previewValidatedPlan(plan, {
+          prompt: 'Tolerant check',
+          mode: 'add_to_zone',
+          targetZoneId: 'zone_0001',
+          source: 'mock',
+        });
+        assert(expanded && expanded.ok, 'Validator phải chấp nhận Plan khi còn op hợp lệ');
+        assert(expanded.warnings.length >= 2, `Phải ghi warnings cho avoid/op lỗi, nhận ${expanded.warnings.length}`);
+        assert(expanded.stats.objectCount >= 1, 'Phải expand được cây từ op hợp lệ');
+        ui.discardAiPreview();
+        return `Tolerant ok (${expanded.stats.objectCount} objs, ${expanded.warnings.length} warnings)`;
+      }
+    );
+
+    // P5F-2: modular_building Ghost Preview -> Apply Building Hierarchy -> 1-step Undo/Redo
+    await runCase(
+      'P5F-2',
+      'Phase 5 Fix: modular_building Preview -> Building Hierarchy -> validateWorld & 1-Undo',
+      () => {
+        ui.loadStarterAssetPack({ markCleanIfPristine: true });
+        const plan = {
+          planId: 'plan_p5f_mod',
+          summary: 'Nhà Modular 2x2',
+          seed: 552,
+          target: { mode: 'new_zone', zoneName: 'ModularZone', bounds: { min: [-30, 0, -30], max: [30, 30, 30] } },
+          ops: [
+            {
+              op: 'modular_building',
+              name: 'ModularHouse_Test',
+              origin: [0, 0, 0],
+              cols: 2,
+              depthCols: 2,
+              floors: 1,
+              rotationY: 0,
+              parts: {
+                wall: 'asset_fence_001',
+                door: 'asset_house_001',
+                roof: 'asset_rock_001',
+              },
+            },
+          ],
+        };
+        const expanded = ui._previewValidatedPlan(plan, {
+          prompt: 'Modular House Test',
+          mode: 'new_zone',
+          source: 'mock',
+        });
+        assert(expanded && expanded.ok && expanded.stats.buildingCount === 1, 'Expand modular_building thất bại');
+        const previewStats = viewport.getAiPreviewStats();
+        assert(previewStats.previewObjectCount >= 8, `Ghost Preview thiếu module con (${previewStats.previewObjectCount})`);
+
+        const prevObjCount = worldState.getObjects().length;
+        const summary = ui.applyAiPreview();
+        assert(summary && summary.createdObjectIds.length >= 9, 'Apply modular_building thiếu object');
+        const bldg = worldState.getObjects().find((o) => o.type === 'building' && o.name === 'ModularHouse_Test');
+        assert(bldg, 'Không tìm thấy Building container trong WorldState');
+        const children = worldState.getObjects().filter((o) => o.parentId === bldg.objectId);
+        assert(children.length >= 8, `Building phải có >= 8 mảnh con, nhận ${children.length}`);
+        assert(validateWorld(worldState.serializeWorld()).valid, 'WorldState không hợp lệ sau modular_building');
+
+        commandManager.undo();
+        assert(worldState.getObjects().length === prevObjCount, '1-step Undo modular_building chưa hoàn nguyên');
+        commandManager.redo();
+        assert(worldState.getObjects().some((o) => o.objectId === bldg.objectId), 'Redo modular_building thất bại');
+        commandManager.undo();
+        return `Building(${bldg.objectId}) + ${children.length} modules + 1-Undo OK`;
+      }
+    );
+
+    // P5F-3: Multi-turn Repair Loop (up to 2 repairs) recovers consecutive invalid plans cleanly
+    await runCase(
+      'P5F-3',
+      'Phase 5 Fix: Repair Loop 2 vòng tự sửa JSON/Plan lỗi liên tiếp vào Ghost Preview',
+      async () => {
+        const origClient = ui.aiClient;
+        let calls = 0;
+        try {
+          const { client } = createIsolatedGeminiClient(async () => {
+            calls += 1;
+            if (calls === 1) {
+              return new Response(JSON.stringify({ candidates: [{ finishReason: 'STOP', content: { parts: [{ text: '{"planId":"bad1","ops":[{"op":"place","assetId":"bad_1","position":[0,0,0]}]}' }] } }] }), { status: 200 });
+            }
+            if (calls === 2) {
+              return new Response(JSON.stringify({ candidates: [{ finishReason: 'STOP', content: { parts: [{ text: '{"planId":"bad2","ops":[{"op":"place","assetId":"bad_2","position":[0,0,0]}]}' }] } }] }), { status: 200 });
+            }
+            return new Response(JSON.stringify({ candidates: [{ finishReason: 'STOP', content: { parts: [{ text: '{"planId":"ok3","summary":"Repaired on 2nd try","seed":553,"target":{"mode":"new_zone"},"ops":[{"op":"place","assetId":"asset_tree_001","position":[1,0,1]}]}' }] } }] }), { status: 200 });
+          });
+          client.setApiKey('AIzaSyP5fRepair2Key');
+          ui.aiClient = client;
+          ui.aiSettings?.syncFromClient();
+          ui.loadStarterAssetPack({ markCleanIfPristine: true });
+          if (ui.el.aiPromptInput) ui.el.aiPromptInput.value = 'Test repair loop 2 turns';
+
+          const expanded = await ui.generateAiPlan({ seedOverride: 553 });
+          assert(expanded && expanded.ok && calls === 3, `Repair Loop 2 vòng phải khôi phục ở lần thứ 3 (calls=${calls})`);
+          ui.discardAiPreview();
+          return '2-turn Repair Loop OK';
+        } finally {
+          ui.aiClient = origClient;
+          ui.aiSettings?.syncFromClient();
+        }
+      }
+    );
+
+    // ==================== ASSET & MATERIAL INTELLIGENCE TESTS (AIM-1 .. AIM-3) ====================
+
+    // AIM-1: Asset Analyzer populates Role, Style, Module, Pivot, Facing & Materials + Undoable
+    await runCase(
+      'AIM-1',
+      'Asset Intel: Phân tích Role/Style/Module/Pivot/Facing/Materials & Catalog ẩn path',
+      () => {
+        ui.loadStarterAssetPack({ markCleanIfPristine: true });
+        const updated = ui.analyzeAssetCatalog('asset_house_001');
+        assert(updated && updated.role === 'building', `House role phải là building, nhận ${updated?.role}`);
+        assert(updated.module && updated.module.width > 0 && updated.pivot === 'bottom_center', 'Thiếu module/pivot sau phân tích');
+        assert(Array.isArray(updated.materials) && updated.materials.length >= 1, 'Thiếu danh sách materials sau phân tích');
+
+        const llmEntry = worldState.getAssetCatalog().find((a) => a.assetId === 'asset_house_001');
+        assert(llmEntry && !('path' in llmEntry) && llmEntry.role === 'building', 'Catalog LLM phải ẩn path và lộ role');
+
+        commandManager.execute(
+          new UpdateAssetCatalogCommand({
+            assetId: 'asset_house_001',
+            patch: { role: 'prop', confirmed: true },
+          })
+        );
+        assert(worldState.getAsset('asset_house_001').confirmed === true, 'Confirmed chưa lưu');
+        commandManager.undo();
+        assert(worldState.getAsset('asset_house_001').role === 'building', 'Undo Role không hoàn nguyên');
+        return `Analyzed house (${updated.role}/${updated.style}, ${updated.materials.length} mats)`;
+      }
+    );
+
+    // AIM-2: set_material in Build Plan creates/assigns Material Library in Viewport & validates WorldState + 1-Undo
+    await runCase(
+      'AIM-2',
+      'Material AI: op set_material tạo Material Library, gán materialRef theo role & 1-Undo',
+      () => {
+        ui.loadStarterAssetPack({ markCleanIfPristine: true });
+        const prevMats = worldState.getMaterials().length;
+        const plan = {
+          planId: 'plan_aim2_mat',
+          summary: 'Nhà hàng rào phủ rêu',
+          seed: 662,
+          target: { mode: 'add_to_zone', zoneId: 'zone_0001' },
+          ops: [
+            {
+              op: 'modular_building',
+              name: 'FenceFort_AIM',
+              origin: [6, 0, 6],
+              cols: 1,
+              depthCols: 1,
+              floors: 1,
+              parts: { wall: 'asset_fence_001', roof: 'asset_rock_001' },
+            },
+            {
+              op: 'set_material',
+              name: 'Weathered_Timber',
+              color: '#854d0e',
+              roughness: 0.78,
+              metalness: 0.05,
+              role: 'wall',
+              targetName: 'FenceFort_AIM',
+            },
+          ],
+        };
+        const expanded = ui._previewValidatedPlan(plan, {
+          prompt: 'Set material test',
+          mode: 'add_to_zone',
+          targetZoneId: 'zone_0001',
+          source: 'mock',
+        });
+        assert(expanded && expanded.ok && expanded.stats.materialOpCount === 1, 'Expand set_material thất bại');
+        const summary = ui.applyAiPreview();
+        assert(summary && summary.createdMaterialIds.length === 1 && summary.assignedMaterialCount === 4, 'Apply set_material sai số Material/Object');
+        const matId = summary.createdMaterialIds[0];
+        assert(worldState.hasMaterial(matId), 'Thiếu Material mới trong Library');
+        assert(validateWorld(worldState.serializeWorld()).valid, 'WorldState lỗi sau set_material');
+
+        commandManager.undo();
+        assert(worldState.getMaterials().length === prevMats, '1-step Undo set_material chưa hoàn nguyên Material Library');
+        return `Created ${matId} -> assigned ${summary.assignedMaterialCount} modules + 1-Undo OK`;
+      }
+    );
+
+    // AIM-3: Batch Analyze button in Content Browser updates cards & Catalog modal shows Role/Confirmed
+    await runCase(
+      'AIM-3',
+      'Asset AI UI: Nút #btn-analyze-assets + Modal Asset Catalog hiển thị Role/Style/Materials',
+      () => {
+        ui.loadStarterAssetPack({ markCleanIfPristine: true });
+        ui.openBottomTab('assets');
+        const analyzeBtn = document.getElementById('btn-analyze-assets');
+        assert(analyzeBtn, 'Thiếu nút #btn-analyze-assets');
+        analyzeBtn.click();
+
+        const cardPath = document.querySelector('.asset-card[data-asset-id="asset_fence_001"] .asset-path')?.textContent || '';
+        assert(cardPath.includes('[fence]'), `Content Browser card phải hiện role [fence], nhận "${cardPath}"`);
+
+        ui.openAssetCatalogModal('asset_fence_001');
+        assert(document.getElementById('cat-role')?.value === 'fence', 'Modal Catalog thiếu Role selector');
+        assert(document.getElementById('cat-pivot') && document.getElementById('cat-facing'), 'Modal Catalog thiếu Pivot/Facing');
+        ui.closeModal();
+        return 'Analyze button + [role] badge + Catalog Modal UI OK';
+      }
+    );
+
+    // ==================== DOCKVIEW & FLOATING/POPOUT TESTS (DOCK-1, DOCK-2, POP-1) ====================
+
+    // DOCK-1: dockview-core hosts panels, persists tbeat_dockview_layout_v1, & resets cleanly
+    await runCase(
+      'DOCK-1',
+      'Dockview UI: Dock workbench hoạt động, lưu/khôi phục tbeat_dockview_layout_v1 & Reset Layout',
+      () => {
+        const dm = ui.dockManager;
+        assert(dm && dm.api, 'DockManager chưa được khởi tạo');
+        assert(
+          document.getElementById('app-shell')?.classList.contains('dockview-active'),
+          '#app-shell thiếu class dockview-active'
+        );
+        for (const pId of ['viewport', 'outliner', 'inspector', 'bottom']) {
+          assert(dm.api.getPanel(pId), `Dockview thiếu panel "${pId}"`);
+        }
+        dm.saveLayout();
+        const saved = localStorage.getItem('tbeat_dockview_layout_v1');
+        assert(saved && saved.includes('"viewport"'), 'Chưa lưu tbeat_dockview_layout_v1 vào localStorage');
+        assert(dm.restoreLayout(), 'restoreLayout() từJSON thất bại');
+
+        ui.layoutManager.resetLayout();
+        assert(!localStorage.getItem('tbeat_dockview_layout_v1'), 'Reset Layout chưa xóa layout cũ để về mặc định');
+        return 'Dockview API + JSON persistence + Reset Layout OK';
+      }
+    );
+
+    // DOCK-2: Float panel in-page, verify floating bounds, Dock back & Window menu items
+    await runCase(
+      'DOCK-2',
+      'Dockview Float/Dock: Tách Details thành Floating Window và gắn lại vào Grid (không mất WorldState)',
+      async () => {
+        const dm = ui.dockManager;
+        assert(dm, 'Thiếu DockManager');
+        const floated = dm.floatPanel('inspector', { x: 140, y: 110, width: 350, height: 420 });
+        await new Promise((r) => setTimeout(r, 30));
+        assert(floated && dm.getPanelPlacement('inspector') === 'floating', 'Không chuyển được Details sang chế độ floating');
+        const rect = document.getElementById('panel-inspector')?.getBoundingClientRect();
+        assert(rect && rect.width >= 300 && rect.height >= 200, 'Panel Details ở chế độ floating bị 0px');
+
+        const docked = dm.dockPanel('inspector');
+        await new Promise((r) => setTimeout(r, 30));
+        assert(docked && dm.getPanelPlacement('inspector') === 'grid', 'Không gắn lại được Details vào Dock grid');
+
+        ui.menuBar.openMenu('window');
+        const winText = document.querySelector('#ue-menubar .menu-item-wrap[data-menu="window"] .menu-dropdown')?.textContent || '';
+        assert(
+          winText.includes('Float Details Panel') &&
+            winText.includes('Popout Details Window') &&
+            winText.includes('Dock All Floating/Popout Panels'),
+          'Menu Window thiếu lệnh Float/Popout/Dock All'
+        );
+        ui.menuBar.closeAll();
+        return 'Floating group + Dock back + Window menu OK';
+      }
+    );
+
+    // POP-1: Popout panel safety (Viewport anchored non-popout, Details popout gracefully handled in headless/browser)
+    await runCase(
+      'POP-1',
+      'Dockview Popout: Hỗ trợ Popout panel công cụ & giữ Viewport WebGL an toàn',
+      async () => {
+        const dm = ui.dockManager;
+        const vpRes = await dm.popoutPanel('viewport');
+        assert(vpRes === false, 'Không được popout panel viewport giữ WebGL canvas');
+
+        const headerBtns = document.querySelectorAll('.dv-tbeat-action-btn[data-dock-action="popout"]');
+        assert(headerBtns.length >= 2, 'Thiếu nút Popout trên tiêu đề nhóm Dockview');
+
+        // Try popout inspector (opens window if allowed, or returns false cleanly under popup-block)
+        const origOpen = window.open;
+        let blockedChecked = false;
+        window.open = () => null;
+        try {
+          const poppedBlocked = await dm.popoutPanel('inspector');
+          assert(poppedBlocked === false && dm.getPanelPlacement('inspector') === 'grid', 'Popout bị chặn phải giữ nguyên panel ở Grid');
+          blockedChecked = true;
+        } finally {
+          window.open = origOpen;
+        }
+        assert(blockedChecked, 'Kiểm tra popout fallback thất bại');
+        ui.layoutManager.resetLayout();
+        return 'Viewport anchored + Popout action buttons + fallback safe OK';
+      }
+    );
+
     // GEM-11: Full Regression Check (all prior suites + GEM-1..GEM-10 passed)
     await runCase(
       'GEM-11',
@@ -4514,6 +5068,7 @@ export async function runPhase1SelfTests({
     if (ui.viewportUI?.gameView) ui.viewportUI.toggleGameView(false);
     if (ui.viewportUI?.statsVisible) ui.viewportUI.toggleStats(false);
     ui.layoutManager?.toggleMaximizeViewport(false);
+    ui.dockManager?.dockAllPanels?.();
     ui.layoutManager?.setMobileRightPane('outliner');
     ui.setRightPanelTab?.('inspector');
     deleteProjectSlot('main').catch(() => {});

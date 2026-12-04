@@ -364,6 +364,8 @@ export class ContentBrowserController {
           a.name.toLowerCase().includes(query) ||
           a.assetId.toLowerCase().includes(query) ||
           a.path.toLowerCase().includes(query) ||
+          String(a.role || '').toLowerCase().includes(query) ||
+          String(a.style || '').toLowerCase().includes(query) ||
           tagMatch;
         if (!match) return false;
       }
@@ -407,7 +409,9 @@ export class ContentBrowserController {
       card.className = 'asset-card';
       card.dataset.assetId = asset.assetId;
       card.draggable = true;
-      card.title = `${asset.name} (${asset.path})\nTags: ${(asset.tags || []).join(', ')}\nSize: [${(asset.size || []).join('×')}]\n(Double-click hoặc kéo vào Viewport để đặt)`;
+      const roleLabel = asset.role || 'prop';
+      const matCount = Array.isArray(asset.materials) ? asset.materials.length : 0;
+      card.title = `${asset.name} (${asset.path})\nRole: ${roleLabel} | Style: ${asset.style || 'standard'} | Pivot: ${asset.pivot || 'bottom_center'} | Facing: ${asset.facing || '+Z'}\nTags: ${(asset.tags || []).join(', ')}\nSize: [${(asset.size || []).join('×')}] • Materials: ${matCount}\n(Double-click hoặc kéo vào Viewport để đặt)`;
       if (asset.assetId === ui.selectedAssetId) {
         card.classList.add('selected');
       }
@@ -491,7 +495,8 @@ export class ContentBrowserController {
         Array.isArray(asset.tags) && asset.tags.length > 0
           ? asset.tags.slice(0, 2).join(', ')
           : asset.path;
-      pathEl.textContent = `${asset.assetId} • ${tagSummary}`;
+      const confirmMark = asset.confirmed ? ' ✓' : '';
+      pathEl.textContent = `[${asset.role || 'prop'}${confirmMark}] ${tagSummary}`;
       info.append(nameEl, pathEl);
 
       card.addEventListener('click', () => {

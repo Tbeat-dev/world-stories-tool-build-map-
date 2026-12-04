@@ -14,6 +14,8 @@ export const SUPPORTED_OPS = new Set([
   'line',
   'grid',
   'ring',
+  'modular_building',
+  'set_material',
   'add_light',
   'add_spawn',
   'add_trigger',
@@ -80,35 +82,38 @@ export function hasSuspiciousCodeContent(value) {
   return visit(value);
 }
 
+function normalizeRegion(region) {
+  if (!region || typeof region !== 'object') return null;
+  const rawType = String(region.type || '').trim().toLowerCase();
+  let normType = rawType;
+  if (['box', 'square', 'rectangle', 'aabb'].includes(rawType)) normType = 'rect';
+  else if (['sphere', 'disk', 'disc', 'round'].includes(rawType)) normType = 'circle';
+
+  let center = region.center;
+  if (Array.isArray(center) && center.length === 3 && center.every(isFiniteNum)) {
+    center = [center[0], center[2]];
+  }
+  if (!isFiniteVec2(center)) return null;
+
+  if (normType === 'rect') {
+    let size = region.size;
+    if (isFiniteNum(size) && size > 0) size = [size, size];
+    if (!isFiniteVec2(size) || size[0] <= 0 || size[1] <= 0) return null;
+    return { type: 'rect', center: [...center], size: [...size] };
+  }
+  if (normType === 'circle') {
+    const r = Number(region.radius);
+    if (!Number.isFinite(r) || r <= 0) return null;
+    return { type: 'circle', center: [...center], radius: r };
+  }
+  return null;
+}
+
 function validateRegion(region, label, errors) {
-  if (!region || typeof region !== 'object') {
-    errors.push(`${label}: thiếu thông tin region.`);
-    return false;
-  }
-  if (region.type === 'rect') {
-    if (!isFiniteVec2(region.center)) {
-      errors.push(`${label}: region.center phải gồm 2 số hữu hạn.`);
-      return false;
-    }
-    if (!isFiniteVec2(region.size) || region.size[0] <= 0 || region.size[1] <= 0) {
-      errors.push(`${label}: region.size phải gồm 2 số > 0.`);
-      return false;
-    }
-    return true;
-  }
-  if (region.type === 'circle') {
-    if (!isFiniteVec2(region.center)) {
-      errors.push(`${label}: region.center phải gồm 2 số hữu hạn.`);
-      return false;
-    }
-    if (!isFiniteNum(region.radius) || region.radius <= 0) {
-      errors.push(`${label}: region.radius phải là số > 0.`);
-      return false;
-    }
-    return true;
-  }
-  errors.push(`${label}: region.type phải là "rect" hoặc "circle".`);
-  return false;
+  const norm = normalizeRegion(region);
+  if (norm) return norm;
+  errors.push(`${label}: region phải là "rect" (center + size) hoặc "circle" (center + radius).`);
+  return null;
 }
 
 export function validateBuildPlan(
@@ -218,34 +223,38 @@ export function validateBuildPlan(
         }
       }
 
+      const opErrors = [];
       if (op.op === 'place') {
         if (!isFiniteVec3(op.position)) {
-          errors.push(`${label} (place): position phải gồm 3 số hữu hạn.`);
-          continue;
+          opErrors.push(`${label} (place): position phải gồm 3 số hữu hạn.`);
         }
-        if (op.rotation !== undefined && !isFiniteVec3(op.rotation)) {
-          errors.push(`${label} (place): rotation phải gồm 3 số hữu hạn.`);
-          continue;
+        const rotation = isFiniteNum(op.rotation) ? [0, op.rotation, 0] : op.rotation;
+        if (rotation !== undefined && !isFiniteVec3(rotation)) {
+          opErrors.push(`${label} (place): rotation phải gồm 3 số hữu hạn.`);
         }
-        if (op.scale !== undefined) {
-          if (!isFiniteVec3(op.scale) || op.scale.some((s) => s <= 0)) {
-            errors.push(`${label} (place): scale phải gồm 3 số > 0.`);
-            continue;
-          }
+        const scale = isFiniteNum(op.scale) && op.scale > 0 ? [op.scale, op.scale, op.scale] : op.scale;
+        if (scale !== undefined && (!isFiniteVec3(scale) || scale.some((s) => s <= 0))) {
+          opErrors.push(`${label} (place): scale phải gồm 3 số > 0.`);
+        }
+        if (opErrors.length > 0) {
+          skippedOps.push({ index: i, op: op.op, reason: opErrors.join(' ') });
+          warnings.push(...opErrors);
+          continue;
         }
         validOps.push({
           ...op,
+          rotation,
+          scale,
           name: op.name ? sanitizeObjectName(op.name) : undefined,
         });
       } else if (op.op === 'scatter') {
-        if (!validateRegion(op.region, `${label} (scatter)`, errors)) continue;
-        if (!Number.isInteger(op.count) || op.count <= 0) {
-          errors.push(`${label} (scatter): count phải là số nguyên > 0.`);
-          continue;
+        const normRegion = validateRegion(op.region, `${label} (scatter)`, opErrors);
+        const count = Number.isInteger(op.count) ? op.count : Number.isFinite(op.count) ? Math.round(op.count) : 0;
+        if (count <= 0) {
+          opErrors.push(`${label} (scatter): count phải là số nguyên > 0.`);
         }
         if (op.minSpacing !== undefined && (!isFiniteNum(op.minSpacing) || op.minSpacing < 0)) {
-          errors.push(`${label} (scatter): minSpacing phải >= 0.`);
-          continue;
+          opErrors.push(`${label} (scatter): minSpacing phải >= 0.`);
         }
         if (op.scaleRange !== undefined) {
           if (
@@ -254,85 +263,200 @@ export function validateBuildPlan(
             op.scaleRange[1] <= 0 ||
             op.scaleRange[0] > op.scaleRange[1]
           ) {
-            errors.push(`${label} (scatter): scaleRange phải là [min, max] với min > 0 và min <= max.`);
-            continue;
+            opErrors.push(`${label} (scatter): scaleRange phải là [min, max] với min > 0 và min <= max.`);
           }
         }
-        if (Array.isArray(op.avoid)) {
-          let avoidOk = true;
-          for (let aIdx = 0; aIdx < op.avoid.length; aIdx += 1) {
-            if (!validateRegion(op.avoid[aIdx], `${label} avoid[${aIdx}]`, errors)) {
-              avoidOk = false;
-            }
-          }
-          if (!avoidOk) continue;
+        if (opErrors.length > 0 || !normRegion) {
+          skippedOps.push({ index: i, op: op.op, reason: opErrors.join(' ') });
+          warnings.push(...opErrors);
+          continue;
         }
-        validOps.push(op);
+        // Tolerant avoid handling: normalize aliases & drop malformed avoid entries with warning instead of failing Plan
+        const rawAvoidList = Array.isArray(op.avoid)
+          ? op.avoid
+          : op.avoid && typeof op.avoid === 'object'
+          ? [op.avoid]
+          : [];
+        const cleanAvoid = [];
+        for (let aIdx = 0; aIdx < rawAvoidList.length; aIdx += 1) {
+          const normAv = normalizeRegion(rawAvoidList[aIdx]);
+          if (normAv) {
+            cleanAvoid.push(normAv);
+          } else {
+            warnings.push(`${label} avoid[${aIdx}]: region.type không hợp lệ nên đã bỏ qua vùng tránh này.`);
+          }
+        }
+        validOps.push({
+          ...op,
+          count,
+          region: normRegion,
+          avoid: cleanAvoid,
+        });
       } else if (op.op === 'line') {
         if (!isFiniteVec3(op.from) || !isFiniteVec3(op.to)) {
-          errors.push(`${label} (line): from và to phải gồm 3 số hữu hạn.`);
-          continue;
+          opErrors.push(`${label} (line): from và to phải gồm 3 số hữu hạn.`);
         }
         if (!isFiniteNum(op.spacing) || op.spacing <= 0) {
-          errors.push(`${label} (line): spacing phải là số > 0.`);
-          continue;
+          opErrors.push(`${label} (line): spacing phải là số > 0.`);
         }
         if (op.scale !== undefined && (!isFiniteVec3(op.scale) || op.scale.some((s) => s <= 0))) {
-          errors.push(`${label} (line): scale phải > 0.`);
+          opErrors.push(`${label} (line): scale phải > 0.`);
+        }
+        if (opErrors.length > 0) {
+          skippedOps.push({ index: i, op: op.op, reason: opErrors.join(' ') });
+          warnings.push(...opErrors);
           continue;
         }
         validOps.push(op);
       } else if (op.op === 'grid') {
         const origin = op.origin || op.center;
         if (!isFiniteVec3(origin)) {
-          errors.push(`${label} (grid): origin/center phải gồm 3 số hữu hạn.`);
-          continue;
+          opErrors.push(`${label} (grid): origin/center phải gồm 3 số hữu hạn.`);
         }
         if (!Number.isInteger(op.rows) || op.rows <= 0 || !Number.isInteger(op.cols) || op.cols <= 0) {
-          errors.push(`${label} (grid): rows và cols phải là số nguyên > 0.`);
-          continue;
+          opErrors.push(`${label} (grid): rows và cols phải là số nguyên > 0.`);
         }
         if (!isFiniteVec2(op.spacing) || op.spacing[0] <= 0 || op.spacing[1] <= 0) {
-          errors.push(`${label} (grid): spacing phải gồm 2 số > 0.`);
+          opErrors.push(`${label} (grid): spacing phải gồm 2 số > 0.`);
+        }
+        if (opErrors.length > 0) {
+          skippedOps.push({ index: i, op: op.op, reason: opErrors.join(' ') });
+          warnings.push(...opErrors);
           continue;
         }
         validOps.push(op);
       } else if (op.op === 'ring') {
         if (!isFiniteVec3(op.center)) {
-          errors.push(`${label} (ring): center phải gồm 3 số hữu hạn.`);
-          continue;
+          opErrors.push(`${label} (ring): center phải gồm 3 số hữu hạn.`);
         }
         if (!isFiniteNum(op.radius) || op.radius <= 0) {
-          errors.push(`${label} (ring): radius phải > 0.`);
-          continue;
+          opErrors.push(`${label} (ring): radius phải > 0.`);
         }
         if (!Number.isInteger(op.count) || op.count <= 0) {
-          errors.push(`${label} (ring): count phải là số nguyên > 0.`);
+          opErrors.push(`${label} (ring): count phải là số nguyên > 0.`);
+        }
+        if (opErrors.length > 0) {
+          skippedOps.push({ index: i, op: op.op, reason: opErrors.join(' ') });
+          warnings.push(...opErrors);
           continue;
         }
         validOps.push(op);
+      } else if (op.op === 'modular_building') {
+        const rawParts = op.parts && typeof op.parts === 'object' ? op.parts : {};
+        const validParts = {};
+        for (const roleKey of ['wall', 'corner', 'door', 'window', 'floor', 'roof']) {
+          const aid = rawParts[roleKey];
+          if (typeof aid === 'string' && aid.trim()) {
+            if (assetMap.has(aid)) {
+              validParts[roleKey] = aid;
+            } else {
+              unknownAssetIds.push(aid);
+              warnings.push(`${label} (modular_building): parts.${roleKey} "${aid}" không có trong Asset Library nên đã bỏ qua.`);
+            }
+          }
+        }
+        if (Object.keys(validParts).length === 0 && typeof op.assetId === 'string' && assetMap.has(op.assetId)) {
+          validParts.wall = op.assetId;
+        }
+        if (Object.keys(validParts).length === 0) {
+          skippedOps.push({ index: i, op: op.op, reason: 'Không có part assetId hợp lệ cho modular_building' });
+          warnings.push(`${label} (modular_building): thiếu assetId hợp lệ trong parts.`);
+          continue;
+        }
+        if (op.origin !== undefined && !isFiniteVec3(op.origin)) {
+          opErrors.push(`${label} (modular_building): origin phải gồm 3 số hữu hạn.`);
+        }
+        if (op.moduleSize !== undefined && (!isFiniteVec3(op.moduleSize) || op.moduleSize.some((n) => n <= 0))) {
+          opErrors.push(`${label} (modular_building): moduleSize phải gồm 3 số > 0.`);
+        }
+        if (opErrors.length > 0) {
+          skippedOps.push({ index: i, op: op.op, reason: opErrors.join(' ') });
+          warnings.push(...opErrors);
+          continue;
+        }
+        const cols = Math.max(1, Math.min(12, Math.round(Number(op.cols) || 2)));
+        const depthCols = Math.max(1, Math.min(12, Math.round(Number(op.depthCols) || 2)));
+        const floors = Math.max(1, Math.min(6, Math.round(Number(op.floors) || 1)));
+        const rotationY = isFiniteNum(op.rotationY) ? op.rotationY : 0;
+        validOps.push({
+          ...op,
+          name: sanitizeObjectName(op.name || 'AI_Building', 'AI_Building'),
+          tag: op.tag ? sanitizeObjectName(op.tag, 'Modular') : 'Modular',
+          cols,
+          depthCols,
+          floors,
+          rotationY,
+          parts: validParts,
+        });
+      } else if (op.op === 'set_material') {
+        const hasValidId =
+          typeof op.materialId === 'string' &&
+          op.materialId.trim() &&
+          (!worldState || worldState.hasMaterial(op.materialId.trim()));
+        const hasColor = typeof op.color === 'string' && /^#[0-9a-fA-F]{6}$/.test(op.color.trim());
+        if (op.materialId && !hasValidId && !hasColor) {
+          opErrors.push(`${label} (set_material): materialId "${op.materialId}" không tồn tại và thiếu màu color #RRGGBB.`);
+        }
+        if (op.roughness !== undefined && (!isFiniteNum(op.roughness) || op.roughness < 0 || op.roughness > 1)) {
+          opErrors.push(`${label} (set_material): roughness phải nằm trong [0, 1].`);
+        }
+        if (op.metalness !== undefined && (!isFiniteNum(op.metalness) || op.metalness < 0 || op.metalness > 1)) {
+          opErrors.push(`${label} (set_material): metalness phải nằm trong [0, 1].`);
+        }
+        if (op.assetId !== undefined && typeof op.assetId === 'string' && op.assetId.trim() && !assetMap.has(op.assetId)) {
+          unknownAssetIds.push(op.assetId);
+          warnings.push(`${label} (set_material): assetId "${op.assetId}" không có trong Asset Library nên đã bỏ qua.`);
+          continue;
+        }
+        if (opErrors.length > 0) {
+          skippedOps.push({ index: i, op: op.op, reason: opErrors.join(' ') });
+          warnings.push(...opErrors);
+          continue;
+        }
+        validOps.push({
+          op: 'set_material',
+          materialId: hasValidId ? op.materialId.trim() : null,
+          name: sanitizeObjectName(op.name || 'AI_Material', 'AI_Material'),
+          color: hasColor ? op.color.trim().toLowerCase() : '#94a3b8',
+          roughness: op.roughness !== undefined ? Number(op.roughness) : 0.65,
+          metalness: op.metalness !== undefined ? Number(op.metalness) : 0.08,
+          assetId: typeof op.assetId === 'string' && op.assetId.trim() ? op.assetId.trim() : null,
+          role: typeof op.role === 'string' && op.role.trim() ? sanitizeObjectName(op.role.trim().toLowerCase(), '') : null,
+          targetName:
+            typeof (op.targetName || op.targetBuilding) === 'string' && (op.targetName || op.targetBuilding).trim()
+              ? sanitizeObjectName(op.targetName || op.targetBuilding, '')
+              : null,
+          targets: Array.isArray(op.targets)
+            ? op.targets.map((t) => sanitizeObjectName(t, '')).filter(Boolean)
+            : [],
+        });
       } else if (op.op === 'add_light') {
         const kind = op.kind || 'directional';
         if (!['directional', 'point', 'ambient'].includes(kind)) {
-          errors.push(`${label} (add_light): kind "${kind}" không hợp lệ.`);
-          continue;
+          opErrors.push(`${label} (add_light): kind "${kind}" không hợp lệ.`);
         }
         if (op.intensity !== undefined && (!isFiniteNum(op.intensity) || op.intensity < 0)) {
-          errors.push(`${label} (add_light): intensity phải >= 0.`);
-          continue;
+          opErrors.push(`${label} (add_light): intensity phải >= 0.`);
         }
         if (op.position !== undefined && !isFiniteVec3(op.position)) {
-          errors.push(`${label} (add_light): position phải gồm 3 số hữu hạn.`);
+          opErrors.push(`${label} (add_light): position phải gồm 3 số hữu hạn.`);
+        }
+        if (opErrors.length > 0) {
+          skippedOps.push({ index: i, op: op.op, reason: opErrors.join(' ') });
+          warnings.push(...opErrors);
           continue;
         }
         validOps.push(op);
       } else if (op.op === 'add_spawn') {
         if (!isFiniteVec3(op.position)) {
-          errors.push(`${label} (add_spawn): position phải gồm 3 số hữu hạn.`);
-          continue;
+          opErrors.push(`${label} (add_spawn): position phải gồm 3 số hữu hạn.`);
         }
         if (op.rotation !== undefined && !isFiniteVec3(op.rotation)) {
-          errors.push(`${label} (add_spawn): rotation phải gồm 3 số hữu hạn.`);
+          opErrors.push(`${label} (add_spawn): rotation phải gồm 3 số hữu hạn.`);
+        }
+        if (opErrors.length > 0) {
+          skippedOps.push({ index: i, op: op.op, reason: opErrors.join(' ') });
+          warnings.push(...opErrors);
           continue;
         }
         validOps.push(op);
@@ -345,7 +469,11 @@ export function validateBuildPlan(
           op.bounds.min[1] >= op.bounds.max[1] ||
           op.bounds.min[2] >= op.bounds.max[2]
         ) {
-          errors.push(`${label} (add_trigger): bounds không hợp lệ.`);
+          opErrors.push(`${label} (add_trigger): bounds không hợp lệ.`);
+        }
+        if (opErrors.length > 0) {
+          skippedOps.push({ index: i, op: op.op, reason: opErrors.join(' ') });
+          warnings.push(...opErrors);
           continue;
         }
         validOps.push(op);

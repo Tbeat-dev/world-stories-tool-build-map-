@@ -52,11 +52,18 @@ import {
   runWorldTransaction,
 } from './commands.js';
 import {
+  ASSET_ROLES,
+  FACING_DIRECTIONS,
+  PIVOT_TYPES,
   PLACEMENT_TYPES,
   STARTER_PACK_ASSETS,
   computeAssetCatalogFromBox,
   normalizeAssetCatalog,
 } from './ai/catalog.js';
+import {
+  analyzeAssetMetadata,
+  extractMaterialsAndInfoFromThreeObject,
+} from './ai/assetAnalyzer.js';
 import {
   AIWorldBuilderClient,
   buildMockPlan,
@@ -122,6 +129,7 @@ export class EditorUI {
     this.assetViewMode = 'grid'; // 'grid' | 'list'
     this.inspectorTab = 'all'; // 'all' | 'transform' | 'material'
     this.rightPanelTab = 'inspector'; // 'inspector' | 'ai-builder'
+    this.aiPanelOpen = false;
     this.transformLocked = false;
     this.clipboard = null;
     this._lastClickedHierarchyId = null;
@@ -176,6 +184,7 @@ export class EditorUI {
     this._cacheElements();
     this._decorateIcons();
     this.layoutManager.init();
+    this.dockManager = this.layoutManager.dockManager;
     this.menuBar.init();
     this.outliner.init();
     this.details.init();
@@ -333,6 +342,7 @@ export class EditorUI {
       inputImportGlb: document.getElementById('input-import-glb'),
       btnImportFolder: document.getElementById('btn-import-folder'),
       inputImportFolder: document.getElementById('input-import-folder'),
+      btnAnalyzeAssets: document.getElementById('btn-analyze-assets'),
       assetSearch: document.getElementById('asset-search'),
       assetTypeFilter: document.getElementById('asset-type-filter'),
       assetSortSelect: document.getElementById('asset-sort-select'),
@@ -343,6 +353,9 @@ export class EditorUI {
       catCountModels: document.getElementById('cat-count-models'),
       assetList: document.getElementById('asset-list'),
 
+      panelAiBuilder: document.getElementById('panel-ai-builder'),
+      splitterAi: document.getElementById('splitter-ai'),
+      btnCloseAiBuilder: document.getElementById('btn-close-ai-builder'),
       rightPanelTitle: document.getElementById('right-panel-title'),
       btnTabInspector: document.getElementById('btn-tab-inspector'),
       btnTabAiBuilder: document.getElementById('btn-tab-ai-builder'),
@@ -781,7 +794,11 @@ export class EditorUI {
     });
 
     this.el.btnOpenAiBuilder?.addEventListener('click', () => {
-      this.setRightPanelTab('ai-builder');
+      this.setAiPanelOpen(!this.aiPanelOpen);
+    });
+
+    this.el.btnCloseAiBuilder?.addEventListener('click', () => {
+      this.setAiPanelOpen(false);
     });
 
     this.el.createEntitySelect?.addEventListener('change', () => {
@@ -1177,44 +1194,70 @@ export class EditorUI {
       }
     });
 
+    this.el.btnAnalyzeAssets?.addEventListener('click', () => {
+      const res = this.analyzeAllAssets();
+      this.showToast(`Đã phân tích Role/Style/Materials cho ${res.analyzedCount} Asset.`);
+    });
+
     this.aiSettings?.init();
     this.renderAiZoneOptions();
     this.renderAiPreviewCard();
     this.renderAiHistory();
   }
 
-  setRightPanelTab(tabName) {
-    this.rightPanelTab = tabName === 'ai-builder' ? 'ai-builder' : 'inspector';
+  setAiPanelOpen(open) {
+    const next = Boolean(open);
+    this.aiPanelOpen = next;
+    this.rightPanelTab = next ? 'ai-builder' : 'inspector';
 
-    if (window.innerWidth <= 1099) {
-      this.layoutManager?.setMobileRightPane('details');
-    } else if (
-      this.el.workspace?.classList.contains('right-collapsed') ||
-      this.el.panelInspector?.classList.contains('collapsed')
-    ) {
-      this.el.panelInspector?.classList.remove('collapsed');
-      this.el.workspace?.classList.remove('right-collapsed');
-      if (this.el.btnCollapseInspector) this.el.btnCollapseInspector.textContent = '»';
-      setTimeout(() => this.viewport.resize(), 20);
+    this.dockManager?.setAiPanelOpen(next);
+    if (this.el.panelAiBuilder) {
+      this.el.panelAiBuilder.hidden = !next;
     }
-
-    const isAi = this.rightPanelTab === 'ai-builder';
-    this.el.btnTabInspector?.classList.toggle('active', !isAi);
-    this.el.btnTabAiBuilder?.classList.toggle('active', isAi);
-    this.el.rightPaneInspector?.classList.toggle('active', !isAi);
-    this.el.rightPaneAi?.classList.toggle('active', isAi);
+    if (this.el.splitterAi) {
+      this.el.splitterAi.hidden = !next;
+    }
+    this.el.workspace?.classList.toggle('ai-open', next);
+    this.el.btnOpenAiBuilder?.classList.toggle('active-toggle', next);
+    this.el.rightPaneInspector?.classList.add('active');
+    this.el.rightPaneAi?.classList.toggle('active', next);
 
     if (this.el.rightPanelTitle) {
-      this.el.rightPanelTitle.textContent = isAi ? STRINGS.panels.aiBuilder : 'Details';
+      this.el.rightPanelTitle.textContent = 'Details';
     }
 
-    if (isAi) {
+    if (next) {
       this.renderAiZoneOptions();
       this.renderAiPreviewCard();
       this.renderAiHistory();
-    } else {
-      this.renderInspector();
     }
+    setTimeout(() => this.viewport.resize(), 20);
+    return next;
+  }
+
+  setRightPanelTab(tabName) {
+    if (tabName === 'ai-builder') {
+      this.setAiPanelOpen(true);
+      return;
+    }
+
+    if (window.innerWidth <= 1099) {
+      this.layoutManager?.setMobileRightPane('details');
+    } else {
+      this.dockManager?.ensurePanelOpen('inspector');
+      if (
+        this.el.workspace?.classList.contains('right-collapsed') ||
+        this.el.panelInspector?.classList.contains('collapsed')
+      ) {
+        this.el.panelInspector?.classList.remove('collapsed');
+        this.el.workspace?.classList.remove('right-collapsed');
+        if (this.el.btnCollapseInspector) this.el.btnCollapseInspector.textContent = '»';
+        setTimeout(() => this.viewport.resize(), 20);
+      }
+    }
+
+    this.setAiPanelOpen(false);
+    this.renderInspector();
   }
 
   selectWorldEntity(kind, id) {
@@ -1342,7 +1385,8 @@ export class EditorUI {
   }
 
   async _runPlanWithOneShotRepair(reqCtx, { mode, targetZoneId, prompt, source }) {
-    let usedRepair = false;
+    const maxRepairs = 2;
+    let repairAttempts = 0;
     let planResult;
 
     try {
@@ -1353,8 +1397,8 @@ export class EditorUI {
         typeof this.aiClient?.repairPlan === 'function';
       if (!canRepairRaw) throw err;
 
-      usedRepair = true;
-      this.logConsole('warning', 'AI Builder: JSON lỗi hoặc bị cắt — chạy Repair Loop (1/1)...');
+      repairAttempts += 1;
+      this.logConsole('warning', `AI Builder: JSON lỗi hoặc bị cắt — chạy Repair Loop (${repairAttempts}/${maxRepairs})...`);
       planResult = await this.aiClient.repairPlan(
         {
           ...reqCtx,
@@ -1365,35 +1409,45 @@ export class EditorUI {
       );
     }
 
-    const planSource = planResult?.isMock ? 'mock' : source;
+    let planSource = planResult?.isMock ? 'mock' : source;
     let expanded = this._previewValidatedPlan(planResult.plan, {
       prompt,
       mode,
       targetZoneId,
       source: planSource,
-      showErrorModal: !(!usedRepair && typeof this.aiClient?.repairPlan === 'function'),
+      showErrorModal: repairAttempts >= maxRepairs || typeof this.aiClient?.repairPlan !== 'function',
     });
 
-    if (!expanded.ok && !usedRepair && typeof this.aiClient?.repairPlan === 'function') {
-      usedRepair = true;
+    while (!expanded.ok && repairAttempts < maxRepairs && typeof this.aiClient?.repairPlan === 'function') {
+      repairAttempts += 1;
       this.logConsole(
         'warning',
-        `AI Builder: Build Plan chưa đạt kiểm tra (${expanded.errors.join('; ')}) — chạy Repair Loop (1/1)...`
+        `AI Builder: Build Plan chưa đạt kiểm tra (${expanded.errors.join('; ')}) — chạy Repair Loop (${repairAttempts}/${maxRepairs})...`
       );
       const repaired = await this.aiClient.repairPlan(
         {
           ...reqCtx,
           invalidPlan: planResult.plan,
+          warnings: expanded.warnings || [],
         },
         expanded.errors
       );
+      planResult = repaired;
+      planSource = repaired?.isMock ? 'mock' : planSource;
       expanded = this._previewValidatedPlan(repaired.plan, {
         prompt,
         mode,
         targetZoneId,
-        source: repaired?.isMock ? 'mock' : planSource,
-        showErrorModal: true,
+        source: planSource,
+        showErrorModal: repairAttempts >= maxRepairs,
       });
+    }
+
+    if (expanded.ok && Array.isArray(expanded.warnings) && expanded.warnings.length > 0) {
+      this.logConsole(
+        'warning',
+        `AI Builder (${expanded.warnings.length} cảnh báo): ${expanded.warnings.join(' | ')}`
+      );
     }
 
     return expanded;
@@ -1783,8 +1837,10 @@ export class EditorUI {
 
     const statsEl = document.createElement('div');
     statsEl.className = 'ai-plan-stats';
+    const bldgSuffix = expanded.stats.buildingCount > 0 ? ` • Buildings: ${expanded.stats.buildingCount}` : '';
+    const matSuffix = expanded.stats.materialOpCount > 0 ? ` • Materials: ${expanded.stats.materialOpCount}` : '';
     statsEl.textContent =
-      `Ops: ${expanded.stats.opCount} • Objects: ${expanded.stats.objectCount}` +
+      `Ops: ${expanded.stats.opCount} • Objects: ${expanded.stats.objectCount}${bldgSuffix}${matSuffix}` +
       ` • Lights: ${expanded.stats.lightCount} • Spawns: ${expanded.stats.spawnCount}` +
       ` • Seed: ${expanded.seed}`;
 
@@ -1923,6 +1979,37 @@ export class EditorUI {
     }
   }
 
+  analyzeAssetCatalog(assetId, { visionAnalysis = null } = {}) {
+    const raw = this.worldState.getAsset(assetId);
+    if (!raw) return null;
+    const asset = normalizeAssetCatalog(raw);
+    const cached = this.viewport?.assetTemplateCache?.get(assetId);
+    const extra = cached?.template
+      ? extractMaterialsAndInfoFromThreeObject(cached.template)
+      : { meshNames: [], materialInfos: [], minY: 0 };
+    const patch = analyzeAssetMetadata(asset, { ...extra, visionAnalysis });
+    this.commandManager.execute(
+      new UpdateAssetCatalogCommand({
+        assetId,
+        patch,
+      })
+    );
+    return this.worldState.getAsset(assetId);
+  }
+
+  analyzeAllAssets() {
+    const assets = this.worldState.getAssets();
+    let analyzedCount = 0;
+    runWorldTransaction(this.worldState, () => {
+      for (const a of assets) {
+        this.analyzeAssetCatalog(a.assetId);
+        analyzedCount += 1;
+      }
+    });
+    this.renderAssets();
+    return { analyzedCount };
+  }
+
   openAssetCatalogModal(assetId) {
     const asset = normalizeAssetCatalog(this.worldState.getAsset(assetId));
     if (!asset || !asset.assetId) return;
@@ -1930,6 +2017,24 @@ export class EditorUI {
     const placementOpts = PLACEMENT_TYPES.map(
       (p) => `<option value="${p}"${asset.placement === p ? ' selected' : ''}>${p}</option>`
     ).join('');
+    const roleOpts = ASSET_ROLES.map(
+      (r) => `<option value="${r}"${asset.role === r ? ' selected' : ''}>${r}</option>`
+    ).join('');
+    const pivotOpts = PIVOT_TYPES.map(
+      (p) => `<option value="${p}"${asset.pivot === p ? ' selected' : ''}>${p}</option>`
+    ).join('');
+    const facingOpts = FACING_DIRECTIONS.map(
+      (f) => `<option value="${f}"${asset.facing === f ? ' selected' : ''}>${f}</option>`
+    ).join('');
+    const matsHtml =
+      Array.isArray(asset.materials) && asset.materials.length > 0
+        ? asset.materials
+            .map(
+              (m) =>
+                `<span class="badge" style="margin-right:4px;margin-bottom:4px;">${this._escape(m.name)} (${this._escape(m.color)}, R:${m.roughness}, M:${m.metalness})</span>`
+            )
+            .join('')
+        : '<span style="color:var(--text-faint);font-size:11px;">Chưa quét vật liệu (bấm Phân tích tự động).</span>';
 
     this.openModal({
       title: `Asset Catalog: ${asset.name} (${asset.assetId})`,
@@ -1938,11 +2043,35 @@ export class EditorUI {
           <label class="field-label">Bounding Box Size [W, H, D] (tự đo từ GLB)</label>
           <div class="readonly-value">[${asset.size.join(', ')}]</div>
         </div>
+        <div class="form-grid-2 field-row">
+          <div>
+            <label class="field-label">Role (Vai trò AI)</label>
+            <select id="cat-role">${roleOpts}</select>
+          </div>
+          <div>
+            <label class="field-label">Style (Phong cách)</label>
+            <input id="cat-style" type="text" value="${this._escape(asset.style || 'standard')}" />
+          </div>
+        </div>
+        <div class="form-grid-3 field-row">
+          <div>
+            <label class="field-label">Pivot</label>
+            <select id="cat-pivot">${pivotOpts}</select>
+          </div>
+          <div>
+            <label class="field-label">Facing</label>
+            <select id="cat-facing">${facingOpts}</select>
+          </div>
+          <div>
+            <label class="field-label">Placement</label>
+            <select id="cat-placement">${placementOpts}</select>
+          </div>
+        </div>
         <div class="field-row">
           <label class="field-label">Tags (phân tách bằng dấu phẩy)</label>
           <input id="cat-tags" type="text" value="${this._escape((asset.tags || []).join(', '))}" />
         </div>
-        <div class="form-grid-3 field-row">
+        <div class="form-grid-2 field-row">
           <div>
             <label class="field-label">Footprint Radius</label>
             <input id="cat-radius" type="number" min="0.1" step="0.1" value="${asset.footprintRadius}" />
@@ -1951,26 +2080,75 @@ export class EditorUI {
             <label class="field-label">Default Scale</label>
             <input id="cat-scale" type="number" min="0.05" step="0.05" value="${asset.defaultScale}" />
           </div>
-          <div>
-            <label class="field-label">Placement</label>
-            <select id="cat-placement">${placementOpts}</select>
-          </div>
+        </div>
+        <div class="field-row">
+          <label class="field-label">Materials trong Asset</label>
+          <div id="cat-materials-list">${matsHtml}</div>
+        </div>
+        <div class="field-row">
+          <label style="display:flex;align-items:center;gap:6px;cursor:pointer;font-size:12px;">
+            <input id="cat-confirmed" type="checkbox"${asset.confirmed ? ' checked' : ''} style="width:auto;" />
+            <span>Đã xác nhận thủ công (AI ưu tiên giữ Role/Style này)</span>
+          </label>
         </div>
       `,
       actions: [
+        {
+          label: 'Phân tích tự động',
+          onClick: () => {
+            const updated = this.analyzeAssetCatalog(assetId);
+            if (updated) {
+              const roleEl = document.getElementById('cat-role');
+              const styleEl = document.getElementById('cat-style');
+              const pivotEl = document.getElementById('cat-pivot');
+              const facingEl = document.getElementById('cat-facing');
+              const tagsEl = document.getElementById('cat-tags');
+              const matsEl = document.getElementById('cat-materials-list');
+              if (roleEl) roleEl.value = updated.role || 'prop';
+              if (styleEl) styleEl.value = updated.style || 'standard';
+              if (pivotEl) pivotEl.value = updated.pivot || 'bottom_center';
+              if (facingEl) facingEl.value = updated.facing || '+Z';
+              if (tagsEl) tagsEl.value = (updated.tags || []).join(', ');
+              if (matsEl && Array.isArray(updated.materials)) {
+                matsEl.innerHTML = updated.materials
+                  .map(
+                    (m) =>
+                      `<span class="badge" style="margin-right:4px;margin-bottom:4px;">${this._escape(m.name)} (${this._escape(m.color)}, R:${m.roughness}, M:${m.metalness})</span>`
+                  )
+                  .join('');
+              }
+              this.showToast(`Đã phân tích "${updated.name}": role=${updated.role}, style=${updated.style}.`);
+            }
+          },
+        },
         {
           label: 'Lưu Catalog',
           className: 'primary',
           onClick: () => {
             try {
+              const role = document.getElementById('cat-role')?.value || 'prop';
+              const style = document.getElementById('cat-style')?.value || 'standard';
+              const pivot = document.getElementById('cat-pivot')?.value || 'bottom_center';
+              const facing = document.getElementById('cat-facing')?.value || '+Z';
               const tags = document.getElementById('cat-tags')?.value || '';
               const footprintRadius = Number(document.getElementById('cat-radius')?.value);
               const defaultScale = Number(document.getElementById('cat-scale')?.value);
               const placement = document.getElementById('cat-placement')?.value || 'ground';
+              const confirmed = Boolean(document.getElementById('cat-confirmed')?.checked);
               this.commandManager.execute(
                 new UpdateAssetCatalogCommand({
                   assetId,
-                  patch: { tags, footprintRadius, defaultScale, placement },
+                  patch: {
+                    role,
+                    style,
+                    pivot,
+                    facing,
+                    tags,
+                    footprintRadius,
+                    defaultScale,
+                    placement,
+                    confirmed,
+                  },
                 })
               );
               this.closeModal();
@@ -2226,6 +2404,7 @@ export class EditorUI {
   }
 
   openBottomTab(tabName) {
+    this.dockManager?.ensurePanelOpen('bottom');
     this.layoutManager?.setBottomCollapsed(false);
     document.querySelectorAll('.bottom-tab-btn').forEach((b) => {
       b.classList.toggle('active', b.dataset.bottomTab === tabName);
@@ -2325,6 +2504,19 @@ export class EditorUI {
         const baseName = stripExtension(loadedInfo.mainFileName) || 'asset';
         const uniqueName = generateUniqueAssetName(baseName, existingNames);
         const catalogInfo = computeAssetCatalogFromBox(loadedInfo.boxSize);
+        const cached = this.viewport?.assetTemplateCache?.get(assetId);
+        const meshInfo = cached?.template
+          ? extractMaterialsAndInfoFromThreeObject(cached.template)
+          : { meshNames: [], materialInfos: [], minY: 0 };
+        const analyzed = analyzeAssetMetadata(
+          {
+            assetId,
+            name: uniqueName,
+            path: loadedInfo.mainFileName,
+            size: catalogInfo.size,
+          },
+          meshInfo
+        );
         this.commandManager.execute(
           new AddAssetCommand({
             assetId,
@@ -2332,6 +2524,14 @@ export class EditorUI {
             path: loadedInfo.mainFileName,
             size: catalogInfo.size,
             footprintRadius: catalogInfo.footprintRadius,
+            tags: analyzed.tags,
+            role: analyzed.role,
+            style: analyzed.style,
+            module: analyzed.module,
+            pivot: analyzed.pivot,
+            facing: analyzed.facing,
+            materials: analyzed.materials,
+            analysis: analyzed.analysis,
           })
         );
         this.selectedAssetId = assetId;

@@ -153,6 +153,37 @@ export function validateWorld(worldSnapshot) {
     if (asset.placement !== undefined && !['ground', 'surface', 'air'].includes(asset.placement)) {
       errors.push(`Asset "${asset.assetId}" có placement không hợp lệ.`);
     }
+    if (asset.role !== undefined && (typeof asset.role !== 'string' || !asset.role.trim())) {
+      errors.push(`Asset "${asset.assetId}" có role không hợp lệ.`);
+    }
+    if (asset.style !== undefined && typeof asset.style !== 'string') {
+      errors.push(`Asset "${asset.assetId}" có style không hợp lệ.`);
+    }
+    if (
+      asset.module !== undefined &&
+      (!asset.module ||
+        typeof asset.module !== 'object' ||
+        !Number.isFinite(asset.module.width) ||
+        asset.module.width <= 0 ||
+        !Number.isFinite(asset.module.height) ||
+        asset.module.height <= 0 ||
+        !Number.isFinite(asset.module.depth) ||
+        asset.module.depth <= 0)
+    ) {
+      errors.push(`Asset "${asset.assetId}" có module {width,height,depth} không hợp lệ.`);
+    }
+    if (asset.pivot !== undefined && !['bottom_center', 'center', 'corner'].includes(asset.pivot)) {
+      errors.push(`Asset "${asset.assetId}" có pivot không hợp lệ.`);
+    }
+    if (asset.facing !== undefined && !['+Z', '-Z', '+X', '-X', 'none'].includes(asset.facing)) {
+      errors.push(`Asset "${asset.assetId}" có facing không hợp lệ.`);
+    }
+    if (asset.materials !== undefined && !Array.isArray(asset.materials)) {
+      errors.push(`Asset "${asset.assetId}" có materials phải là mảng.`);
+    }
+    if (asset.confirmed !== undefined && typeof asset.confirmed !== 'boolean') {
+      errors.push(`Asset "${asset.assetId}" có confirmed phải là boolean.`);
+    }
     assetMap.set(asset.assetId, asset);
   }
 

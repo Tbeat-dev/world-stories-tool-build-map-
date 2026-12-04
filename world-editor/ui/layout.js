@@ -5,9 +5,12 @@
  * and localStorage persistence + Reset Layout.
  */
 
+import { DockManager } from './dockManager.js';
+
 const LAYOUT_STORAGE_KEY = 'tbeat_ue5_layout_v1';
 
 export const DEFAULT_LAYOUT = {
+  aiWidth: 320,
   rightWidth: 340,
   outlinerPct: 40,
   bottomHeight: 240,
@@ -20,12 +23,15 @@ export class LayoutManager {
     this.ui = ui;
     this.state = { ...DEFAULT_LAYOUT };
     this._mobilePane = 'outliner';
+    this.dockManager = null;
   }
 
   init() {
     this.el = {
       appShell: document.getElementById('app-shell'),
       workspace: document.getElementById('workspace'),
+      panelAiBuilder: document.getElementById('panel-ai-builder'),
+      splitterAi: document.getElementById('splitter-ai'),
       rightColumn: document.getElementById('right-column'),
       splitterRight: document.getElementById('splitter-right'),
       splitterRightH: document.getElementById('splitter-right-h'),
@@ -35,6 +41,16 @@ export class LayoutManager {
     };
 
     this._load();
+
+    if (this.el.appShell) {
+      this.el.appShell.classList.add('dockview-active');
+    }
+    this.dockManager = new DockManager({ ui: this.ui, layoutManager: this });
+    const dockOk = this.dockManager.init();
+    if (!dockOk && this.el.appShell) {
+      this.el.appShell.classList.remove('dockview-active');
+    }
+
     this._apply();
     this._bindSplitters();
     this._bindMobileTabs();
@@ -45,6 +61,9 @@ export class LayoutManager {
       const raw = localStorage.getItem(LAYOUT_STORAGE_KEY);
       if (!raw) return;
       const parsed = JSON.parse(raw);
+      if (Number.isFinite(parsed.aiWidth)) {
+        this.state.aiWidth = Math.min(480, Math.max(260, parsed.aiWidth));
+      }
       if (Number.isFinite(parsed.rightWidth)) {
         this.state.rightWidth = Math.min(520, Math.max(280, parsed.rightWidth));
       }
@@ -73,6 +92,7 @@ export class LayoutManager {
   _apply() {
     const { appShell, workspace, rightColumn, bottomDock } = this.el;
     if (workspace) {
+      workspace.style.setProperty('--ai-width', `${this.state.aiWidth}px`);
       workspace.style.setProperty('--right-width', `${this.state.rightWidth}px`);
     }
     if (rightColumn) {
@@ -92,15 +112,18 @@ export class LayoutManager {
     if (this.ui.el.btnToggleBottom) {
       this.ui.el.btnToggleBottom.textContent = this.state.bottomCollapsed ? '▴' : '▾';
     }
+    this.dockManager?.syncFromLayoutState();
   }
 
   resetLayout() {
     this.state = { ...DEFAULT_LAYOUT };
     this._save();
+    this.dockManager?.resetLayout();
     this._apply();
     this.ui.el.workspace?.classList.remove('right-collapsed');
     this.ui.el.panelInspector?.classList.remove('collapsed');
     this.ui.el.panelHierarchy?.classList.remove('collapsed');
+    this.ui.setAiPanelOpen?.(false);
     this.ui.openBottomTab('assets');
     setTimeout(() => this.ui.viewport.resize(), 20);
     this.ui.showToast('Đã khôi phục bố cục mặc định (UE5 Layout).');
@@ -166,6 +189,13 @@ export class LayoutManager {
         window.addEventListener('pointerup', up);
       });
     };
+
+    attach(this.el.splitterAi, (e) => {
+      const rect = this.el.workspace.getBoundingClientRect();
+      const width = Math.min(480, Math.max(260, Math.round(e.clientX - rect.left)));
+      this.state.aiWidth = width;
+      this.el.workspace.style.setProperty('--ai-width', `${width}px`);
+    });
 
     attach(this.el.splitterRight, (e) => {
       const rect = this.el.workspace.getBoundingClientRect();

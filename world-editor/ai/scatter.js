@@ -151,7 +151,8 @@ export function expandBuildPlan(
       lights: [],
       spawnPoints: [],
       triggers: [],
-      stats: { opCount: 0, objectCount: 0, lightCount: 0, spawnCount: 0, triggerCount: 0 },
+      materialOps: [],
+      stats: { opCount: 0, objectCount: 0, buildingCount: 0, lightCount: 0, spawnCount: 0, triggerCount: 0, materialOpCount: 0 },
     };
   }
 
@@ -194,6 +195,8 @@ export function expandBuildPlan(
   const lights = [];
   const spawnPoints = [];
   const triggers = [];
+  const materialOps = [];
+  let buildingCount = 0;
   let hitObjectCap = false;
 
   const hasSpace = (x, z, radius, minSpacing) => {
@@ -208,13 +211,15 @@ export function expandBuildPlan(
     return true;
   };
 
-  const pushObject = (item, radius) => {
+  const pushObject = (item, radius, { trackOccupied = true } = {}) => {
     if (objects.length >= maxObjects) {
       hitObjectCap = true;
       return false;
     }
     objects.push(item);
-    occupied.push({ x: item.position[0], z: item.position[2], r: radius });
+    if (trackOccupied && radius > 0) {
+      occupied.push({ x: item.position[0], z: item.position[2], r: radius });
+    }
     return true;
   };
 
@@ -458,6 +463,183 @@ export function expandBuildPlan(
       if (clampedAny) {
         warnings.push(`${opLabel}: một số điểm ngoài bounds đã được kẹp vào Zone.`);
       }
+    } else if (op.op === 'modular_building') {
+      if (objects.length >= maxObjects) {
+        hitObjectCap = true;
+        break;
+      }
+      const parts = op.parts || {};
+      const primaryAssetId =
+        parts.wall || parts.window || parts.door || parts.corner || parts.floor || parts.roof;
+      const primaryCat = assetMap.get(primaryAssetId);
+      if (!primaryCat) {
+        warnings.push(`${opLabel}: không tìm thấy asset hợp lệ cho modular_building.`);
+        continue;
+      }
+      const floorCat = parts.floor ? assetMap.get(parts.floor) : null;
+      const wallCat = parts.wall ? assetMap.get(parts.wall) : primaryCat;
+      const stepX = op.moduleSize
+        ? Math.max(0.5, Number(op.moduleSize[0]) || 2)
+        : Math.max(1.5, Number(floorCat?.size?.[0] || wallCat?.size?.[0] || 2));
+      const stepY = op.moduleSize
+        ? Math.max(0.5, Number(op.moduleSize[1]) || 2.8)
+        : Math.max(1.5, Number(wallCat?.size?.[1] || 2.8));
+      const stepZ = op.moduleSize
+        ? Math.max(0.5, Number(op.moduleSize[2]) || 2)
+        : Math.max(1.5, Number(floorCat?.size?.[2] || wallCat?.size?.[0] || 2));
+
+      const defaultCenter = [
+        (bounds.min[0] + bounds.max[0]) * 0.5,
+        0,
+        (bounds.min[2] + bounds.max[2]) * 0.5,
+      ];
+      const rawOrigin = Array.isArray(op.origin) ? op.origin : defaultCenter;
+      const { position: cOrigin, clamped } = clampToBounds(rawOrigin, bounds);
+      if (clamped) {
+        warnings.push(`${opLabel}: origin của modular_building ngoài bounds nên đã kẹp vào Zone.`);
+      }
+      const groundY = getGroundY(cOrigin[0], cOrigin[2], 0);
+      const rotY = Number(op.rotationY) || 0;
+      const rad = (rotY * Math.PI) / 180;
+      const cos = Math.cos(rad);
+      const sin = Math.sin(rad);
+
+      const cols = Math.max(1, Number(op.cols) || 2);
+      const depthCols = Math.max(1, Number(op.depthCols) || 2);
+      const floors = Math.max(1, Number(op.floors) || 1);
+      const totalW = cols * stepX;
+      const totalD = depthCols * stepZ;
+
+      buildingCount += 1;
+      const tempId = `bldg_temp_${opIdx}_${buildingCount}`;
+      const bldgName = sanitizeObjectName(op.name || `AI_Building_${buildingCount}`, 'AI_Building');
+      const bldgOk = pushObject(
+        {
+          type: 'building',
+          tempId,
+          name: bldgName,
+          position: [round4(cOrigin[0]), round4(groundY), round4(cOrigin[2])],
+          rotation: [0, round4(rotY), 0],
+          scale: [1, 1, 1],
+          floors,
+          tag: op.tag || 'Modular',
+        },
+        Math.max(totalW, totalD) * 0.55,
+        { trackOccupied: true }
+      );
+      if (!bldgOk) break;
+
+      let partSeq = 0;
+      const addModule = (assetId, role, lx, ly, lz, localYaw) => {
+        if (!assetId || hitObjectCap) return false;
+        const cat = assetMap.get(assetId);
+        if (!cat) return false;
+        partSeq += 1;
+        const wx = cOrigin[0] + lx * cos + lz * sin;
+        const wz = cOrigin[2] - lx * sin + lz * cos;
+        const wy = groundY + ly;
+        const worldPos = clampToBounds([wx, wy, wz], bounds).position;
+        const s = cat.defaultScale || 1;
+        return pushObject(
+          {
+            type: 'object',
+            parentTempId: tempId,
+            role,
+            assetId: cat.assetId,
+            name: sanitizeObjectName(`${bldgName}_${role}_${partSeq}`),
+            position: [round4(worldPos[0]), round4(wy), round4(worldPos[2])],
+            rotation: [0, round4(rotY + localYaw), 0],
+            localPosition: [round4(lx), round4(ly), round4(lz)],
+            localRotation: [0, round4(localYaw), 0],
+            scale: [s, s, s],
+            assetSize: [...cat.size],
+          },
+          0,
+          { trackOccupied: false }
+        );
+      };
+
+      const doorCol = Math.floor(cols / 2);
+      for (let f = 0; f < floors && !hitObjectCap; f += 1) {
+        const ly = f * stepY;
+
+        if (parts.floor) {
+          for (let r = 0; r < depthCols && !hitObjectCap; r += 1) {
+            for (let c = 0; c < cols && !hitObjectCap; c += 1) {
+              const lx = (c - (cols - 1) * 0.5) * stepX;
+              const lz = (r - (depthCols - 1) * 0.5) * stepZ;
+              addModule(parts.floor, 'floor', lx, ly, lz, 0);
+            }
+          }
+        }
+
+        for (let c = 0; c < cols && !hitObjectCap; c += 1) {
+          const lx = (c - (cols - 1) * 0.5) * stepX;
+          const frontId =
+            f === 0 && c === doorCol && parts.door
+              ? parts.door
+              : parts.window && (f > 0 || cols > 1)
+              ? parts.window
+              : parts.wall || primaryAssetId;
+          const frontRole =
+            f === 0 && c === doorCol && parts.door
+              ? 'door'
+              : frontId === parts.window
+              ? 'window'
+              : 'wall';
+          addModule(frontId, frontRole, lx, ly, totalD * 0.5, 0);
+
+          const backId =
+            parts.window && c % 2 === 1 ? parts.window : parts.wall || primaryAssetId;
+          const backRole = backId === parts.window ? 'window' : 'wall';
+          addModule(backId, backRole, lx, ly, -totalD * 0.5, 180);
+        }
+
+        for (let r = 0; r < depthCols && !hitObjectCap; r += 1) {
+          const lz = (r - (depthCols - 1) * 0.5) * stepZ;
+          const sideId =
+            parts.window && r % 2 === 1 ? parts.window : parts.wall || primaryAssetId;
+          const sideRole = sideId === parts.window ? 'window' : 'wall';
+          addModule(sideId, sideRole, -totalW * 0.5, ly, lz, -90);
+          addModule(sideId, sideRole, totalW * 0.5, ly, lz, 90);
+        }
+
+        if (parts.corner) {
+          const corners = [
+            [-totalW * 0.5, -totalD * 0.5, 180],
+            [totalW * 0.5, -totalD * 0.5, 90],
+            [-totalW * 0.5, totalD * 0.5, -90],
+            [totalW * 0.5, totalD * 0.5, 0],
+          ];
+          for (const [cxOff, czOff, cyaw] of corners) {
+            if (hitObjectCap) break;
+            addModule(parts.corner, 'corner', cxOff, ly, czOff, cyaw);
+          }
+        }
+      }
+
+      if (parts.roof && !hitObjectCap) {
+        const roofY = floors * stepY;
+        for (let r = 0; r < depthCols && !hitObjectCap; r += 1) {
+          for (let c = 0; c < cols && !hitObjectCap; c += 1) {
+            const lx = (c - (cols - 1) * 0.5) * stepX;
+            const lz = (r - (depthCols - 1) * 0.5) * stepZ;
+            addModule(parts.roof, 'roof', lx, roofY, lz, 0);
+          }
+        }
+      }
+    } else if (op.op === 'set_material') {
+      materialOps.push({
+        materialId: op.materialId || null,
+        name: sanitizeObjectName(op.name || `AI_Material_${materialOps.length + 1}`),
+        color: op.color || '#94a3b8',
+        roughness: round4(Math.max(0, Math.min(1, Number(op.roughness ?? 0.65)))),
+        metalness: round4(Math.max(0, Math.min(1, Number(op.metalness ?? 0.08)))),
+        assetId: op.assetId || null,
+        role: op.role || null,
+        targetName: op.targetName || null,
+        targets: Array.isArray(op.targets) ? [...op.targets] : [],
+      });
     } else if (op.op === 'add_light') {
       const rawPos = Array.isArray(op.position) ? op.position : [10, 18, 12];
       const { position: cPos } = clampToBounds(rawPos, bounds);
@@ -518,12 +700,15 @@ export function expandBuildPlan(
     lights,
     spawnPoints,
     triggers,
+    materialOps,
     stats: {
       opCount: plan.ops.length,
       objectCount: objects.length,
+      buildingCount,
       lightCount: lights.length,
       spawnCount: spawnPoints.length,
       triggerCount: triggers.length,
+      materialOpCount: materialOps.length,
     },
   };
 }

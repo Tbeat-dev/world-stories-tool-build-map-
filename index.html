@@ -18,6 +18,7 @@
   />
 
   <link rel="stylesheet" href="./world-editor/styles/tokens.css" />
+  <link rel="stylesheet" href="./world-editor/styles/dockview.css" />
   <link rel="stylesheet" href="./world-editor/styles/layout.css" />
   <link rel="stylesheet" href="./world-editor/styles/components.css" />
 </head>
@@ -126,8 +127,186 @@
       <input id="input-load-json" type="file" accept=".json,application/json" hidden />
     </section>
 
-    <!-- Row 3: Center Viewport + Right Column (World Outliner 40% / Details 60%) -->
+    <!-- Dockview Workbench Host (replaces static splitters when dockview-active is enabled) -->
+    <div id="dock-workbench" class="dock-workbench"></div>
+    <div id="dock-staging" hidden></div>
+
+    <!-- Row 3: AI World Builder (Toggleable Left) + Center Viewport + Right Column (World Outliner 40% / Details 60%) -->
     <main id="workspace" class="workspace">
+      <!-- Left Toggleable Panel: Phase 5 AI World Builder -->
+      <aside id="panel-ai-builder" class="panel ai-builder-panel" hidden>
+        <div class="panel-header">
+          <div class="panel-title-wrap">
+            <svg class="panel-title-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+              <path d="M12 3l1.9 5.8L20 10.7l-5.8 1.9L12 19l-1.9-6.4L4 10.7l6.1-1.9L12 3z" />
+            </svg>
+            <span>AI World Builder</span>
+          </div>
+          <div class="panel-actions">
+            <button id="btn-ai-load-pack" type="button" title="Nạp bộ 6 Asset GLB môi trường mẫu (đá, cỏ, nhà, hàng rào, bụi cây, thùng)">+ Pack mẫu</button>
+            <button id="btn-close-ai-builder" class="icon-btn" type="button" title="Đóng AI World Builder">×</button>
+          </div>
+        </div>
+
+        <div id="right-pane-ai" class="right-subpane ai-subpane active">
+          <div class="ai-scroll-body panel-body">
+            <div class="ai-hero-banner ai-hero-compact">
+              <div class="ai-hero-left">
+                <div class="ai-hero-emblem" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" width="14" height="14">
+                    <path d="M12 3l1.9 5.8L20 10.7l-5.8 1.9L12 19l-1.9-6.4L4 10.7l6.1-1.9L12 3z" />
+                  </svg>
+                </div>
+                <div>
+                  <div class="ai-hero-title">AI World Builder</div>
+                  <div class="ai-hero-sub">Build Plan JSON • Ghost Preview • 1-Undo</div>
+                </div>
+              </div>
+            </div>
+
+            <details id="ai-settings-card" class="ai-section-card ai-settings-card">
+              <summary class="ai-settings-summary">
+                <span class="ai-settings-summary-title">AI Settings</span>
+                <span id="ai-settings-status-badge" class="badge ai-status-badge" data-state="unconfigured">Chưa có key</span>
+              </summary>
+              <div class="ai-settings-body">
+                <div class="field-row">
+                  <label class="field-label" for="ai-provider-select">Nhà cung cấp AI (Provider)</label>
+                  <select id="ai-provider-select">
+                    <option value="gemini">Gemini API (Google AI Studio)</option>
+                    <option value="mock">Mock (Offline / Plan mẫu)</option>
+                  </select>
+                </div>
+
+                <div id="ai-gemini-settings-fields">
+                  <div class="field-row">
+                    <div class="ai-label-row">
+                      <label class="field-label" for="ai-settings-secret-input">API Key (Google AI Studio)</label>
+                      <a
+                        id="link-ai-get-key"
+                        class="ai-link-btn"
+                        href="https://aistudio.google.com/apikey"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                      >Lấy API key ↗</a>
+                    </div>
+                    <div class="ai-key-input-row">
+                      <input
+                        id="ai-settings-secret-input"
+                        name="aiProviderSecret"
+                        type="password"
+                        autocomplete="off"
+                        spellcheck="false"
+                        placeholder="Dán khóa kết nối từ AI Studio (AIza...)"
+                      />
+                      <button id="btn-ai-toggle-key" type="button" title="Hiện / Ẩn khóa">Hiện</button>
+                      <button id="btn-ai-clear-key" type="button" title="Xóa khóa khỏi phiên và bộ nhớ">Xóa</button>
+                    </div>
+                    <div id="ai-key-masked-hint" class="ai-hint-text">Chưa nhập khóa.</div>
+                  </div>
+
+                  <div class="ai-checkbox-row">
+                    <label class="ai-checkbox-label">
+                      <input id="ai-remember-key-checkbox" type="checkbox" />
+                      <span>Ghi nhớ trên máy này (localStorage)</span>
+                    </label>
+                  </div>
+
+                  <div class="ai-btn-row ai-conn-row">
+                    <button id="btn-ai-test-conn" type="button">Test kết nối</button>
+                    <button id="btn-ai-refresh-models" type="button">Làm mới Model</button>
+                  </div>
+                  <div id="ai-conn-result" class="ai-conn-result" hidden></div>
+
+                  <div class="field-row">
+                    <label class="field-label" for="ai-model-plan">Model lập Plan (Free-only)</label>
+                    <select id="ai-model-plan">
+                      <option value="gemini-4-hydrogen">Gemini 4 Hydrogen (Free)</option>
+                    </select>
+                  </div>
+
+                  <div class="field-row">
+                    <label class="field-label" for="ai-model-vision">Model phân loại ảnh (Vision • Free-only)</label>
+                    <select id="ai-model-vision">
+                      <option value="gemini-4-hydrogen">Gemini 4 Hydrogen (Free)</option>
+                    </select>
+                  </div>
+
+                  <div class="field-row">
+                    <label class="field-label" for="ai-vision-delay-input">Vision Delay (ms)</label>
+                    <input id="ai-vision-delay-input" type="number" min="0" max="60000" step="500" value="4000" />
+                  </div>
+                </div>
+
+                <div id="ai-session-stats" class="ai-session-stats">
+                  Requests: 0 • Tokens: 0 in / 0 out • Lỗi: 0
+                </div>
+                <div id="ai-vision-paused-row" class="ai-warning-box" hidden>
+                  <div>Hàng đợi phân loại ảnh đã tạm dừng sau 3 lỗi liên tiếp.</div>
+                  <button id="btn-ai-resume-vision" type="button">Tiếp tục hàng đợi Vision</button>
+                </div>
+
+                <div class="ai-security-notice">
+                  <strong>Bảo mật & Quyền riêng tư:</strong> Key chỉ giữ trong bộ nhớ phiên (tắt tab sẽ xóa), không lưu vào <code>world.json</code>, Manifest hay Checkpoint. Tránh bật "Ghi nhớ" trên máy công cộng. Chỉ Catalog và ảnh Asset (nếu dùng Vision) được gửi tới Google Gemini qua HTTPS.
+                </div>
+              </div>
+            </details>
+
+            <div class="ai-section-card">
+              <div class="field-row">
+                <label class="field-label" for="ai-prompt-input">Mô tả thế giới 3D (Prompt)</label>
+                <textarea id="ai-prompt-input" rows="2" placeholder="Ví dụ: Dựng một ngôi làng nhỏ bên bìa rừng, có đường đất ở giữa"></textarea>
+                <div id="ai-sample-chips" class="ai-sample-chips"></div>
+              </div>
+
+              <div class="form-grid-2">
+                <div class="field-row">
+                  <label class="field-label" for="ai-target-mode">Target Mode</label>
+                  <select id="ai-target-mode">
+                    <option value="new_zone">New Zone (an toàn nhất)</option>
+                    <option value="add_to_zone">Add to Zone</option>
+                    <option value="replace_zone">Replace Zone (AI)</option>
+                  </select>
+                </div>
+
+                <div class="field-row">
+                  <label class="field-label" for="ai-seed-input">Seed</label>
+                  <div class="readonly-row">
+                    <input id="ai-seed-input" type="number" min="1" step="1" value="12345" />
+                    <button id="btn-ai-random-seed" type="button" title="Tạo Seed ngẫu nhiên mới">🎲</button>
+                  </div>
+                </div>
+              </div>
+
+              <div id="ai-target-zone-row" class="field-row" style="display:none;">
+                <label class="field-label" for="ai-target-zone">Zone đích</label>
+                <select id="ai-target-zone"></select>
+              </div>
+            </div>
+
+            <div id="ai-plan-preview"></div>
+
+            <div class="ai-section-card">
+              <div class="ai-section-title">
+                <span>Prompt History</span>
+                <span id="ai-history-count" class="badge">0</span>
+              </div>
+              <div id="ai-history-list"></div>
+            </div>
+          </div>
+
+          <div class="ai-sticky-actions">
+            <div id="ai-provider-notice" class="ai-provider-notice"></div>
+            <div class="ai-btn-row">
+              <button id="btn-ai-generate" class="primary" type="button" title="Gửi Catalog + World Summary cho AI để đề xuất Build Plan">Generate</button>
+              <button id="btn-ai-cancel" class="danger" type="button" hidden title="Hủy yêu cầu AI đang chạy">Hủy</button>
+              <button id="btn-ai-mock-plan" type="button" title="Tạo Build Plan mẫu offline từ Catalog hiện tại để Preview & Apply ngay">Dùng Plan mẫu</button>
+            </div>
+          </div>
+        </div>
+      </aside>
+      <div id="splitter-ai" class="splitter-v ai-splitter" hidden title="Kéo để chỉnh độ rộng AI World Builder"></div>
+
       <!-- Viewport (Center) -->
       <section id="panel-viewport" class="panel viewport-panel">
         <div class="viewport-wrap" id="viewport-drop-surface">
@@ -324,7 +503,7 @@
 
         <div id="splitter-right-h" class="splitter-h" title="Kéo để chỉnh chiều cao World Outliner / Details"></div>
 
-        <!-- Bottom Right: Details & AI Builder -->
+        <!-- Bottom Right: Details -->
         <aside id="panel-inspector" class="panel details-panel">
           <div class="panel-header">
             <div class="panel-title-wrap" style="flex:1;">
@@ -340,13 +519,7 @@
             </div>
           </div>
 
-          <!-- Switch between UE Details and Phase 5 AI Builder -->
-          <div class="right-mode-tabs">
-            <button id="btn-tab-inspector" class="right-mode-tab active" type="button">Details</button>
-            <button id="btn-tab-ai-builder" class="right-mode-tab" type="button">AI Builder</button>
-          </div>
-
-          <!-- Subpane 1: UE5 Details -->
+          <!-- Subpane 1: UE5 Details (always visible alongside AI Builder) -->
           <div id="right-pane-inspector" class="right-subpane active">
             <div id="details-sticky-bar" class="details-sticky-bar">
               <div class="search-input-wrap">
@@ -363,172 +536,6 @@
               <button class="inspector-tab" type="button" data-tab="material">Material</button>
             </div>
             <div id="inspector-body" class="panel-body"></div>
-          </div>
-
-          <!-- Subpane 2: Phase 5 AI Builder (100% preserved) -->
-          <div id="right-pane-ai" class="right-subpane">
-            <div class="panel-body">
-              <div class="ai-hero-banner">
-                <div class="ai-hero-left">
-                  <div class="ai-hero-emblem" aria-hidden="true">
-                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" width="16" height="16">
-                      <path d="M12 3l1.9 5.8L20 10.7l-5.8 1.9L12 19l-1.9-6.4L4 10.7l6.1-1.9L12 3z" />
-                    </svg>
-                  </div>
-                  <div>
-                    <div class="ai-hero-title">AI World Builder</div>
-                    <div class="ai-hero-sub">Build Plan JSON • Ghost Preview • 1-Undo</div>
-                  </div>
-                </div>
-                <button id="btn-ai-load-pack" type="button" title="Nạp bộ 6 Asset GLB môi trường mẫu (đá, cỏ, nhà, hàng rào, bụi cây, thùng)">Nạp Pack GLB mẫu</button>
-              </div>
-
-              <details id="ai-settings-card" class="ai-section-card ai-settings-card">
-                <summary class="ai-settings-summary">
-                  <span class="ai-settings-summary-title">AI Settings</span>
-                  <span id="ai-settings-status-badge" class="badge ai-status-badge" data-state="unconfigured">Chưa có key</span>
-                </summary>
-                <div class="ai-settings-body">
-                  <div class="field-row">
-                    <label class="field-label" for="ai-provider-select">Nhà cung cấp AI (Provider)</label>
-                    <select id="ai-provider-select">
-                      <option value="gemini">Gemini API (Google AI Studio)</option>
-                      <option value="mock">Mock (Offline / Plan mẫu)</option>
-                    </select>
-                  </div>
-
-                  <div id="ai-gemini-settings-fields">
-                    <div class="field-row">
-                      <div class="ai-label-row">
-                        <label class="field-label" for="ai-settings-secret-input">API Key (Google AI Studio)</label>
-                        <a
-                          id="link-ai-get-key"
-                          class="ai-link-btn"
-                          href="https://aistudio.google.com/apikey"
-                          target="_blank"
-                          rel="noopener noreferrer"
-                        >Lấy API key ↗</a>
-                      </div>
-                      <div class="ai-key-input-row">
-                        <input
-                          id="ai-settings-secret-input"
-                          name="aiProviderSecret"
-                          type="password"
-                          autocomplete="off"
-                          spellcheck="false"
-                          placeholder="Dán khóa kết nối từ AI Studio (AIza...)"
-                        />
-                        <button id="btn-ai-toggle-key" type="button" title="Hiện / Ẩn khóa">Hiện</button>
-                        <button id="btn-ai-clear-key" type="button" title="Xóa khóa khỏi phiên và bộ nhớ">Xóa</button>
-                      </div>
-                      <div id="ai-key-masked-hint" class="ai-hint-text">Chưa nhập khóa.</div>
-                    </div>
-
-                    <div class="ai-checkbox-row">
-                      <label class="ai-checkbox-label">
-                        <input id="ai-remember-key-checkbox" type="checkbox" />
-                        <span>Ghi nhớ trên máy này (localStorage)</span>
-                      </label>
-                    </div>
-
-                    <div class="ai-btn-row ai-conn-row">
-                      <button id="btn-ai-test-conn" type="button">Test kết nối</button>
-                      <button id="btn-ai-refresh-models" type="button">Làm mới Model</button>
-                    </div>
-                    <div id="ai-conn-result" class="ai-conn-result" hidden></div>
-
-                    <div class="field-row">
-                      <label class="field-label" for="ai-model-plan">Model lập Plan</label>
-                      <select id="ai-model-plan">
-                        <option value="gemini-2.5-flash">gemini-2.5-flash</option>
-                      </select>
-                    </div>
-
-                    <div class="field-row">
-                      <label class="field-label" for="ai-model-vision">Model phân loại ảnh (Vision)</label>
-                      <select id="ai-model-vision">
-                        <option value="gemini-2.5-flash">gemini-2.5-flash</option>
-                      </select>
-                    </div>
-
-                    <div class="form-grid-3 ai-params-grid">
-                      <div class="field-row">
-                        <label class="field-label" for="ai-temp-input">Temp</label>
-                        <input id="ai-temp-input" type="number" min="0" max="2" step="0.1" value="0.2" />
-                      </div>
-                      <div class="field-row">
-                        <label class="field-label" for="ai-max-tokens-input">Max Tokens</label>
-                        <input id="ai-max-tokens-input" type="number" min="256" max="65536" step="256" value="8192" />
-                      </div>
-                      <div class="field-row">
-                        <label class="field-label" for="ai-vision-delay-input">Vision (ms)</label>
-                        <input id="ai-vision-delay-input" type="number" min="0" max="60000" step="500" value="4000" />
-                      </div>
-                    </div>
-                  </div>
-
-                  <div id="ai-session-stats" class="ai-session-stats">
-                    Requests: 0 • Tokens: 0 in / 0 out • Lỗi: 0
-                  </div>
-                  <div id="ai-vision-paused-row" class="ai-warning-box" hidden>
-                    <div>Hàng đợi phân loại ảnh đã tạm dừng sau 3 lỗi liên tiếp.</div>
-                    <button id="btn-ai-resume-vision" type="button">Tiếp tục hàng đợi Vision</button>
-                  </div>
-
-                  <div class="ai-security-notice">
-                    <strong>Bảo mật & Quyền riêng tư:</strong> Key chỉ giữ trong bộ nhớ phiên (tắt tab sẽ xóa), không lưu vào <code>world.json</code>, Manifest hay Checkpoint. Tránh bật "Ghi nhớ" trên máy công cộng. Chỉ Catalog và ảnh Asset (nếu dùng Vision) được gửi tới Google Gemini qua HTTPS.
-                  </div>
-                </div>
-              </details>
-
-              <div class="ai-section-card">
-                <div class="field-row">
-                  <label class="field-label" for="ai-prompt-input">Mô tả thế giới 3D (Prompt)</label>
-                  <textarea id="ai-prompt-input" rows="2" placeholder="Ví dụ: Dựng một ngôi làng nhỏ bên bìa rừng, có đường đất ở giữa"></textarea>
-                  <div id="ai-sample-chips" class="ai-sample-chips"></div>
-                </div>
-
-                <div class="field-row">
-                  <label class="field-label" for="ai-target-mode">Chế độ đích (Target Mode)</label>
-                  <select id="ai-target-mode">
-                    <option value="new_zone">New Zone (tạo Zone mới, an toàn nhất)</option>
-                    <option value="add_to_zone">Add to Zone (thêm vào Zone đang có)</option>
-                    <option value="replace_zone">Replace Zone (thay Object AI trong Zone)</option>
-                  </select>
-                </div>
-
-                <div id="ai-target-zone-row" class="field-row" style="display:none;">
-                  <label class="field-label" for="ai-target-zone">Zone đích</label>
-                  <select id="ai-target-zone"></select>
-                </div>
-
-                <div class="field-row">
-                  <label class="field-label" for="ai-seed-input">Seed (tái tạo cùng bố cục)</label>
-                  <div class="readonly-row">
-                    <input id="ai-seed-input" type="number" min="1" step="1" value="12345" />
-                    <button id="btn-ai-random-seed" type="button" title="Tạo Seed ngẫu nhiên mới">Random Seed</button>
-                  </div>
-                </div>
-
-                <div id="ai-provider-notice" class="ai-provider-notice"></div>
-
-                <div class="ai-btn-row">
-                  <button id="btn-ai-generate" class="primary" type="button" title="Gửi Catalog + World Summary cho AI để đề xuất Build Plan">Generate</button>
-                  <button id="btn-ai-cancel" class="danger" type="button" hidden title="Hủy yêu cầu AI đang chạy">Hủy</button>
-                  <button id="btn-ai-mock-plan" type="button" title="Tạo Build Plan mẫu offline từ Catalog hiện tại để Preview & Apply ngay">Dùng Plan mẫu</button>
-                </div>
-              </div>
-
-              <div id="ai-plan-preview"></div>
-
-              <div class="ai-section-card">
-                <div class="ai-section-title">
-                  <span>Prompt History</span>
-                  <span id="ai-history-count" class="badge">0</span>
-                </div>
-                <div id="ai-history-list"></div>
-              </div>
-            </div>
           </div>
         </aside>
       </div>
@@ -552,7 +559,6 @@
         </div>
 
         <div class="panel-actions">
-          <button id="btn-bottom-selftest" type="button" title="Chạy Self-Test">Run Self-Test</button>
           <button id="btn-toggle-bottom" class="icon-btn" type="button" title="Thu gọn / mở rộng Bottom Dock" aria-label="Toggle Bottom Dock">▾</button>
         </div>
       </div>
@@ -568,9 +574,8 @@
                   <button id="btn-cb-import" class="primary" type="button">+ Import ▾</button>
                   <div id="menu-cb-import" class="ue-popover-menu"></div>
                 </div>
-                <button id="btn-import-glb" type="button" title="Import .glb hoặc nhiều file (.gltf + .bin + texture)">Import GLB</button>
-                <button id="btn-import-folder" type="button" title="Quét và import hàng loạt .gltf/.glb từ thư mục">Import Folder</button>
-                <button id="btn-cb-save-all" type="button" title="Lưu toàn bộ Project (Ctrl+S)">Save All</button>
+                <button id="btn-import-glb" type="button" hidden>Import GLB</button>
+                <button id="btn-import-folder" type="button" hidden>Import Folder</button>
 
                 <div class="ue-tb-sep"></div>
                 <button id="btn-cb-back" class="icon-btn" type="button" title="Quay lại thư mục trước" disabled>←</button>
@@ -578,6 +583,7 @@
                 <div id="cb-breadcrumb" class="cb-breadcrumb"></div>
               </div>
               <div class="cb-topbar-right">
+                <button id="btn-analyze-assets" type="button" title="Tự động phân tích Role, Style, Pivot và Material cho Asset Library">Phân tích Role</button>
                 <input id="input-import-glb" type="file" accept=".glb,.gltf,.bin,.png,.jpg,.jpeg,.webp,.ktx2,image/*" multiple hidden />
                 <input id="input-import-folder" type="file" webkitdirectory directory multiple hidden />
               </div>

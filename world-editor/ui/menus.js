@@ -393,6 +393,7 @@ export class MenuBarController {
           {
             label: 'World Outliner',
             action: () => {
+              this.ui.dockManager?.ensurePanelOpen('outliner');
               this.ui.el.workspace?.classList.remove('right-collapsed');
               this.ui.el.panelHierarchy?.classList.remove('collapsed');
               this.ui.layoutManager?.setMobileRightPane('outliner');
@@ -402,15 +403,45 @@ export class MenuBarController {
           {
             label: 'Details',
             action: () => {
+              this.ui.dockManager?.ensurePanelOpen('inspector');
               this.ui.setRightPanelTab('inspector');
               this.ui.layoutManager?.setMobileRightPane('details');
             },
           },
           {
             label: 'AI World Builder',
+            checked: Boolean(this.ui.aiPanelOpen),
             action: () => {
-              this.ui.setRightPanelTab('ai-builder');
-              this.ui.layoutManager?.setMobileRightPane('details');
+              this.ui.setAiPanelOpen(!this.ui.aiPanelOpen);
+            },
+          },
+          { sep: true },
+          {
+            label: 'Float Details Panel',
+            action: () => this.ui.dockManager?.floatPanel('inspector'),
+          },
+          {
+            label: 'Float AI World Builder',
+            action: () => {
+              this.ui.setAiPanelOpen(true);
+              this.ui.dockManager?.floatPanel('ai-builder');
+            },
+          },
+          {
+            label: 'Popout Details Window',
+            action: () => this.ui.dockManager?.popoutPanel('inspector'),
+          },
+          {
+            label: 'Popout Content Browser Window',
+            action: () => this.ui.dockManager?.popoutPanel('bottom'),
+          },
+          {
+            label: 'Dock All Floating/Popout Panels',
+            action: () => {
+              const count = this.ui.dockManager?.dockAllPanels?.() || 0;
+              this.ui.showToast(
+                count > 0 ? `Đã gắn lại ${count} cửa sổ về Dock chính.` : 'Tất cả panel đang gắn ở Dock chính.'
+              );
             },
           },
           { sep: true },

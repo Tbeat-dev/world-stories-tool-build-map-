@@ -15,10 +15,31 @@ import {
   SIMPLIFIED_BUILD_PLAN_SCHEMA,
   buildGenerationConfig,
 } from './schemas.js';
+import {
+  ALLOWED_FREE_MODELS,
+  DEFAULT_FREE_DAILY_LIMIT,
+  FALLBACK_MODEL_CHAIN,
+  HYDROGEN_MODEL_ID,
+  assertAllowedModel,
+  filterAllowedFreeModels,
+  getFallbackModels,
+  incrementFreeQuotaUsage,
+  isAllowedFreeModel,
+  readFreeQuotaUsage,
+} from './modelPolicy.js';
+
+export {
+  ALLOWED_FREE_MODELS,
+  DEFAULT_FREE_DAILY_LIMIT,
+  FALLBACK_MODEL_CHAIN,
+  HYDROGEN_MODEL_ID,
+  assertAllowedModel,
+  isAllowedFreeModel,
+};
 
 export const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta';
-export const DEFAULT_PLAN_MODEL = 'gemini-2.5-flash';
-export const DEFAULT_VISION_MODEL = 'gemini-2.5-flash';
+export const DEFAULT_PLAN_MODEL = HYDROGEN_MODEL_ID;
+export const DEFAULT_VISION_MODEL = HYDROGEN_MODEL_ID;
 
 const STORAGE_SETTINGS_KEY = 'tbeat_ai_settings_v1';
 const STORAGE_OPTIN_SECRET_KEY = 'tbeat_ai_optin_secret_v1';
@@ -38,6 +59,8 @@ QUY TẮC BẮT BUỘC:
    - "line": { "op": "line", "assetId", "from": [x,y,z], "to": [x,y,z], "spacing", "alignYaw": true }
    - "grid": { "op": "grid", "assetId", "origin": [x,y,z], "rows", "cols", "spacing": [sx,sz] }
    - "ring": { "op": "ring", "assetId", "center": [x,y,z], "radius", "count", "faceCenter": true }
+   - "modular_building": { "op": "modular_building", "name": "Ten_Nha", "origin": [x,y,z], "cols": 2, "depthCols": 2, "floors": 1, "rotationY": 0, "parts": { "wall": "assetId", "door": "assetId", "window": "assetId", "corner": "assetId", "floor": "assetId", "roof": "assetId" } }
+   - "set_material": { "op": "set_material", "materialId": "mat_id (hoặc tạo mới với name/color/roughness/metalness)", "name": "Ten_Vat_Lieu", "color": "#b45309", "roughness": 0.7, "metalness": 0.1, "role": "wall|roof|...", "assetId": "...", "targetName": "..." }
    - "add_light": { "op": "add_light", "kind": "directional"|"point"|"ambient", "color": "#fff7ed", "intensity": 1.0, "position": [x,y,z] }
    - "add_spawn": { "op": "add_spawn", "position": [x,y,z], "rotation": [0,0,0], "tag": "player" }
    - "add_trigger": { "op": "add_trigger", "bounds": { "min": [x,y,z], "max": [x,y,z] }, "onEnter": "...", "onExit": "..." }
@@ -52,13 +75,16 @@ CẤU TRÚC JSON TRẢ VỀ:
 }`;
 
 export const REPAIR_SYSTEM_PROMPT = `Bạn là trình sửa lỗi JSON Build Plan cho T-BEAT STUDIO.
-NHIỆM VỤ: Nhận Build Plan bị lỗi (hoặc JSON bị hỏng/lỗi schema/sai assetId) cùng danh sách lỗi chi tiết và Asset Catalog hợp lệ.
+NHIỆM VỤ: Nhận Build Plan bị lỗi (hoặc JSON bị hỏng/lỗi schema/sai assetId/op không hợp lệ) cùng danh sách lỗi chi tiết và Asset Catalog hợp lệ.
+Lưu ý: region.type trong scatter/avoid chỉ dùng "rect" (center [x,z], size [w,d]) hoặc "circle" (center [x,z], radius). Với nhà lắp ghép nhiều mảnh hãy dùng op "modular_building".
 Hãy trả về DUY NHẤT một JSON Build Plan ĐÃ SỬA HỢP LỆ (chỉ dùng assetId có trong Asset Catalog, đúng kiểu số hữu hạn, đúng bounds, <= 40 ops). Không kèm markdown fence hay giải thích.`;
 
 export const VISION_SYSTEM_PROMPT = `Bạn là hệ thống phân loại Asset 3D cho T-BEAT STUDIO.
 Quan sát các ảnh chụp model 3D được cung cấp và trả về DUY NHẤT JSON đúng schema:
 {
   "category": "tree|rock|grass|bush|building|fence|prop|character|other",
+  "role": "wall|corner|door|window|floor|roof|pillar|stairs|tree|rock|grass|bush|fence|building|prop|character|other",
+  "style": "brick|stone|wood|metal|medieval|modern|nature|standard",
   "tags": ["tag1", "tag2"],
   "placement": "ground|surface|air",
   "recommendedScale": 1.0,
@@ -79,8 +105,9 @@ export function sanitizeSecretText(text, key = '') {
   if (cleanKey) {
     out = out.split(cleanKey).join(maskApiKey(cleanKey));
   }
-  // Redact any Google AI Studio key pattern (AIza...) or ?key=... query leaks
+  // Redact Google AI Studio / Vertex key patterns (AIza..., AQ....) or ?key=... query leaks
   out = out.replace(/AIza[0-9A-Za-z_-]{10,}/g, (match) => maskApiKey(match));
+  out = out.replace(/\bAQ\.[0-9A-Za-z._-]{12,}/g, (match) => maskApiKey(match));
   out = out.replace(/([?&]key=)[^&\s"']+/gi, '$1[REDACTED]');
   return out;
 }
@@ -462,7 +489,12 @@ export function buildMockPlan({
   const rock = findAssetByHints(catalog, ['rock', 'stone'], null);
   const grass = findAssetByHints(catalog, ['grass', 'fern'], null);
   const bush = findAssetByHints(catalog, ['bush', 'shrub'], null);
-  const fence = findAssetByHints(catalog, ['fence', 'wall'], null);
+  const fence = findAssetByHints(catalog, ['fence', 'railing'], null);
+  const wallMod = findAssetByHints(catalog, ['wall', 'modular', 'brick', 'exterior'], null);
+  const doorMod = findAssetByHints(catalog, ['door', 'entrance'], null);
+  const windowMod = findAssetByHints(catalog, ['window'], null);
+  const floorMod = findAssetByHints(catalog, ['floor', 'slab'], null);
+  const roofMod = findAssetByHints(catalog, ['roof'], null);
   const crate = findAssetByHints(catalog, ['crate', 'box', 'prop'], null);
 
   const lower = `${prompt} ${refineInstruction}`.toLowerCase();
@@ -509,9 +541,31 @@ export function buildMockPlan({
 
   const ops = [];
   const hasPath = /đường|path|trail|lối/i.test(lower);
-  const wantsVillage = /làng|village|nhà|house|cắm trại|camp/i.test(lower);
+  const wantsModular = /modular|lắp ghép|ghép khối/i.test(lower);
+  const wantsVillage = /làng|village|nhà|house|cắm trại|camp|building/i.test(lower);
   const avoid =
-    hasPath || wantsVillage ? [{ type: 'rect', center: [cx, cz], size: [7, spanZ * 0.9] }] : [];
+    hasPath || wantsVillage || wantsModular
+      ? [{ type: 'rect', center: [cx, cz], size: [7, spanZ * 0.9] }]
+      : [];
+
+  if (wantsModular || (wantsVillage && wallMod && !house)) {
+    const parts = {};
+    if (wallMod || house || fence || firstAsset) parts.wall = (wallMod || house || fence || firstAsset).assetId;
+    if (doorMod) parts.door = doorMod.assetId;
+    if (windowMod) parts.window = windowMod.assetId;
+    if (floorMod) parts.floor = floorMod.assetId;
+    if (roofMod) parts.roof = roofMod.assetId;
+    ops.push({
+      op: 'modular_building',
+      name: 'Nha_Modular_01',
+      origin: [cx, 0, cz],
+      cols: 2,
+      depthCols: 2,
+      floors: /2 tầng|2 floor/i.test(lower) ? 2 : 1,
+      rotationY: 0,
+      parts,
+    });
+  }
 
   if (tree) {
     ops.push({
@@ -676,7 +730,14 @@ function buildPlanUserText({
   );
 }
 
-function buildRepairUserText({ ctx, errors, rawResponse = '', invalidPlan = null }) {
+function buildRepairUserText({
+  ctx,
+  errors,
+  warnings = [],
+  skippedOps = [],
+  rawResponse = '',
+  invalidPlan = null,
+}) {
   return (
     'Build Plan trước đó không hợp lệ. Hãy sửa tất cả các lỗi dưới đây và trả về DUY NHẤT JSON Build Plan hợp lệ:\n\n' +
     JSON.stringify(
@@ -688,6 +749,8 @@ function buildRepairUserText({ ctx, errors, rawResponse = '', invalidPlan = null
         worldSummary: ctx?.worldSummary || {},
         assetCatalog: Array.isArray(ctx?.assetCatalog) ? ctx.assetCatalog : [],
         validationErrors: Array.isArray(errors) ? errors : [String(errors || 'Unknown error')],
+        validationWarnings: Array.isArray(warnings) ? warnings : [],
+        skippedOps: Array.isArray(skippedOps) ? skippedOps : [],
         previousPlan: invalidPlan || null,
         previousRawSnippet: rawResponse ? String(rawResponse).slice(0, 2500) : null,
       },
@@ -717,10 +780,11 @@ export class AIWorldBuilderClient {
     this._provider = 'gemini';
     this.modelPlan = DEFAULT_PLAN_MODEL;
     this.modelVision = DEFAULT_VISION_MODEL;
-    this.temperature = 0.2;
-    this.maxOutputTokens = 8192;
     this.visionDelayMs = 4000;
     this.rememberKey = false;
+    this.projectId = 'WorldStories';
+    this.dailyLimit = DEFAULT_FREE_DAILY_LIMIT;
+    this.enableFallbackChain = true;
 
     this.availableModels = [];
     this.schemaModeByModel = {};
@@ -768,16 +832,12 @@ export class AIWorldBuilderClient {
         if (s && typeof s === 'object') {
           this._provider = s.provider === 'mock' ? 'mock' : 'gemini';
           if (typeof s.modelPlan === 'string' && s.modelPlan.trim()) {
-            this.modelPlan = s.modelPlan.trim();
+            const candidate = s.modelPlan.trim();
+            this.modelPlan = isAllowedFreeModel(candidate) ? candidate : DEFAULT_PLAN_MODEL;
           }
           if (typeof s.modelVision === 'string' && s.modelVision.trim()) {
-            this.modelVision = s.modelVision.trim();
-          }
-          if (Number.isFinite(Number(s.temperature))) {
-            this.temperature = Math.min(2, Math.max(0, Number(s.temperature)));
-          }
-          if (Number.isFinite(Number(s.maxOutputTokens))) {
-            this.maxOutputTokens = Math.max(256, Math.min(65536, Number(s.maxOutputTokens)));
+            const candidate = s.modelVision.trim();
+            this.modelVision = isAllowedFreeModel(candidate) ? candidate : DEFAULT_VISION_MODEL;
           }
           if (Number.isFinite(Number(s.visionDelayMs))) {
             this.visionDelayMs = Math.max(0, Math.min(60000, Number(s.visionDelayMs)));
@@ -811,8 +871,6 @@ export class AIWorldBuilderClient {
         provider: this._provider,
         modelPlan: this.modelPlan,
         modelVision: this.modelVision,
-        temperature: this.temperature,
-        maxOutputTokens: this.maxOutputTokens,
         visionDelayMs: this.visionDelayMs,
         rememberKey: Boolean(this.rememberKey),
       };
@@ -857,16 +915,12 @@ export class AIWorldBuilderClient {
       this._provider = partial.provider === 'mock' ? 'mock' : 'gemini';
     }
     if (typeof partial.modelPlan === 'string') {
-      this.modelPlan = partial.modelPlan.trim();
+      const candidate = partial.modelPlan.trim();
+      this.modelPlan = assertAllowedModel(candidate);
     }
     if (typeof partial.modelVision === 'string') {
-      this.modelVision = partial.modelVision.trim();
-    }
-    if (partial.temperature !== undefined && Number.isFinite(Number(partial.temperature))) {
-      this.temperature = Math.min(2, Math.max(0, Number(partial.temperature)));
-    }
-    if (partial.maxOutputTokens !== undefined && Number.isFinite(Number(partial.maxOutputTokens))) {
-      this.maxOutputTokens = Math.max(256, Math.min(65536, Math.round(Number(partial.maxOutputTokens))));
+      const candidate = partial.modelVision.trim();
+      this.modelVision = assertAllowedModel(candidate);
     }
     if (partial.visionDelayMs !== undefined && Number.isFinite(Number(partial.visionDelayMs))) {
       this.visionDelayMs = Math.max(0, Math.min(60000, Math.round(Number(partial.visionDelayMs))));
@@ -1130,26 +1184,21 @@ export class AIWorldBuilderClient {
       }
     }
 
-    this.availableModels = collected;
-    if (collected.length > 0) {
-      if (!collected.some((m) => m.id === this.modelPlan)) {
-        const preferred =
-          collected.find((m) => /flash/i.test(m.id)) ||
-          collected.find((m) => /pro/i.test(m.id)) ||
-          collected[0];
-        this.modelPlan = preferred.id;
+    const freeOnlyModels = filterAllowedFreeModels(collected);
+    this.availableModels = freeOnlyModels;
+    if (freeOnlyModels.length > 0) {
+      if (!freeOnlyModels.some((m) => m.id === this.modelPlan)) {
+        this.modelPlan = freeOnlyModels[0].id;
       }
-      if (!collected.some((m) => m.id === this.modelVision)) {
+      if (!freeOnlyModels.some((m) => m.id === this.modelVision)) {
         const preferredVision =
-          collected.find((m) => m.supportsVision && /flash/i.test(m.id)) ||
-          collected.find((m) => m.supportsVision) ||
-          collected[0];
+          freeOnlyModels.find((m) => m.supportsVision) || freeOnlyModels[0];
         this.modelVision = preferredVision.id;
       }
       this._persistSettings();
     }
     this._notifyChange();
-    return collected;
+    return freeOnlyModels;
   }
 
   async testConnection() {
@@ -1192,6 +1241,15 @@ export class AIWorldBuilderClient {
     }
   }
 
+  getDailyQuotaInfo() {
+    const usage = readFreeQuotaUsage(this.storage, this.projectId);
+    return {
+      ...usage,
+      limit: this.dailyLimit,
+      remaining: Math.max(0, this.dailyLimit - usage.count),
+    };
+  }
+
   async _callGenerateContent({
     model,
     systemInstruction,
@@ -1200,19 +1258,109 @@ export class AIWorldBuilderClient {
     simplifiedSchema = null,
     timeoutMs = 60000,
     maxRetries = 3,
-    maxOutputTokensOverride = null,
     isVision = false,
   }) {
     const apiKey = this._requireApiKey();
     const fetchFn = this._requireFetch();
-    const activeModel = (model || DEFAULT_PLAN_MODEL).replace(/^models\//, '');
+    const primaryModel = assertAllowedModel(model || DEFAULT_PLAN_MODEL);
+
+    const quota = this.getDailyQuotaInfo();
+    if (this.dailyLimit > 0 && quota.count >= this.dailyLimit) {
+      const qErr = new Error(
+        `Đã chạm hạn mức an toàn miễn phí hôm nay (${quota.count}/${this.dailyLimit} request cho project ${this.projectId}).`
+      );
+      qErr.code = 'FREE_QUOTA_REACHED';
+      throw qErr;
+    }
+
+    const queue = this.enableFallbackChain
+      ? [primaryModel, ...getFallbackModels(primaryModel, this.availableModels)]
+      : [primaryModel];
+    const tried = new Set();
+
+    let lastError = null;
+    let firstOverloadOrQuotaError = null;
+
+    while (queue.length > 0) {
+      const candidate = queue.shift();
+      if (!candidate || tried.has(candidate)) continue;
+      tried.add(candidate);
+      const activeModel = assertAllowedModel(candidate);
+
+      try {
+        const hasFallbackRemaining = this.enableFallbackChain && queue.length > 0;
+        return await this._callSingleModel({
+          activeModel,
+          apiKey,
+          fetchFn,
+          systemInstruction,
+          userParts,
+          schema,
+          simplifiedSchema,
+          timeoutMs,
+          maxRetries: hasFallbackRemaining ? 0 : maxRetries,
+          isVision,
+        });
+      } catch (err) {
+        lastError = err;
+        if (err?.code === 'SERVER_OVERLOADED' || err?.code === 'RATE_LIMIT') {
+          if (!firstOverloadOrQuotaError) firstOverloadOrQuotaError = err;
+        }
+
+        const isFallbackable =
+          err?.code === 'SERVER_OVERLOADED' ||
+          err?.code === 'RATE_LIMIT' ||
+          err?.code === 'MODEL_NOT_FOUND';
+
+        if (!this.enableFallbackChain || !isFallbackable) {
+          throw err;
+        }
+
+        // On 404, _callSingleModel refreshes this.availableModels via listModels().
+        // Dynamically steer remaining fallback candidates toward live free models.
+        if (
+          err?.code === 'MODEL_NOT_FOUND' &&
+          Array.isArray(this.availableModels) &&
+          this.availableModels.length > 0
+        ) {
+          const liveSet = new Set(this.availableModels.map((m) => m.id));
+          const liveFallback = getFallbackModels(activeModel, this.availableModels).filter(
+            (id) => !tried.has(id)
+          );
+          const remainingLive = queue.filter((id) => liveSet.has(id) && !tried.has(id));
+          queue.length = 0;
+          for (const id of [...liveFallback, ...remainingLive]) {
+            if (!tried.has(id) && !queue.includes(id)) {
+              queue.push(id);
+            }
+          }
+        }
+      }
+    }
+    throw lastError?.code === 'MODEL_NOT_FOUND' && firstOverloadOrQuotaError
+      ? firstOverloadOrQuotaError
+      : lastError;
+  }
+
+  async _callSingleModel({
+    activeModel,
+    apiKey,
+    fetchFn,
+    systemInstruction,
+    userParts,
+    schema = null,
+    simplifiedSchema = null,
+    timeoutMs = 60000,
+    maxRetries = 3,
+    isVision = false,
+  }) {
+    assertAllowedModel(activeModel);
     const url = `${GEMINI_API_BASE}/models/${encodeURIComponent(activeModel)}:generateContent`;
 
     let schemaMode = this.getSchemaMode(activeModel);
     let activeSchema = schema;
     let usedSimplified = false;
 
-    const effectiveMaxTokens = maxOutputTokensOverride || this.maxOutputTokens;
     const totalAttempts = Math.max(1, maxRetries + 1);
     let retryCount = 0;
 
@@ -1220,8 +1368,6 @@ export class AIWorldBuilderClient {
       const generationConfig = buildGenerationConfig({
         schemaMode,
         schema: activeSchema,
-        temperature: this.temperature,
-        maxOutputTokens: effectiveMaxTokens,
       });
 
       const body = {
@@ -1235,6 +1381,7 @@ export class AIWorldBuilderClient {
       const timer = setTimeout(() => controller.abort(), timeoutMs);
 
       this.stats.requests += 1;
+      incrementFreeQuotaUsage(this.storage, this.projectId);
       this._notifyChange();
 
       try {
@@ -1288,8 +1435,8 @@ export class AIWorldBuilderClient {
 
           // 404 stale model -> clear & refresh model list
           if (response.status === 404) {
-            if (isVision) this.modelVision = '';
-            else this.modelPlan = '';
+            if (isVision) this.modelVision = DEFAULT_VISION_MODEL;
+            else this.modelPlan = DEFAULT_PLAN_MODEL;
             this._persistSettings();
             try {
               await this.listModels();
@@ -1419,7 +1566,6 @@ export class AIWorldBuilderClient {
       simplifiedSchema: SIMPLIFIED_BUILD_PLAN_SCHEMA,
       timeoutMs: ctx.timeoutMs || 60000,
       maxRetries: ctx.maxRetries ?? 3,
-      maxOutputTokensOverride: ctx.maxOutputTokens || null,
       isVision: false,
     });
 
@@ -1436,7 +1582,7 @@ export class AIWorldBuilderClient {
     } catch (parseErr) {
       const wrapped = new Error(
         res.truncated
-          ? `Phản hồi JSON bị cắt ngắn vì đạt giới hạn token (finishReason = MAX_TOKENS). Hãy tăng Max Output Tokens hoặc thử lại.`
+          ? `Phản hồi JSON bị cắt ngắn vì đạt giới hạn token (finishReason = MAX_TOKENS). Hãy thu gọn yêu cầu hoặc thử lại.`
           : parseErr.message
       );
       wrapped.code = res.truncated ? 'MAX_TOKENS_TRUNCATED' : 'INVALID_JSON';
@@ -1471,13 +1617,11 @@ export class AIWorldBuilderClient {
     const repairText = buildRepairUserText({
       ctx,
       errors,
+      warnings: ctx.warnings || [],
+      skippedOps: ctx.skippedOps || [],
       rawResponse: ctx.rawText || '',
       invalidPlan: ctx.invalidPlan || null,
     });
-
-    const bumpedMaxTokens = ctx.truncated
-      ? Math.min(32768, Math.max(16384, this.maxOutputTokens * 2))
-      : null;
 
     const res = await this._callGenerateContent({
       model: ctx.model || this.modelPlan || DEFAULT_PLAN_MODEL,
@@ -1487,7 +1631,6 @@ export class AIWorldBuilderClient {
       simplifiedSchema: SIMPLIFIED_BUILD_PLAN_SCHEMA,
       timeoutMs: ctx.timeoutMs || 60000,
       maxRetries: ctx.maxRetries ?? 2,
-      maxOutputTokensOverride: bumpedMaxTokens,
       isVision: false,
     });
 

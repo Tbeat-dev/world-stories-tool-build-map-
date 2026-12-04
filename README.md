@@ -1,4 +1,4 @@
-<img width="512" height="512" alt="image" src="https://github.com/user-attachments/assets/c26c8baa-83ef-429c-94ed-a4aded851ff8" /><div align="center">
+
 
 # 🌍 T-BEAT STUDIO · World Editor (`WorldStories`)
 

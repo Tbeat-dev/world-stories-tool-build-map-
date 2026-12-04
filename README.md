@@ -1,4 +1,4 @@
-<div align="center">
+<img width="512" height="512" alt="image" src="https://github.com/user-attachments/assets/c26c8baa-83ef-429c-94ed-a4aded851ff8" /><div align="center">
 
 # 🌍 T-BEAT STUDIO · World Editor (`WorldStories`)
 
@@ -14,7 +14,7 @@
 
 ---
 
-## ✨ Tính năng nổi bật
+##  Tính năng nổi bật
 
 | Nhóm | Tính năng đã hoàn thiện |
 |---|---|
@@ -28,7 +28,7 @@
 
 ---
 
-## 🏗️ Kiến trúc bất biến
+## Kiến trúc bất biến
 
 Mọi thay đổi dữ liệu trong ứng dụng đều tuân theo luồng một chiều qua `CommandManager` để đảm bảo **không bao giờ rò rỉ tham chiếu mồ côi (orphan)** và hỗ trợ **Undo/Redo** toàn phần:
 
@@ -52,7 +52,7 @@ flowchart LR
 
 ---
 
-## 🚀 Cài đặt & Chạy nhanh
+## Cài đặt & Chạy nhanh
 
 ### Yêu cầu
 - **Node.js** `>= 20` (khuyến nghị `22+` hoặc `24`)
@@ -135,7 +135,7 @@ Mở trình duyệt tại **`http://localhost:3000`**.
 
 ---
 
-## 🧪 Kiểm thử & Chất lượng
+## Kiểm thử & Chất lượng
 
 Dự án đi kèm 2 tầng kiểm thử độc lập:
 

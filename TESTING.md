@@ -15,9 +15,10 @@ npm run test:selftest
 ```
 
 The browser suite opens the editor, selects the Console panel, clicks **Run
-Self-Test**, and fails if any of the 137 cases fail or if the default library
-model cannot load in the Three.js viewport. The suite uses SwiftShader so it can
-run without a hardware GPU.
+Self-Test**, and fails if any of the 156 cases fail or if the default library
+model cannot load in the Three.js viewport. The Open World cases include
+100,000-object Outliner virtualization and indexed search. The suite uses
+SwiftShader so it can run without a hardware GPU.
 
 Production checks:
 

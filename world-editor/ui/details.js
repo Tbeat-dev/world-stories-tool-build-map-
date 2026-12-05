@@ -13,6 +13,9 @@
 import * as THREE from 'three';
 import {
   AssignObjectMaterialCommand,
+  DeleteFoliageInstancesCommand,
+  DemoteObjectToFoliageCommand,
+  PromoteFoliageInstanceCommand,
   ChangeObjectZoneCommand,
   DuplicateObjectCommand,
   ReparentObjectCommand,
@@ -181,6 +184,50 @@ export class DetailsController {
     const obj = selectedId ? ws.getObject(selectedId) : null;
 
     if (!obj) {
+      const selectedInstance = ws.getSelectedInstance();
+      const instanceGroup = selectedInstance ? ws.getInstanceGroupSummary(selectedInstance.groupId) : null;
+      if (selectedInstance && instanceGroup) {
+        if (ui.el.inspectorHeaderEdit) ui.el.inspectorHeaderEdit.style.display = 'none';
+        if (ui.el.btnInspectorLock) ui.el.btnInspectorLock.style.display = 'none';
+        if (ui.el.inspectorTabs) ui.el.inspectorTabs.style.display = 'none';
+        const instanceData = ws.getInstanceData(selectedInstance.groupId, selectedInstance.instanceId);
+        body.innerHTML = '';
+        const card = document.createElement('div');
+        card.className = 'inspector-empty';
+        card.innerHTML = `${ICONS.grid}<span>Foliage Instance</span>`;
+        const info = document.createElement('div');
+        info.className = 'field-row';
+        info.textContent = `Group ${instanceGroup.groupId} · Cell ${instanceGroup.cellKey} · ${ui.worldState.getAsset(instanceGroup.assetId)?.name || instanceGroup.assetId}`;
+        body.append(card, info);
+        const pos = document.createElement('div');
+        pos.className = 'field-row';
+        pos.textContent = instanceData
+          ? `Position: ${instanceData.transform[0].toFixed(2)}, ${instanceData.transform[1].toFixed(2)}, ${instanceData.transform[2].toFixed(2)}`
+          : 'Instance data unavailable';
+        body.appendChild(pos);
+        const actions = document.createElement('div');
+        actions.className = 'field-row';
+        const promote = document.createElement('button');
+        promote.type = 'button';
+        promote.textContent = 'Promote to Object';
+        promote.addEventListener('click', () => {
+          try { ui.commandManager.execute(new PromoteFoliageInstanceCommand(selectedInstance)); }
+          catch (error) { ui.showToast(error.message, true); }
+        });
+        const erase = document.createElement('button');
+        erase.type = 'button';
+        erase.className = 'danger';
+        erase.textContent = 'Erase Instance';
+        erase.addEventListener('click', () => {
+          try {
+            ui.commandManager.execute(new DeleteFoliageInstancesCommand({ instances: [selectedInstance] }));
+            ws.setSelectedInstance(null);
+          } catch (error) { ui.showToast(error.message, true); }
+        });
+        actions.append(promote, erase);
+        body.appendChild(actions);
+        return;
+      }
       if (ui.selectedWorldEntity && ui.renderWorldEntityInspector(body)) {
         return;
       }
@@ -703,12 +750,53 @@ export class DetailsController {
     );
     if (hierAcc) body.appendChild(hierAcc);
 
-    // 5. Zone & Collision Section
+    // 5. Region, Layer, Cell & Collision Section
     const zones = ws.getZones();
     const zcAcc = this._buildAccordion(
       'zoneCollision',
-      'Zone',
+      ws.isOpenWorld ? 'World Partition' : 'Zone',
       (accBody) => {
+        if (ws.isOpenWorld) {
+          const regionNames = ws.getRegionIdsAt(obj.transform.position)
+            .map((regionId) => ws.getRegion(regionId)?.name || regionId);
+          const regionRow = document.createElement('div');
+          regionRow.className = 'field-row';
+          regionRow.dataset.searchTerms = 'region biome area';
+          regionRow.innerHTML = `<div class="input-prefix-wrap"><span class="input-prefix">Region</span><span class="readonly-value">${regionNames.length ? regionNames.map((name) => ui._escape(name)).join(', ') : '—'}</span></div>`;
+          const cellRow = document.createElement('div');
+          cellRow.className = 'field-row';
+          cellRow.dataset.searchTerms = 'cell partition';
+          cellRow.innerHTML = `<div class="input-prefix-wrap"><span class="input-prefix">Cell</span><span class="readonly-value">${ui._escape(obj.cellKey || 'unknown')}</span></div>`;
+          const layerRow = document.createElement('div');
+          layerRow.className = 'field-row';
+          layerRow.dataset.searchTerms = 'layer organization';
+          const layerWrap = document.createElement('div');
+          layerWrap.className = 'input-prefix-wrap';
+          layerWrap.innerHTML = '<span class="input-prefix">Layer</span>';
+          const layerSelect = document.createElement('select');
+          layerSelect.id = 'inspector-layer';
+          for (const layer of ws.getLayers()) {
+            const option = document.createElement('option');
+            option.value = layer.layerId;
+            option.textContent = `${layer.name}${layer.locked ? ' (Locked)' : ''}`;
+            option.disabled = Boolean(layer.locked && layer.layerId !== obj.layerId);
+            layerSelect.appendChild(option);
+          }
+          layerSelect.value = obj.layerId;
+          layerSelect.addEventListener('change', () => {
+            try {
+              ui.commandManager.execute(new UpdateObjectCommand({
+                objectId: obj.objectId,
+                patch: { layerId: layerSelect.value },
+              }));
+            } catch (error) {
+              ui.showToast(error.message, true);
+            }
+          });
+          layerWrap.appendChild(layerSelect);
+          layerRow.appendChild(layerWrap);
+          accBody.append(regionRow, layerRow, cellRow);
+        } else {
         const zoneRow = document.createElement('div');
         zoneRow.className = 'field-row';
         zoneRow.dataset.searchTerms = 'zone area level';
@@ -744,6 +832,7 @@ export class DetailsController {
         zoneWrap.append(zonePrefix, zoneSelect);
         zoneRow.appendChild(zoneWrap);
         accBody.appendChild(zoneRow);
+        }
 
         if (!isContainer) {
           const col = obj.collision || { type: 'box', size: [1, 1, 1] };
@@ -860,6 +949,21 @@ export class DetailsController {
       { searchTerms: 'tags metadata building floors' }
     );
     if (metaAcc) body.appendChild(metaAcc);
+
+    if (ws.isOpenWorld && obj.type === 'object' && obj.assetId && !obj.parentId && !obj.materialRef) {
+      const row = document.createElement('div');
+      row.className = 'field-row';
+      const demote = document.createElement('button');
+      demote.type = 'button';
+      demote.textContent = 'Demote to Foliage Instance';
+      demote.disabled = ws.isLayerLocked(obj.layerId);
+      demote.addEventListener('click', () => {
+        try { ui.commandManager.execute(new DemoteObjectToFoliageCommand({ objectId: obj.objectId })); }
+        catch (error) { ui.showToast(error.message, true); }
+      });
+      row.appendChild(demote);
+      body.appendChild(row);
+    }
 
     if (this.searchQuery && body.children.length === 0) {
       const empty = document.createElement('div');

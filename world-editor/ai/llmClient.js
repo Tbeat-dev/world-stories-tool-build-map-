@@ -13,6 +13,8 @@ import {
   BUILD_PLAN_SCHEMA,
   SCHEMA_MODES,
   SIMPLIFIED_BUILD_PLAN_SCHEMA,
+  SIMPLIFIED_WORLD_BLUEPRINT_SCHEMA,
+  WORLD_BLUEPRINT_SCHEMA,
   buildGenerationConfig,
 } from './schemas.js';
 import {
@@ -31,6 +33,11 @@ import {
   buildGeneratorCatalogForLLM,
   normalizeSmartGenerateConfig,
 } from './generators/registry.js';
+import { createMockWorldBlueprint } from './worldBlueprint.js';
+import {
+  AI_BUILDER_ART_DIRECTION_PROFILE,
+  AI_BUILDER_ART_DIRECTION_SKILL,
+} from './artDirectionSkill.js';
 
 export {
   ALLOWED_FREE_MODELS,
@@ -49,7 +56,7 @@ const STORAGE_SETTINGS_KEY = 'tbeat_ai_settings_v1';
 const STORAGE_OPTIN_SECRET_KEY = 'tbeat_ai_optin_secret_v1';
 const STORAGE_SCHEMA_MODE_KEY = 'tbeat_ai_schema_mode_v1';
 
-export const SYSTEM_PROMPT = `Bạn là kiến trúc sư thế giới 3D cho T-BEAT STUDIO.
+const BUILD_PLAN_SYSTEM_PROMPT = `Bạn là kiến trúc sư thế giới 3D cho T-BEAT STUDIO.
 NHIỆM VỤ: Đọc yêu cầu của người dùng, danh sách Asset Catalog (chỉ dùng assetId có trong danh sách) và World Summary, rồi trả về DUY NHẤT một JSON Build Plan hợp lệ (KHÔNG kèm markdown fence, KHÔNG giải thích thừa).
 
 QUY TẮC BẮT BUỘC:
@@ -81,10 +88,14 @@ CẤU TRÚC JSON TRẢ VỀ:
   "missing": []
 }`;
 
-export const REPAIR_SYSTEM_PROMPT = `Bạn là trình sửa lỗi JSON Build Plan cho T-BEAT STUDIO.
+export const SYSTEM_PROMPT = `${BUILD_PLAN_SYSTEM_PROMPT}\n\n${AI_BUILDER_ART_DIRECTION_SKILL}`;
+
+const REPAIR_BUILD_PLAN_SYSTEM_PROMPT = `Bạn là trình sửa lỗi JSON Build Plan cho T-BEAT STUDIO.
 NHIỆM VỤ: Nhận Build Plan bị lỗi (hoặc JSON bị hỏng/lỗi schema/sai assetId/op không hợp lệ) cùng danh sách lỗi chi tiết và Asset Catalog hợp lệ.
 Lưu ý: region.type trong scatter/avoid chỉ dùng "rect" (center [x,z], size [w,d]) hoặc "circle" (center [x,z], radius). Với nhà lắp ghép nhiều mảnh hãy dùng op "modular_building".
 Hãy trả về DUY NHẤT một JSON Build Plan ĐÃ SỬA HỢP LỆ (chỉ dùng assetId có trong Asset Catalog, đúng kiểu số hữu hạn, đúng bounds, <= 40 ops). Không kèm markdown fence hay giải thích.`;
+
+export const REPAIR_SYSTEM_PROMPT = `${REPAIR_BUILD_PLAN_SYSTEM_PROMPT}\n\n${AI_BUILDER_ART_DIRECTION_SKILL}`;
 
 export const VISION_SYSTEM_PROMPT = `Bạn là hệ thống phân loại Asset 3D cho T-BEAT STUDIO.
 Quan sát các ảnh chụp model 3D được cung cấp và trả về DUY NHẤT JSON đúng schema:
@@ -98,6 +109,14 @@ Quan sát các ảnh chụp model 3D được cung cấp và trả về DUY NH�
   "confidence": 0.9,
   "description": "Mô tả ngắn gọn model"
 }`;
+
+const WORLD_BLUEPRINT_BASE_SYSTEM_PROMPT = `You are the macro world planner for a continuous 3D world.
+Return only one valid JSON WorldBlueprint, with no markdown or extra explanation.
+The biome grid rows run north to south. Use only biome names in the schema. Settlements use in-world X/Z coordinates; roads connect two settlement names; rivers use an in-world X/Z polyline; Regions use simple polygons that do not self-intersect.
+Keep every coordinate inside the supplied worldBounds. Do not emit detailed Object placements here. The app will divide this macro plan into Cells and ask for a separate local Build Plan using neighboring biome labels, clipped road/river segments, and a stable per-Cell seed.
+Keep the grid at or below 32x32, with at most 64 settlements, 256 roads, 128 rivers, and 64 Regions.`;
+
+export const WORLD_BLUEPRINT_SYSTEM_PROMPT = `${WORLD_BLUEPRINT_BASE_SYSTEM_PROMPT}\n\n${AI_BUILDER_ART_DIRECTION_SKILL}`;
 
 export function maskApiKey(key) {
   const clean = String(key || '').trim();
@@ -487,6 +506,28 @@ export function buildMockPlan({
   smartGenerate = null,
 } = {}) {
   const catalog = Array.isArray(assetCatalog) ? assetCatalog : [];
+  const sg = smartGenerate ? normalizeSmartGenerateConfig(smartGenerate) : null;
+  if (catalog.length === 0 && sg?.enabled && sg.groups.terrain_ground) {
+    const bounds = targetZone?.bounds || { min: [-40, 0, -40], max: [40, 30, 40] };
+    const lower = `${prompt} ${refineInstruction}`.toLowerCase();
+    const hills = /hill|mountain|hills|mountains|đồi|núi/i.test(lower);
+    const size = [Math.max(1, bounds.max[0] - bounds.min[0]), Math.max(1, bounds.max[2] - bounds.min[2])];
+    const center = [(bounds.min[0] + bounds.max[0]) / 2, (bounds.min[2] + bounds.max[2]) / 2];
+    return {
+      planId: `plan_${Number(seed) || 12345}`,
+      summary: `Biome foundation: ${String(prompt).slice(0, 72)}`,
+      seed: Number(seed) || 12345,
+      target: { mode, zoneId: targetZone?.zoneId || null, zoneName: targetZone?.name || 'World Cell', bounds: { min: [...bounds.min], max: [...bounds.max] } },
+      ops: [{
+        op: 'generate',
+        generator: hills ? 'terrain' : 'ground',
+        params: hills
+          ? { size, center, resolution: 65, maxHeight: 24, palette: 'meadow', waterLevel: null }
+          : { size, center, preset: 'grass', tile: 4, edgeFade: 4 },
+      }],
+      missing: [],
+    };
+  }
   if (catalog.length === 0) {
     throw new Error('Asset Library đang trống, không thể tạo Plan mẫu.');
   }
@@ -556,7 +597,6 @@ export function buildMockPlan({
   const wantsWater = /hồ|biển|sông|suối|đầm|nước|lake|sea|river|swamp|water/i.test(lower);
   const wantsBridgeOrTower = /cầu|tháp|tượng|bridge|tower|statue/i.test(lower);
 
-  const sg = smartGenerate ? normalizeSmartGenerateConfig(smartGenerate) : null;
   if (sg && sg.enabled) {
     if (sg.groups.terrain_ground) {
       if (wantsHill) {
@@ -876,26 +916,34 @@ function buildPlanUserText({
   prompt,
   mode,
   targetZone,
+  targetArea,
+  targetBounds,
   worldSummary,
   assetCatalog,
   seed,
   currentPlan,
   refineInstruction,
   smartGenerate = null,
+  blueprintCell = null,
 }) {
   const sgCatalogText =
     smartGenerate && smartGenerate.enabled
       ? buildGeneratorCatalogForLLM(smartGenerate)
       : '';
   const payload = {
-    requestType: currentPlan && refineInstruction ? 'refine_plan' : 'generate_plan',
+    requestType: blueprintCell ? 'generate_blueprint_cell' : currentPlan && refineInstruction ? 'refine_plan' : 'generate_plan',
     prompt: String(prompt || '').trim(),
+    artDirectionProfile: AI_BUILDER_ART_DIRECTION_PROFILE,
+    userStyleOverridesDefault: true,
     mode,
     seed: Number(seed) || 12345,
     targetZone: targetZone || null,
+    targetArea: targetArea || null,
+    targetBounds: targetBounds || null,
     worldSummary: worldSummary || {},
     smartGenerateEnabled: Boolean(smartGenerate?.enabled),
     assetCatalog: Array.isArray(assetCatalog) ? assetCatalog : [],
+    ...(blueprintCell ? { blueprintCell } : {}),
   };
   if (currentPlan && refineInstruction) {
     payload.currentPlan = currentPlan;
@@ -906,6 +954,32 @@ function buildPlanUserText({
     (sgCatalogText ? `${sgCatalogText}\n\n` : '') +
     JSON.stringify(payload, null, 2)
   );
+}
+
+function buildWorldBlueprintUserText({ prompt, seed, worldSettings, worldSummary }) {
+  const origin = worldSettings?.worldOrigin || [0, 0];
+  const size = worldSettings?.worldSize || [4096, 4096];
+  const payload = {
+    requestType: 'world_blueprint',
+    prompt: String(prompt || '').trim(),
+    artDirectionProfile: AI_BUILDER_ART_DIRECTION_PROFILE,
+    userStyleOverridesDefault: true,
+    worldSeed: Number(seed) >>> 0,
+    worldBounds: {
+      min: [origin[0] - size[0] / 2, origin[1] - size[1] / 2],
+      max: [origin[0] + size[0] / 2, origin[1] + size[1] / 2],
+    },
+    worldSummary: worldSummary || {},
+    outputRules: {
+      maxGrid: [32, 32],
+      gridRows: 'north-to-south',
+      roadEndpoints: 'settlement names',
+      riverCoordinates: 'world-space X/Z',
+      regionPolygons: 'simple, non-self-intersecting, in-world X/Z',
+      noDetailedObjects: true,
+    },
+  };
+  return `Create a coarse WorldBlueprint from this request. Return one JSON object only.\n\n${JSON.stringify(payload, null, 2)}`;
 }
 
 function buildRepairUserText({
@@ -924,6 +998,8 @@ function buildRepairUserText({
         mode: ctx?.mode || 'new_zone',
         seed: Number(ctx?.seed) || 12345,
         targetZone: ctx?.targetZone || null,
+        targetArea: ctx?.targetArea || null,
+        targetBounds: ctx?.targetBounds || null,
         worldSummary: ctx?.worldSummary || {},
         assetCatalog: Array.isArray(ctx?.assetCatalog) ? ctx.assetCatalog : [],
         validationErrors: Array.isArray(errors) ? errors : [String(errors || 'Unknown error')],
@@ -1770,6 +1846,52 @@ export class AIWorldBuilderClient {
       wrapped.usage = res.usage;
       wrapped.model = res.model;
       throw wrapped;
+    }
+  }
+
+  async generateWorldBlueprint(ctx = {}) {
+    if (this._provider === 'mock') {
+      const blueprint = createMockWorldBlueprint({
+        prompt: ctx.prompt,
+        worldSettings: ctx.worldSettings,
+        seed: ctx.seed,
+      });
+      return {
+        blueprint,
+        raw: JSON.stringify(blueprint),
+        model: 'mock-offline',
+        isMock: true,
+        usage: { promptTokenCount: 0, candidatesTokenCount: 0, totalTokenCount: 0 },
+      };
+    }
+
+    const result = await this._callGenerateContent({
+      model: ctx.model || this.modelPlan || DEFAULT_PLAN_MODEL,
+      systemInstruction: WORLD_BLUEPRINT_SYSTEM_PROMPT,
+      userParts: [{ text: buildWorldBlueprintUserText(ctx) }],
+      schema: WORLD_BLUEPRINT_SCHEMA,
+      simplifiedSchema: SIMPLIFIED_WORLD_BLUEPRINT_SCHEMA,
+      timeoutMs: ctx.timeoutMs || 60000,
+      maxRetries: ctx.maxRetries ?? 3,
+      isVision: false,
+    });
+    try {
+      return {
+        blueprint: parsePlanResponse(result.raw),
+        raw: result.raw,
+        model: result.model,
+        schemaMode: result.schemaMode,
+        truncated: result.truncated,
+        usage: result.usage,
+      };
+    } catch (parseError) {
+      const error = new Error(parseError.message || 'Invalid WorldBlueprint JSON.');
+      error.code = result.truncated ? 'MAX_TOKENS_TRUNCATED' : 'INVALID_JSON';
+      error.rawText = result.raw;
+      error.truncated = result.truncated;
+      error.usage = result.usage;
+      error.model = result.model;
+      throw error;
     }
   }
 

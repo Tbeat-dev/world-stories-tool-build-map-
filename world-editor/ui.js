@@ -9,22 +9,29 @@ import * as THREE from 'three';
 import {
   AddAssetCommand,
   ApplyBuildPlanCommand,
+  ApplyWorldBlueprintCellBatchCommand,
+  ApplyWorldBlueprintCommand,
   ArrayPlacementCommand,
   AssignObjectMaterialCommand,
   ChangeObjectZoneCommand,
   CreateBuildingCommand,
   CreateLightCommand,
+  CreateLayerCommand,
   CreateMaterialCommand,
   CreateObjectCommand,
+  CreateRegionCommand,
   CreatePrefabCommand,
   CreateSpawnPointCommand,
   CreateTerrainCommand,
+  CreateTerrainTileSetCommand,
+  ConvertLegacyTerrainToTilesCommand,
   CreateTriggerCommand,
   CreateZoneCommand,
   DeleteBuildPlanObjectsCommand,
   DeleteLightCommand,
   DeleteMaterialCommand,
   DeleteObjectsCommand,
+  DeleteRegionCommand,
   DeletePrefabCommand,
   DeleteSpawnPointCommand,
   DeleteTerrainCommand,
@@ -72,6 +79,7 @@ import {
 import { AIBuilderPreview } from './ai/preview.js';
 import { AISettingsController } from './ui/aiSettings.js';
 import {
+  collectAreaReplaceTargets,
   collectZoneReplaceTargets,
   isAiObject,
   isEditedAiObject,
@@ -85,7 +93,9 @@ import {
 import {
   atomicSaveProject,
   checkCrashRecovery,
+  createMigrationBackup,
   deletePhysicalFileFromDirectoryHandle,
+  downloadMigrationBackup,
   downloadWorldJSON,
   isPhysicalDeleteSupported,
   listCheckpoints,
@@ -96,9 +106,20 @@ import {
   setCleanExitFlag,
   writeAutoSave,
 } from './storage.js';
+import { downloadWorldCellsZip, importWorldCellsZip } from './zipArchive.js';
+import { dryRunZoneWorldMigration, migrateZoneWorldToV2 } from './migration.js';
+import { getTerrainTileKeys } from './terrainTiles.js';
 import { ICONS, STRINGS, resolveCssVarHex } from './strings.js';
 import { ThumbnailManager } from './thumbnails.js';
 import { validateWorld } from './validation.js';
+import {
+  buildWorldBlueprintCellJobs,
+  createMockWorldBlueprint,
+  hashWorldSeed,
+  resolveWorldBlueprintRoads,
+  validateWorldBlueprint,
+} from './ai/worldBlueprint.js';
+import { mergeExpandedCellPlans, WorldBlueprintCellQueue } from './ai/worldBlueprintQueue.js';
 import { ContentBrowserController } from './ui/contentBrowser.js';
 import { DetailsController } from './ui/details.js';
 import { LayoutManager } from './ui/layout.js';
@@ -131,6 +152,7 @@ export class EditorUI {
     this.searchQuery = '';
     this.filterType = 'all';
     this.filterZone = 'all';
+    this.filterLayer = 'all';
     this.filterAsset = 'all';
     this.assetSearchQuery = '';
     this.assetTypeFilter = 'all';
@@ -175,6 +197,9 @@ export class EditorUI {
     });
     this.aiPreview = new AIBuilderPreview({ viewport, worldState });
     this._aiGenerating = false;
+    this._worldBlueprintPreview = null;
+    this._worldBlueprintQueue = null;
+    this._blueprintBatchRunning = false;
     this._aiLastError = '';
     this._aiLastErrorMeta = null;
     this._measuredAssets = new Set();
@@ -304,9 +329,15 @@ export class EditorUI {
       btnMaterialsMgr: document.getElementById('btn-materials-mgr'),
       btnPrefabsMgr: document.getElementById('btn-prefabs-mgr'),
       btnTerrainBrush: document.getElementById('btn-terrain-brush'),
+      btnFoliageBrush: document.getElementById('btn-foliage-brush'),
       btnSnapTerrain: document.getElementById('btn-snap-terrain'),
       btnToggleCollision: document.getElementById('btn-toggle-collision'),
       terrainBrushBar: document.getElementById('terrain-brush-bar'),
+      foliageBrushBar: document.getElementById('foliage-brush-bar'),
+      foliageBrushMode: document.getElementById('foliage-brush-mode'),
+      foliageAssetSelect: document.getElementById('foliage-asset-select'),
+      foliageRadius: document.getElementById('foliage-radius-input'),
+      foliageDensity: document.getElementById('foliage-density-input'),
       brushModeSelect: document.getElementById('brush-mode-select'),
       brushRadiusInput: document.getElementById('brush-radius-input'),
       brushStrengthInput: document.getElementById('brush-strength-input'),
@@ -319,6 +350,7 @@ export class EditorUI {
       btnExportJson: document.getElementById('btn-export-json'),
       btnLoad: document.getElementById('btn-load'),
       inputLoadJson: document.getElementById('input-load-json'),
+      inputLoadZip: document.getElementById('input-load-zip'),
       btnVpOptions: document.getElementById('btn-vp-options'),
       btnVpCamera: document.getElementById('btn-vp-camera'),
       btnVpLit: document.getElementById('btn-vp-lit'),
@@ -334,6 +366,7 @@ export class EditorUI {
       btnRunSelfTest: document.getElementById('btn-run-selftest'),
       btnBottomSelfTest: document.getElementById('btn-bottom-selftest'),
       btnRunGame: document.getElementById('btn-run-game'),
+      btnWorldMap: document.getElementById('btn-world-map'),
       btnAxisX: document.getElementById('btn-axis-x'),
       btnAxisY: document.getElementById('btn-axis-y'),
       btnAxisZ: document.getElementById('btn-axis-z'),
@@ -357,9 +390,15 @@ export class EditorUI {
       btnEditZone: document.getElementById('btn-edit-zone'),
       btnDupZone: document.getElementById('btn-dup-zone'),
       btnDelZone: document.getElementById('btn-del-zone'),
+      btnAddLayer: document.getElementById('btn-add-layer'),
+      activeLayerSelect: document.getElementById('active-layer-select'),
+      btnAddRegion: document.getElementById('btn-add-region'),
+      btnDeleteRegion: document.getElementById('btn-delete-region'),
       hierarchySearch: document.getElementById('hierarchy-search'),
       filterType: document.getElementById('filter-type'),
       filterZone: document.getElementById('filter-zone'),
+      filterLayer: document.getElementById('filter-layer'),
+      outlinerGroupBy: document.getElementById('outliner-group-by'),
       filterAsset: document.getElementById('filter-asset'),
       rootDropzone: document.getElementById('root-dropzone'),
       hierarchyList: document.getElementById('hierarchy-list'),
@@ -410,6 +449,9 @@ export class EditorUI {
       aiTargetMode: document.getElementById('ai-target-mode'),
       aiTargetZoneRow: document.getElementById('ai-target-zone-row'),
       aiTargetZone: document.getElementById('ai-target-zone'),
+      aiTargetAreaRow: document.getElementById('ai-target-area-row'),
+      aiTargetArea: document.getElementById('ai-target-area'),
+      aiTargetRadius: document.getElementById('ai-target-radius'),
       aiSeedInput: document.getElementById('ai-seed-input'),
       btnAiRandomSeed: document.getElementById('btn-ai-random-seed'),
       btnAiToggleKey: document.getElementById('btn-ai-toggle-key'),
@@ -417,10 +459,13 @@ export class EditorUI {
       btnAiTestConn: document.getElementById('btn-ai-test-conn'),
       btnAiRefreshModels: document.getElementById('btn-ai-refresh-models'),
       btnAiGenerate: document.getElementById('btn-ai-generate'),
+      btnAiWorldBlueprint: document.getElementById('btn-ai-world-blueprint'),
+      btnAiWorldBlueprintSample: document.getElementById('btn-ai-world-blueprint-sample'),
       btnAiCancel: document.getElementById('btn-ai-cancel'),
       btnAiMockPlan: document.getElementById('btn-ai-mock-plan'),
       btnAiLoadPack: document.getElementById('btn-ai-load-pack'),
       aiPlanPreviewHost: document.getElementById('ai-plan-preview'),
+      aiWorldBlueprintPreviewHost: document.getElementById('ai-world-blueprint-preview'),
       aiHistoryCount: document.getElementById('ai-history-count'),
       aiHistoryList: document.getElementById('ai-history-list'),
 
@@ -586,6 +631,10 @@ export class EditorUI {
         this.renderHierarchy();
         this.renderInspector();
         this.renderToolbar();
+      } else if (eventType === 'instance-selection:changed') {
+        this.renderHierarchy();
+        this.renderInspector();
+        this.renderToolbar();
       } else if (eventType === 'assets:changed') {
         this._ensureValidSelectedAsset();
         this.thumbnailManager.pruneRemovedAssets(
@@ -594,6 +643,13 @@ export class EditorUI {
         this.renderAssets();
         this.renderToolbar();
         this.renderProblems();
+        this._scheduleAutoSaveDebounce();
+      } else if (eventType === 'layers:changed' || eventType === 'regions:changed') {
+        this.renderHierarchy();
+        this.renderInspector();
+        this._scheduleAutoSaveDebounce();
+      } else if (eventType === 'layers:active-changed') {
+        this.renderHierarchy();
         this._scheduleAutoSaveDebounce();
       } else if (eventType === 'history:changed') {
         this.renderToolbar();
@@ -657,6 +713,7 @@ export class EditorUI {
         return result;
       }
       this.commandManager.markSaved();
+      this.worldState.markAllCellsClean();
       this._updateSavedTimeLabel(result.savedAt);
       this.logConsole(
         'info',
@@ -829,6 +886,89 @@ export class EditorUI {
     }
   }
 
+  createWorldTerrainTiles() {
+    if (!this.worldState.isOpenWorld) {
+      this.showToast('Open World is required to create terrain tiles.', true);
+      return;
+    }
+    if (this.worldState.getTerrainTileSets().length > 0) {
+      this.showToast('World already has tiled terrain.', true);
+      return;
+    }
+    try {
+      const set = this.commandManager.execute(new CreateTerrainTileSetCommand());
+      this.showToast(`Created world terrain tiles (${set.terrainSetId}).`);
+    } catch (error) {
+      this.showToast(error.message, true);
+    }
+  }
+
+  openTerrainTileConversionModal() {
+    if (!this.worldState.isOpenWorld) {
+      this.showToast('Open World is required to convert terrain to tiles.', true);
+      return;
+    }
+    const terrains = this.worldState.getTerrains();
+    if (terrains.length === 0) {
+      this.showToast('There are no legacy terrains to convert.', true);
+      return;
+    }
+    const cellSize = this.worldState.getCellSize();
+    const previews = terrains.map((terrain) => {
+      const x = terrain.position?.[0] || 0;
+      const z = terrain.position?.[2] || 0;
+      const bounds = {
+        minX: x - terrain.width / 2,
+        maxX: x + terrain.width / 2,
+        minZ: z - terrain.depth / 2,
+        maxZ: z + terrain.depth / 2,
+      };
+      return { terrain, tileCount: getTerrainTileKeys(bounds, cellSize).length };
+    });
+    const previewRows = previews.map(({ terrain, tileCount }) =>
+      `<div class="scan-item"><strong>${this._escape(terrain.name)}</strong><span>${terrain.width} × ${terrain.depth} m · ${terrain.resolution}² height samples · ${tileCount} tiles</span></div>`
+    ).join('');
+    const totalTiles = previews.reduce((sum, item) => sum + item.tileCount, 0);
+    this.openModal({
+      title: 'Convert Terrain to Tiles',
+      bodyHtml: `<p>Preview only. The current terrain stays in place until a verified IndexedDB backup has been created.</p><div class="scan-list">${previewRows}</div><p>${terrains.length} legacy terrain heightmap(s) will become ${totalTiles} world-space tiles at ${cellSize} m per tile. The original data can be restored with Undo; a JSON backup will also be saved and downloaded.</p><div id="terrain-convert-status" role="status"></div>`,
+      actions: [
+        { label: 'Cancel', onClick: () => this.closeModal() },
+        {
+          label: 'Back Up and Convert',
+          className: 'primary',
+          onClick: async (event) => {
+            const button = event.currentTarget;
+            button.disabled = true;
+            const status = document.getElementById('terrain-convert-status');
+            if (status) status.textContent = 'Creating and verifying backup…';
+            const backup = await createMigrationBackup(this.worldState.serializeWorld(), {
+              confirmed: true,
+              sourceName: 'terrain-before-conversion.json',
+            });
+            if (!backup.ok) {
+              if (status) status.textContent = backup.errors?.join(' ') || 'Backup failed.';
+              button.disabled = false;
+              return;
+            }
+            const downloaded = downloadMigrationBackup(backup, 'terrain-before-conversion.json');
+            this.closeModal();
+            try {
+              const result = this.commandManager.execute(new ConvertLegacyTerrainToTilesCommand({
+                seed: this.worldState.getWorldSettings().worldSeed,
+                tileSize: cellSize,
+              }));
+              this.showToast(`Converted ${terrains.length} terrain(s) into ${totalTiles} tiles; backup ${backup.checksum.slice(0, 10)} saved${downloaded.ok ? ' and downloaded' : ' in IndexedDB'}.`);
+              this.logConsole('info', `Terrain conversion produced ${result.length} tiled terrain set(s); source backup ${backup.backupId} verified.`);
+            } catch (error) {
+              this.showToast(`Conversion failed; verified backup ${backup.backupId} is preserved. ${error.message}`, true, 8000);
+            }
+          },
+        },
+      ],
+    });
+  }
+
   async exportWorldJson() {
     const result = await downloadWorldJSON(this.worldState, 'world.json');
     if (!result.ok) {
@@ -840,6 +980,151 @@ export class EditorUI {
       `Export world.json hợp lệ (checksum: ${result.manifest.checksum.slice(0, 12)}...).`
     );
     this.showToast('Đã xuất world.json kèm Manifest.');
+  }
+
+  async exportWorldZip() {
+    const result = await downloadWorldCellsZip(this.worldState, 'world-open-world.zip');
+    if (!result.ok) {
+      this.showValidationErrorsModal('Không thể Export Open World .zip', result.errors || []);
+      return;
+    }
+    this.logConsole('info', `Export ZIP: ${result.cellCount} Cell đã checksum.`);
+    this.showToast(`Đã xuất ${result.cellCount} Cell cùng Manifest.`);
+  }
+
+  openWorldMapModal() {
+    if (!this.worldState.isOpenWorld) return false;
+    this.openModal({
+      title: 'World Map',
+      bodyHtml: `<div><canvas id="world-map-canvas" class="world-map-canvas" width="960" height="560" aria-label="World Map"></canvas><div id="world-map-status" class="world-map-status"></div><div style="margin-top:8px;color:var(--text-faint);font-size:11px;">Cell xanh: đang nạp · Cell cam: đã chỉnh sửa · Click bản đồ để bay camera tới vị trí.</div></div>`,
+      actions: [{ label: 'Đóng', onClick: () => this.closeModal() }],
+    });
+    const canvas = document.getElementById('world-map-canvas');
+    const context = canvas?.getContext('2d');
+    if (!canvas || !context) return false;
+
+    const palette = {
+      temperate_forest: '#2f855a', forest: '#2f855a', ocean: '#2563eb', water: '#2563eb',
+      desert: '#b7791f', mountains: '#64748b', hills: '#8b9a58', plains: '#5d8a58',
+      urban: '#8b5cf6', snow: '#bae6fd',
+    };
+    const bounds = () => {
+      const settings = this.worldState.getWorldSettings();
+      const origin = settings.worldOrigin || [0, 0];
+      const size = settings.worldSize || [4096, 4096];
+      return { minX: origin[0] - size[0] / 2, maxX: origin[0] + size[0] / 2, minZ: origin[1] - size[1] / 2, maxZ: origin[1] + size[1] / 2 };
+    };
+    const draw = () => {
+      if (!canvas.isConnected) return;
+      const mapBounds = bounds();
+      const width = canvas.width;
+      const height = canvas.height;
+      const mapX = (x) => ((x - mapBounds.minX) / Math.max(1, mapBounds.maxX - mapBounds.minX)) * width;
+      const mapY = (z) => ((mapBounds.maxZ - z) / Math.max(1, mapBounds.maxZ - mapBounds.minZ)) * height;
+      const cellSize = this.worldState.getCellSize();
+      const loaded = new Set(this.viewport.getLoadedCellKeys());
+      const dirty = new Set(this.worldState.getDirtyCellKeys());
+      context.clearRect(0, 0, width, height);
+      context.fillStyle = '#07111f';
+      context.fillRect(0, 0, width, height);
+      const minCellX = Math.floor(mapBounds.minX / cellSize);
+      const maxCellX = Math.floor((mapBounds.maxX - 1e-9) / cellSize);
+      const minCellZ = Math.floor(mapBounds.minZ / cellSize);
+      const maxCellZ = Math.floor((mapBounds.maxZ - 1e-9) / cellSize);
+      for (let x = minCellX; x <= maxCellX; x += 1) {
+        for (let z = minCellZ; z <= maxCellZ; z += 1) {
+          const key = `${x},${z}`;
+          const left = mapX(x * cellSize);
+          const right = mapX((x + 1) * cellSize);
+          const top = mapY((z + 1) * cellSize);
+          const bottom = mapY(z * cellSize);
+          context.fillStyle = dirty.has(key) ? '#c56b24' : loaded.has(key) ? '#176a91' : '#172638';
+          context.fillRect(left, top, right - left, bottom - top);
+          context.strokeStyle = '#46566a';
+          context.lineWidth = 1;
+          context.strokeRect(left, top, right - left, bottom - top);
+        }
+      }
+      const regions = this.worldState.getRegions().sort((a, b) => (a.priority || 0) - (b.priority || 0));
+      for (const region of regions) {
+        const shape = region.shape;
+        if (!shape) continue;
+        context.beginPath();
+        if (shape.type === 'polygon' && shape.points?.length) {
+          shape.points.forEach(([x, z], index) => index ? context.lineTo(mapX(x), mapY(z)) : context.moveTo(mapX(x), mapY(z)));
+          context.closePath();
+        } else if (shape.type === 'rectangle') {
+          context.rect(mapX(shape.min[0]), mapY(shape.max[1]), mapX(shape.max[0]) - mapX(shape.min[0]), mapY(shape.min[1]) - mapY(shape.max[1]));
+        } else if (shape.type === 'circle') {
+          const rx = Math.abs(mapX(shape.center[0] + shape.radius) - mapX(shape.center[0]));
+          const ry = Math.abs(mapY(shape.center[1] + shape.radius) - mapY(shape.center[1]));
+          context.ellipse(mapX(shape.center[0]), mapY(shape.center[1]), rx, ry, 0, 0, Math.PI * 2);
+        } else continue;
+        context.fillStyle = `${palette[region.biome] || '#64748b'}30`;
+        context.fill();
+        context.strokeStyle = palette[region.biome] || '#94a3b8';
+        context.lineWidth = 2;
+        context.stroke();
+      }
+      const blueprint = this.worldState.getWorldBlueprint?.();
+      if (blueprint) {
+        for (const road of resolveWorldBlueprintRoads(blueprint)) {
+          context.beginPath();
+          road.points.forEach(([x, z], index) => index ? context.lineTo(mapX(x), mapY(z)) : context.moveTo(mapX(x), mapY(z)));
+          context.strokeStyle = road.type === 'paved' ? '#e2e8f0' : '#a78b65';
+          context.lineWidth = road.type === 'paved' ? 2.5 : 1.5;
+          context.stroke();
+        }
+        for (const river of blueprint.rivers || []) {
+          context.beginPath();
+          river.points.forEach(([x, z], index) => index ? context.lineTo(mapX(x), mapY(z)) : context.moveTo(mapX(x), mapY(z)));
+          context.strokeStyle = '#38bdf8';
+          context.lineWidth = Math.max(2, river.width / 8);
+          context.stroke();
+        }
+        for (const settlement of blueprint.settlements || []) {
+          context.fillStyle = '#fbbf24';
+          context.beginPath();
+          context.arc(mapX(settlement.pos[0]), mapY(settlement.pos[1]), 4, 0, Math.PI * 2);
+          context.fill();
+        }
+      }
+      context.fillStyle = '#f8fafc';
+      for (const object of this.worldState.getObjects()) {
+        const [x, , z] = object.transform.position;
+        if (x < mapBounds.minX || x > mapBounds.maxX || z < mapBounds.minZ || z > mapBounds.maxZ) continue;
+        context.beginPath();
+        context.arc(mapX(x), mapY(z), 2.5, 0, Math.PI * 2);
+        context.fill();
+      }
+      const camera = this.viewport.getCameraWorldPosition();
+      const forward = new THREE.Vector3(0, 0, -1).applyQuaternion(this.viewport.camera.quaternion);
+      const cx = mapX(camera.x);
+      const cy = mapY(camera.z);
+      const headingX = forward.x;
+      const headingY = -forward.z;
+      context.fillStyle = '#facc15';
+      context.beginPath();
+      context.moveTo(cx + headingX * 12, cy + headingY * 12);
+      context.lineTo(cx - headingY * 6 - headingX * 5, cy + headingX * 6 - headingY * 5);
+      context.lineTo(cx + headingY * 6 - headingX * 5, cy - headingX * 6 - headingY * 5);
+      context.closePath();
+      context.fill();
+      const stats = this.viewport.getSceneStats();
+      const estimatedMemoryMB = ((stats.geometries || 0) * 0.25 + (stats.textures || 0) * 1.5).toFixed(1);
+      const status = document.getElementById('world-map-status');
+      if (status) status.innerHTML = `<span>${stats.loadedCellCount}/${stats.totalCellCount} Cell loaded</span><span>${dirty.size} Cell dirty</span><span>${this._currentFps.toFixed(0)} FPS</span><span>GPU estimate ${estimatedMemoryMB} / ${stats.memoryBudgetMB} MB</span>`;
+      setTimeout(draw, 500);
+    };
+    canvas.addEventListener('click', (event) => {
+      const rect = canvas.getBoundingClientRect();
+      const clickedBounds = bounds();
+      const x = clickedBounds.minX + ((event.clientX - rect.left) / rect.width) * (clickedBounds.maxX - clickedBounds.minX);
+      const z = clickedBounds.maxZ - ((event.clientY - rect.top) / rect.height) * (clickedBounds.maxZ - clickedBounds.minZ);
+      this.viewport.focusWorldPosition([x, 0, z]);
+    });
+    draw();
+    return true;
   }
 
   runWorldValidationCheck() {
@@ -923,6 +1208,19 @@ export class EditorUI {
       this.toggleTerrainBrushMode();
     });
 
+    this.el.btnFoliageBrush?.addEventListener('click', () => this.toggleFoliageBrushMode());
+    const syncFoliageBrush = () => this.viewport.setFoliageBrushConfig({
+      enabled: this.el.btnFoliageBrush?.classList.contains('active-toggle'),
+      mode: this.el.foliageBrushMode?.value || 'paint',
+      assetId: this.el.foliageAssetSelect?.value || null,
+      radius: Number(this.el.foliageRadius?.value) || 12,
+      density: Number(this.el.foliageDensity?.value) || 0.1,
+    });
+    this.el.foliageBrushMode?.addEventListener('change', syncFoliageBrush);
+    this.el.foliageAssetSelect?.addEventListener('change', syncFoliageBrush);
+    this.el.foliageRadius?.addEventListener('change', syncFoliageBrush);
+    this.el.foliageDensity?.addEventListener('change', syncFoliageBrush);
+
     const syncBrushInputs = () => {
       const enabled = this.viewport._brushConfig?.enabled || false;
       this.viewport.setTerrainBrushConfig({
@@ -975,6 +1273,8 @@ export class EditorUI {
       this.runWorldValidationCheck();
     });
 
+    this.el.btnWorldMap?.addEventListener('click', () => this.openWorldMapModal());
+
     this.el.btnSave?.addEventListener('click', async () => {
       await this.performAtomicSave();
     });
@@ -1002,64 +1302,77 @@ export class EditorUI {
         this.showValidationErrorsModal('Không thể Load world.json (Lỗi/Sai Manifest)', result.errors);
         return;
       }
-
-      const missingAssets = await this.viewport.resolveAssetsForLoad(
-        result.data.assets
-      );
-
-      if (missingAssets.length === 0) {
-        this.aiPreview.clear();
-        this.worldState.replaceWorldData(result.data);
-        this.commandManager.clearHistory({ markClean: true });
-        this.showToast(`Đã tải ${file.name} thành công.`);
+      if (result.data.schemaVersion !== 2) {
+        const dryRun = dryRunZoneWorldMigration(result.data);
+        const risksHtml = dryRun.risks?.length
+          ? `<ul class="error-list">${dryRun.risks.map((risk) => `<li>${this._escape(risk)}</li>`).join('')}</ul>`
+          : '<p>Không phát hiện rủi ro di trú từ Zone.</p>';
+        this.openModal({
+          title: `File Zone cũ: ${file.name}`,
+          bodyHtml: `Tệp này dùng schema Zone v${dryRun.schemaVersion ?? 1}. Dry-run không thay đổi dữ liệu.<ul class="error-list"><li>${dryRun.counts?.zones ?? 0} Zone</li><li>${dryRun.counts?.objects ?? 0} Object</li><li>${dryRun.counts?.projectedCells ?? 0} Cell dự kiến</li><li>${dryRun.counts?.objectsOutsideZones ?? 0} Object ngoài Zone</li><li>${dryRun.counts?.overlappingZonePairs ?? 0} cặp Zone chồng lấn</li><li>${dryRun.counts?.oversizedTerrains ?? 0} Terrain lớn hơn Cell</li><li>${dryRun.counts?.invalidReferences ?? 0} tham chiếu bất thường</li></ul>${risksHtml}<p>Chọn di trú sẽ tải bản sao lưu JSON và ghi thêm bản sao vào IndexedDB trước khi tạo bản World v2 mới.</p>`,
+          actions: [
+            ...(dryRun.ok ? [{
+              label: 'Sao lưu và di trú sang v2',
+              className: 'primary',
+              onClick: async () => {
+                this.closeModal();
+                const backup = await createMigrationBackup(result.data, {
+                  confirmed: true,
+                  sourceName: file.name,
+                });
+                if (!backup.ok) {
+                  this.showValidationErrorsModal('Không thể sao lưu trước di trú', backup.errors || []);
+                  return;
+                }
+                const download = downloadMigrationBackup(backup);
+                if (!download.ok) {
+                  this.showValidationErrorsModal('Không thể tải file backup; di trú đã dừng', download.errors || []);
+                  return;
+                }
+                const migration = migrateZoneWorldToV2(result.data);
+                if (!migration.ok) {
+                  this.showValidationErrorsModal('Không thể tạo bản World v2; bản gốc vẫn được giữ', migration.errors || []);
+                  return;
+                }
+                const validation = validateWorld(migration.data);
+                if (!validation.valid) {
+                  this.showValidationErrorsModal('Bản World v2 không qua validation; bản gốc vẫn được giữ', validation.errors);
+                  return;
+                }
+                await this._loadImportedWorld(file.name, migration.data);
+                this.showToast(`Đã tạo bản v2. Backup: ${backup.filename}`);
+              },
+            }] : []),
+            {
+              label: 'Mở file ở chế độ Zone cũ',
+              onClick: async () => {
+                this.closeModal();
+                await this._loadImportedWorld(file.name, result.data);
+              },
+            },
+            { label: 'Hủy', onClick: () => this.closeModal() },
+          ],
+        });
         return;
       }
 
-      const missingListHtml = missingAssets
-        .map(
-          (a) =>
-            `<li><strong>${this._escape(a.name)}</strong> (${this._escape(a.assetId)}): <code>${this._escape(a.path)}</code></li>`
-        )
-        .join('');
+      await this._loadImportedWorld(file.name, result.data);
+    });
 
-      this.openModal({
-        title: `Thiếu ${missingAssets.length} file Asset khi Load "${file.name}"`,
-        bodyHtml: `Các Asset sau chưa có file trong trình duyệt hoặc đường dẫn không truy cập được:<ul class="error-list">${missingListHtml}</ul><br/>Hãy chọn <strong>Import lại file</strong> cho từng Asset hoặc chỉ định dùng hộp đỏ <strong>MODEL LOAD FAILED</strong> (không dùng cây mẫu thay thế).`,
-        actions: [
-          {
-            label: `Import lại (${missingAssets[0].name})`,
-            className: 'primary',
-            onClick: () => {
-              this.closeModal();
-              this._reimportTargetAssetId = missingAssets[0].assetId;
-              this._pendingWorldLoad = { fileName: file.name, data: result.data };
-              this.el.inputImportGlb.value = '';
-              this.el.inputImportGlb.click();
-            },
-          },
-          {
-            label: 'Dùng Placeholder đỏ (MODEL LOAD FAILED)',
-            className: 'danger',
-            onClick: () => {
-              this.closeModal();
-              for (const missing of missingAssets) {
-                this.viewport.markAssetUsePlaceholder(missing.assetId, true);
-              }
-              this.aiPreview.clear();
-              this.worldState.replaceWorldData(result.data);
-              this.commandManager.clearHistory({ markClean: true });
-              this.showToast(
-                `Đã tải ${file.name} với ${missingAssets.length} Asset dùng Placeholder đỏ.`,
-                true
-              );
-            },
-          },
-          {
-            label: 'Hủy',
-            onClick: () => this.closeModal(),
-          },
-        ],
-      });
+    this.el.inputLoadZip?.addEventListener('change', async (e) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      try {
+        const result = await importWorldCellsZip(await file.arrayBuffer());
+        if (!result.ok) {
+          this.showValidationErrorsModal('Không thể Load Open World .zip', result.errors || []);
+          return;
+        }
+        await this._loadImportedWorld(file.name, result.data);
+        this.showToast(`Đã Load ${result.cellCount} Cell (${result.objectCount} Object) từ ZIP.`);
+      } catch (error) {
+        this.showValidationErrorsModal('Không thể Load Open World .zip', [error.message]);
+      }
     });
 
     this.el.btnImportGlb?.addEventListener('click', () => {
@@ -1254,6 +1567,7 @@ export class EditorUI {
     this.el.aiTargetMode?.addEventListener('change', () => {
       this.renderAiZoneOptions();
     });
+    this.el.aiTargetArea?.addEventListener('change', () => this.renderAiZoneOptions());
 
     if (this.el.aiSampleChips) {
       this.el.aiSampleChips.innerHTML = '';
@@ -1274,6 +1588,14 @@ export class EditorUI {
 
     this.el.btnAiGenerate?.addEventListener('click', () => {
       this.generateAiPlan();
+    });
+
+    this.el.btnAiWorldBlueprint?.addEventListener('click', () => {
+      this.generateWorldBlueprint();
+    });
+
+    this.el.btnAiWorldBlueprintSample?.addEventListener('click', () => {
+      this.generateWorldBlueprint({ offline: true });
     });
 
     this.el.btnAiCancel?.addEventListener('click', () => {
@@ -1319,6 +1641,7 @@ export class EditorUI {
     this._renderSmartGenerateControls();
     this.renderAiZoneOptions();
     this.renderAiPreviewCard();
+    this.renderWorldBlueprintPreview();
     this.renderAiHistory();
   }
 
@@ -1471,6 +1794,37 @@ export class EditorUI {
   }
 
   renderAiZoneOptions() {
+    const isOpenWorld = this.worldState.isOpenWorld;
+    if (this.el.btnAiWorldBlueprint) this.el.btnAiWorldBlueprint.disabled = !isOpenWorld || this._aiGenerating;
+    if (this.el.btnAiWorldBlueprintSample) this.el.btnAiWorldBlueprintSample.disabled = !isOpenWorld || this._aiGenerating;
+    const currentMode = this.el.aiTargetMode?.value;
+    if (this.el.aiTargetMode) {
+      const desiredOptions = isOpenWorld
+        ? [['add_to_area', 'Add to Area'], ['replace_area', 'Replace Area']]
+        : [['new_zone', 'New Zone'], ['add_to_zone', 'Add to Zone'], ['replace_zone', 'Replace Zone']];
+      if ([...this.el.aiTargetMode.options].map((option) => option.value).join('|') !== desiredOptions.map(([value]) => value).join('|')) {
+        this.el.aiTargetMode.innerHTML = desiredOptions.map(([value, label]) => `<option value="${value}">${label}</option>`).join('');
+      }
+      if (!desiredOptions.some(([value]) => value === currentMode)) this.el.aiTargetMode.value = desiredOptions[0][0];
+    }
+    if (isOpenWorld) {
+      if (this.el.aiTargetZoneRow) this.el.aiTargetZoneRow.style.display = this.el.aiTargetArea?.value === 'region' ? 'flex' : 'none';
+      if (this.el.aiTargetAreaRow) this.el.aiTargetAreaRow.style.display = 'flex';
+      const regions = this.worldState.getRegions();
+      const prev = this.el.aiTargetZone?.value;
+      if (this.el.aiTargetZone) {
+        this.el.aiTargetZone.innerHTML = regions.map((region) =>
+          `<option value="${this._escape(region.regionId)}">${this._escape(region.name)} (${this._escape(region.regionId)})</option>`
+        ).join('');
+        if (regions.some((region) => region.regionId === prev)) this.el.aiTargetZone.value = prev;
+      }
+      if (this.el.aiTargetRadius) {
+        this.el.aiTargetRadius.hidden = this.el.aiTargetArea?.value !== 'camera';
+        if (!this.el.aiTargetRadius.value) this.el.aiTargetRadius.value = String(this.worldState.getCellSize() * 2);
+      }
+      return;
+    }
+    if (this.el.aiTargetAreaRow) this.el.aiTargetAreaRow.style.display = 'none';
     const mode = this.el.aiTargetMode?.value || 'new_zone';
     const needsExistingZone = mode === 'add_to_zone' || mode === 'replace_zone';
     if (this.el.aiTargetZoneRow) {
@@ -1494,27 +1848,81 @@ export class EditorUI {
     }
   }
 
+  _getAiTargetAreaParams() {
+    if (!this.worldState.isOpenWorld) return { targetArea: null, targetBounds: null };
+    const type = this.el.aiTargetArea?.value || 'camera';
+    const settings = this.worldState.serializeWorld().worldSettings || {};
+    let shape;
+    let minY = -1000;
+    let maxY = 1000;
+    if (type === 'region') {
+      const region = this.worldState.getRegion(this.el.aiTargetZone?.value);
+      if (!region) throw new Error('Select an existing Region as the AI target area.');
+      shape = structuredClone(region.shape);
+    } else if (type === 'camera') {
+      const target = this.viewport.getOrbitTargetWorldPosition();
+      const radius = Math.max(1, Number(this.el.aiTargetRadius?.value) || this.worldState.getCellSize() * 2);
+      shape = { type: 'circle', center: [target.x, target.z], radius };
+    } else if (type === 'world') {
+      const size = Math.max(this.worldState.getCellSize(), Number(settings.worldSizeMeters) || 4096);
+      const half = size * 0.5;
+      shape = { type: 'rectangle', min: [-half, -half], max: [half, half] };
+    } else {
+      const selected = this.worldState.getSelection().map((id) => this.worldState.getObject(id)).filter(Boolean);
+      if (!selected.length) throw new Error('Select at least one object to define the AI target area.');
+      const positions = selected.map((object) => object.transform.position);
+      const minX = Math.min(...positions.map((position) => position[0]));
+      const maxX = Math.max(...positions.map((position) => position[0]));
+      const minZ = Math.min(...positions.map((position) => position[2]));
+      const maxZ = Math.max(...positions.map((position) => position[2]));
+      const pad = Math.max(1, this.worldState.getCellSize() * 0.05);
+      shape = { type: 'rectangle', min: [minX - pad, minZ - pad], max: [maxX + pad, maxZ + pad] };
+      minY = Math.min(...positions.map((position) => position[1])) - pad;
+      maxY = Math.max(...positions.map((position) => position[1])) + pad;
+    }
+    let minX; let maxX; let minZ; let maxZ;
+    if (shape.type === 'circle') {
+      minX = shape.center[0] - shape.radius; maxX = shape.center[0] + shape.radius;
+      minZ = shape.center[1] - shape.radius; maxZ = shape.center[1] + shape.radius;
+    } else if (shape.type === 'rectangle' || shape.type === 'rect') {
+      const min = shape.min || shape.bounds?.min; const max = shape.max || shape.bounds?.max;
+      [minX, minZ] = min; [maxX, maxZ] = max;
+    } else {
+      minX = Math.min(...shape.points.map((point) => point[0]));
+      maxX = Math.max(...shape.points.map((point) => point[0]));
+      minZ = Math.min(...shape.points.map((point) => point[1]));
+      maxZ = Math.max(...shape.points.map((point) => point[1]));
+    }
+    return {
+      targetArea: { type, regionId: type === 'region' ? this.el.aiTargetZone?.value : null, shape },
+      targetBounds: { min: [minX, minY, minZ], max: [maxX, maxY, maxZ] },
+    };
+  }
+
   _getAiParamsFromUi() {
     const prompt = (this.el.aiPromptInput?.value || '').trim();
     const mode = this.el.aiTargetMode?.value || 'new_zone';
+    const area = this._getAiTargetAreaParams();
     const targetZoneId =
-      mode === 'new_zone'
+      this.worldState.isOpenWorld || mode === 'new_zone'
         ? null
         : this.el.aiTargetZone?.value || this.worldState.getActiveZoneId();
     const rawSeed = Number.parseInt(this.el.aiSeedInput?.value || '', 10);
     const seed = Number.isFinite(rawSeed) && rawSeed > 0 ? rawSeed : this.aiSeed;
     this.aiSeed = seed;
-    return { prompt, mode, targetZoneId, seed };
+    return { prompt, mode, targetZoneId, ...area, seed };
   }
 
   _previewValidatedPlan(
     plan,
-    { prompt, mode, targetZoneId, source = 'ai', showErrorModal = true } = {}
+    { prompt, mode, targetZoneId, targetArea = null, targetBounds = null, source = 'ai', showErrorModal = true } = {}
   ) {
     const expanded = expandBuildPlan(plan, {
       worldState: this.worldState,
       targetMode: mode,
       targetZoneId,
+      targetArea,
+      targetBounds,
       smartGenerate: this.getSmartGenerateConfig(),
     });
 
@@ -1570,7 +1978,7 @@ export class EditorUI {
 
     const mode = currentPlan?.target?.mode || this.el.aiTargetMode?.value || 'new_zone';
     const targetZoneId =
-      mode === 'new_zone'
+      mode === 'new_zone' || mode === 'add_to_area' || mode === 'replace_area'
         ? null
         : currentPlan?.target?.zoneId ||
           this.el.aiTargetZone?.value ||
@@ -1580,6 +1988,8 @@ export class EditorUI {
       prompt: this.aiPreview.getPrompt(),
       mode,
       targetZoneId,
+      targetArea: currentPlan.target.area,
+      targetBounds: currentPlan.target.bounds,
       source: this.aiPreview.currentSource || 'mock',
     });
   }
@@ -1593,10 +2003,18 @@ export class EditorUI {
     if (this.el.btnAiCancel) {
       this.el.btnAiCancel.hidden = !busy;
     }
+    if (this.el.btnAiWorldBlueprint) this.el.btnAiWorldBlueprint.disabled = busy || !this.worldState.isOpenWorld;
+    if (this.el.btnAiWorldBlueprintSample) this.el.btnAiWorldBlueprintSample.disabled = busy || !this.worldState.isOpenWorld;
   }
 
   cancelAiRequest() {
     if (!this._aiGenerating) return;
+    if (this._blueprintBatchRunning) {
+      this._worldBlueprintQueue?.cancel();
+      this.aiClient?.abortActive?.();
+      this.showToast('Cell generation cancelled. Completed batches remain available to Undo.');
+      return;
+    }
     this.aiClient?.abortActive?.();
     this._aiLastError = 'Đã hủy yêu cầu AI.';
     this._aiLastErrorMeta = null;
@@ -1605,7 +2023,7 @@ export class EditorUI {
     this.showToast('Đã hủy yêu cầu AI.');
   }
 
-  async _runPlanWithOneShotRepair(reqCtx, { mode, targetZoneId, prompt, source }) {
+  async _runPlanWithOneShotRepair(reqCtx, { mode, targetZoneId, targetArea, targetBounds, prompt, source }) {
     const maxRepairs = 2;
     let repairAttempts = 0;
     let planResult;
@@ -1635,6 +2053,8 @@ export class EditorUI {
       prompt,
       mode,
       targetZoneId,
+      targetArea,
+      targetBounds,
       source: planSource,
       showErrorModal: repairAttempts >= maxRepairs || typeof this.aiClient?.repairPlan !== 'function',
     });
@@ -1659,6 +2079,8 @@ export class EditorUI {
         prompt,
         mode,
         targetZoneId,
+        targetArea,
+        targetBounds,
         source: planSource,
         showErrorModal: repairAttempts >= maxRepairs,
       });
@@ -1676,7 +2098,13 @@ export class EditorUI {
 
   async generateAiPlan({ seedOverride = null } = {}) {
     if (this._aiGenerating) return null;
-    const params = this._getAiParamsFromUi();
+    let params;
+    try {
+      params = this._getAiParamsFromUi();
+    } catch (err) {
+      this.showToast(err.message, true);
+      return null;
+    }
     if (seedOverride !== null) {
       params.seed = Number(seedOverride) || params.seed;
       this.aiSeed = params.seed;
@@ -1703,11 +2131,13 @@ export class EditorUI {
     try {
       const targetZone = params.targetZoneId
         ? this.worldState.getZone(params.targetZoneId)
-        : null;
+        : params.targetBounds ? { zoneId: null, name: 'Target Area', bounds: params.targetBounds } : null;
       const reqCtx = {
         prompt: params.prompt,
         mode: params.mode,
         targetZone,
+        targetArea: params.targetArea,
+        targetBounds: params.targetBounds,
         worldSummary: this.worldState.getWorldSummary(),
         assetCatalog: this.worldState.getAssetCatalog(),
         seed: params.seed,
@@ -1717,6 +2147,8 @@ export class EditorUI {
         prompt: params.prompt,
         mode: params.mode,
         targetZoneId: params.targetZoneId,
+        targetArea: params.targetArea,
+        targetBounds: params.targetBounds,
         source: this.aiClient?.provider === 'mock' ? 'mock' : 'ai',
       });
     } catch (err) {
@@ -1743,7 +2175,13 @@ export class EditorUI {
   }
 
   generateMockAiPlan({ seedOverride = null } = {}) {
-    const params = this._getAiParamsFromUi();
+    let params;
+    try {
+      params = this._getAiParamsFromUi();
+    } catch (err) {
+      this.showToast(err.message, true);
+      return null;
+    }
     if (seedOverride !== null) {
       params.seed = Number(seedOverride) || params.seed;
       this.aiSeed = params.seed;
@@ -1753,7 +2191,7 @@ export class EditorUI {
     try {
       const targetZone = params.targetZoneId
         ? this.worldState.getZone(params.targetZoneId)
-        : null;
+        : params.targetBounds ? { zoneId: null, name: 'Target Area', bounds: params.targetBounds } : null;
       const promptText = params.prompt || STRINGS.aiBuilder.samplePrompts[0];
       if (this.el.aiPromptInput && !params.prompt) {
         this.el.aiPromptInput.value = promptText;
@@ -1772,11 +2210,309 @@ export class EditorUI {
         prompt: promptText,
         mode: params.mode,
         targetZoneId: params.targetZoneId,
+        targetArea: params.targetArea,
+        targetBounds: params.targetBounds,
         source: 'mock',
       });
     } catch (err) {
       this.showToast(err.message, true);
       return null;
+    }
+  }
+
+  async generateWorldBlueprint({ offline = false, seedOverride = null } = {}) {
+    if (!this.worldState.isOpenWorld) {
+      this.showToast('Migrate or open a schema v2 Open World before planning a WorldBlueprint.', true);
+      return null;
+    }
+    if (this._aiGenerating) return null;
+    const prompt = (this.el.aiPromptInput?.value || '').trim() || 'A varied open world with settlements, forest, hills, and a connecting river.';
+    const rawSeed = Number.parseInt(this.el.aiSeedInput?.value || '', 10);
+    const seed = seedOverride ?? (Number.isInteger(rawSeed) && rawSeed >= 0 ? rawSeed : this.aiSeed);
+    this.aiSeed = seed >>> 0;
+    if (this.el.aiSeedInput) this.el.aiSeedInput.value = String(this.aiSeed);
+    this._setAiBusyState(true);
+    try {
+      const worldSettings = this.worldState.getWorldSettings();
+      const response = offline
+        ? { blueprint: createMockWorldBlueprint({ prompt, worldSettings, seed: this.aiSeed }), isMock: true }
+        : await this.aiClient.generateWorldBlueprint({
+            prompt,
+            seed: this.aiSeed,
+            worldSettings,
+            worldSummary: {
+              regionCount: this.worldState.getRegions().length,
+              objectCount: this.worldState.getObjects().length,
+              existingBlueprint: this.worldState.getWorldBlueprint()?.name || null,
+            },
+          });
+      const checked = validateWorldBlueprint(response.blueprint, { worldSettings });
+      if (!checked.valid) throw new Error(checked.errors.join('; '));
+      this._aiLastError = '';
+      this._worldBlueprintPreview = checked.blueprint;
+      this.renderWorldBlueprintPreview();
+      this.showToast(`World Blueprint preview ready: ${checked.blueprint.grid.cols}×${checked.blueprint.grid.rows} macro cells, ${checked.blueprint.roads.length} roads, ${checked.blueprint.rivers.length} rivers.`);
+      return checked.blueprint;
+    } catch (error) {
+      const message = sanitizeSecretText(error?.message || 'WorldBlueprint generation failed.', this.aiClient?.getApiKey?.() || '');
+      this.logConsole('error', `World Blueprint: ${message}`);
+      this.showToast(message, true);
+      return null;
+    } finally {
+      this._setAiBusyState(false);
+    }
+  }
+
+  renderWorldBlueprintPreview() {
+    const host = this.el.aiWorldBlueprintPreviewHost;
+    if (!host) return;
+    host.innerHTML = '';
+    const blueprint = this._worldBlueprintPreview;
+    if (blueprint) {
+      const card = document.createElement('div');
+      card.className = 'ai-blueprint-card';
+      const title = document.createElement('strong');
+      title.textContent = blueprint.name;
+      const summary = document.createElement('div');
+      summary.className = 'ai-blueprint-summary';
+      summary.textContent = blueprint.summary || `${blueprint.grid.cols}×${blueprint.grid.rows} biome grid`;
+      const metrics = document.createElement('div');
+      metrics.className = 'ai-blueprint-summary';
+      metrics.textContent = `${blueprint.grid.cols * blueprint.grid.rows} macro cells · ${blueprint.settlements.length} settlements · ${blueprint.roads.length} roads · ${blueprint.rivers.length} rivers · ${blueprint.regions.length} Regions`;
+      const canvas = document.createElement('canvas');
+      canvas.width = 480;
+      canvas.height = 240;
+      canvas.className = 'ai-blueprint-canvas';
+      canvas.setAttribute('aria-label', 'World Blueprint macro map preview');
+      card.append(title, summary, metrics, canvas);
+      const actions = document.createElement('div');
+      actions.className = 'ai-btn-row';
+      const apply = document.createElement('button');
+      apply.type = 'button';
+      apply.className = 'primary';
+      apply.textContent = 'Apply World Blueprint';
+      apply.addEventListener('click', () => this.applyWorldBlueprint());
+      const discard = document.createElement('button');
+      discard.type = 'button';
+      discard.textContent = 'Discard Blueprint';
+      discard.addEventListener('click', () => {
+        this._worldBlueprintPreview = null;
+        this.renderWorldBlueprintPreview();
+      });
+      actions.append(apply, discard);
+      card.appendChild(actions);
+      host.appendChild(card);
+      this._drawWorldBlueprintCanvas(canvas, blueprint);
+    }
+
+    const queue = this._worldBlueprintQueue;
+    if (!queue) return;
+    const progress = queue.getProgress();
+    const card = document.createElement('div');
+    card.className = 'ai-blueprint-card';
+    const title = document.createElement('strong');
+    title.textContent = 'Per-Cell Generation Queue';
+    const status = document.createElement('div');
+    status.id = 'ai-blueprint-queue-progress';
+    status.className = 'ai-blueprint-summary';
+    status.textContent = progress.complete
+      ? `Complete · ${progress.completedCells}/${progress.totalCells} Cells`
+      : `Ready · ${progress.completedCells}/${progress.totalCells} Cells complete · next ${progress.nextCellKey}`;
+    const actions = document.createElement('div');
+    actions.className = 'ai-btn-row';
+    const next = document.createElement('button');
+    next.type = 'button';
+    next.className = 'primary';
+    next.textContent = 'Generate Next Batch (up to 4 Cells)';
+    next.disabled = progress.complete || this._blueprintBatchRunning;
+    next.addEventListener('click', () => this.generateNextWorldBlueprintBatch());
+    const cancel = document.createElement('button');
+    cancel.type = 'button';
+    cancel.textContent = 'Cancel Batch';
+    cancel.hidden = !this._blueprintBatchRunning;
+    cancel.addEventListener('click', () => this.cancelAiRequest());
+    actions.append(next, cancel);
+    card.append(title, status, actions);
+    host.appendChild(card);
+  }
+
+  _drawWorldBlueprintCanvas(canvas, blueprint) {
+    const context = canvas.getContext('2d');
+    if (!context) return;
+    const colors = {
+      ocean: '#2563eb', plains: '#84a75b', forest: '#276749', hills: '#9c8a4b',
+      mountains: '#64748b', desert: '#c68b3c', wetlands: '#2c7a7b', snow: '#bae6fd', urban: '#8b5cf6',
+    };
+    const { cols, rows, cells } = blueprint.grid;
+    const cellWidth = canvas.width / cols;
+    const cellHeight = canvas.height / rows;
+    context.fillStyle = '#07111f';
+    context.fillRect(0, 0, canvas.width, canvas.height);
+    for (let row = 0; row < rows; row += 1) {
+      for (let col = 0; col < cols; col += 1) {
+        context.fillStyle = colors[cells[row][col]] || '#64748b';
+        context.fillRect(col * cellWidth, row * cellHeight, cellWidth + 0.5, cellHeight + 0.5);
+      }
+    }
+    const bounds = this.worldState.getWorldSettings();
+    const origin = bounds.worldOrigin || [0, 0];
+    const size = bounds.worldSize || [4096, 4096];
+    const minX = origin[0] - size[0] / 2;
+    const minZ = origin[1] - size[1] / 2;
+    const mapPoint = ([x, z]) => [((x - minX) / size[0]) * canvas.width, ((z - minZ) / size[1]) * canvas.height];
+    const roads = resolveWorldBlueprintRoads(blueprint);
+    context.lineCap = 'round';
+    context.lineJoin = 'round';
+    for (const road of roads) {
+      context.beginPath();
+      road.points.forEach((point, index) => {
+        const [x, y] = mapPoint(point);
+        if (index === 0) context.moveTo(x, y); else context.lineTo(x, y);
+      });
+      context.strokeStyle = road.type === 'paved' ? '#f8fafc' : '#d6c5a2';
+      context.lineWidth = road.type === 'paved' ? 2.5 : 1.5;
+      context.stroke();
+    }
+    for (const river of blueprint.rivers) {
+      context.beginPath();
+      river.points.forEach((point, index) => {
+        const [x, y] = mapPoint(point);
+        if (index === 0) context.moveTo(x, y); else context.lineTo(x, y);
+      });
+      context.strokeStyle = '#38bdf8';
+      context.lineWidth = Math.max(2, river.width / 8);
+      context.stroke();
+    }
+    for (const settlement of blueprint.settlements) {
+      const [x, y] = mapPoint(settlement.pos);
+      context.fillStyle = '#fbbf24';
+      context.beginPath();
+      context.arc(x, y, settlement.size === 'large' ? 5 : settlement.size === 'medium' ? 4 : 3, 0, Math.PI * 2);
+      context.fill();
+    }
+  }
+
+  applyWorldBlueprint() {
+    if (!this._worldBlueprintPreview) return null;
+    try {
+      const commandResult = this.commandManager.execute(new ApplyWorldBlueprintCommand({ blueprint: this._worldBlueprintPreview }));
+      const blueprint = this.worldState.getWorldBlueprint();
+      this._worldBlueprintQueue = new WorldBlueprintCellQueue(buildWorldBlueprintCellJobs(blueprint, this.worldState.getWorldSettings()));
+      this._worldBlueprintPreview = null;
+      this.renderWorldBlueprintPreview();
+      this.renderAiZoneOptions();
+      this.showToast(`Applied ${blueprint.name}: ${commandResult.cellCount} macro cells; Cell generation is ready. Blueprint and terrain are undoable.`);
+      return commandResult;
+    } catch (error) {
+      this.showToast(`WorldBlueprint apply failed: ${error.message}`, true);
+      return null;
+    }
+  }
+
+  async generateNextWorldBlueprintBatch() {
+    const queue = this._worldBlueprintQueue;
+    const blueprint = this.worldState.getWorldBlueprint();
+    if (!queue || !blueprint || this._blueprintBatchRunning || this._aiGenerating) return null;
+    this._blueprintBatchRunning = true;
+    queue.resume();
+    this._setAiBusyState(true);
+    this.renderWorldBlueprintPreview();
+    const prompt = (this.el.aiPromptInput?.value || '').trim() || blueprint.summary || blueprint.name;
+    const settings = this.worldState.getWorldSettings();
+    const smartGenerate = this.getSmartGenerateConfig();
+    const localSmartGenerate = {
+      ...smartGenerate,
+      groups: { ...smartGenerate.groups, environment: false },
+    };
+    let planningIndex = 0;
+    try {
+      const batch = await queue.prepareNextBatch({
+        generatePlan: async (job) => {
+          planningIndex += 1;
+          const progressEl = document.getElementById('ai-blueprint-queue-progress');
+          if (progressEl) progressEl.textContent = `Planning Cell ${job.cellKey} (${job.biome}) with seed ${job.seed} · batch ${planningIndex} · ${queue.getProgress().completedCells + planningIndex}/${queue.getProgress().totalCells}`;
+          const shape = { type: 'rectangle', min: [job.bounds.min[0], job.bounds.min[2]], max: [job.bounds.max[0], job.bounds.max[2]] };
+          const targetArea = { type: 'blueprint_cell', regionId: null, shape };
+          const targetZone = { zoneId: null, name: `Cell ${job.cellKey} (${job.biome})`, bounds: job.bounds };
+          const cellPrompt = `${prompt}\nGenerate local content for Cell ${job.cellKey}, biome ${job.biome}. Honor the neighboring biomes and the supplied continuous roads/rivers. Keep all output inside this Cell.`;
+          const generated = await this.aiClient.generatePlan({
+            prompt: cellPrompt,
+            mode: 'add_to_area',
+            targetZone,
+            targetArea,
+            targetBounds: job.bounds,
+            worldSummary: {
+              blueprintId: blueprint.blueprintId,
+              worldSeed: blueprint.worldSeed,
+              cellKey: job.cellKey,
+              biome: job.biome,
+              neighbors: job.neighbors,
+            },
+            blueprintCell: {
+              cellKey: job.cellKey,
+              seed: job.seed,
+              biome: job.biome,
+              neighbors: job.neighbors,
+              macroCell: job.macroCell,
+              settlements: job.settlements,
+              roads: job.roads,
+              rivers: job.rivers,
+            },
+            assetCatalog: this.worldState.getAssetCatalog(),
+            seed: job.seed,
+            smartGenerate: localSmartGenerate,
+          });
+          const plan = structuredClone(generated.plan);
+          plan.seed = job.seed;
+          plan.target = { ...(plan.target || {}), mode: 'add_to_area', bounds: job.bounds, area: targetArea };
+          plan.ops = (plan.ops || []).map((op, index) => ({
+            ...op,
+            seed: hashWorldSeed(job.seed, job.cellKey, index),
+          }));
+          return plan;
+        },
+        expandPlan: (plan, job) => {
+          const shape = { type: 'rectangle', min: [job.bounds.min[0], job.bounds.min[2]], max: [job.bounds.max[0], job.bounds.max[2]] };
+          return expandBuildPlan(plan, {
+            worldState: this.worldState,
+            targetMode: 'add_to_area',
+            targetArea: { type: 'blueprint_cell', regionId: null, shape },
+            targetBounds: job.bounds,
+            smartGenerate: localSmartGenerate,
+          });
+        },
+      });
+      if (!batch.ok || batch.cancelled) {
+        this._worldBlueprintQueue?.discardPendingBatch();
+        return null;
+      }
+      if (!batch.entries.length) return null;
+      const expandedPlan = mergeExpandedCellPlans(batch.entries);
+      if (expandedPlan.stats.objectCount !== batch.objectCount) {
+        throw new Error('Merged Cell plan count did not match the queue budget.');
+      }
+      const summary = this.commandManager.execute(new ApplyWorldBlueprintCellBatchCommand({
+        entries: batch.entries,
+        prompt,
+      }));
+      queue.commitPendingBatch();
+      this.logConsole('info', `World Blueprint batch ${summary.cellKeys.join(', ')}: ${summary.objectCount} Objects; one Undo transaction.`);
+      this.showToast(`Generated ${summary.cellKeys.length} Cell(s), ${summary.objectCount} Objects. One Undo restores the whole batch.`);
+      return { ...summary, expandedPlan };
+    } catch (error) {
+      queue.discardPendingBatch();
+      if (queue.cancelRequested || error?.code === 'USER_ABORT') {
+        this.showToast('Cell generation cancelled. No partial batch was applied.');
+      } else {
+        const message = sanitizeSecretText(error?.message || 'Cell generation failed.', this.aiClient?.getApiKey?.() || '');
+        this.logConsole('error', `World Blueprint Cell queue: ${message}`);
+        this.showToast(message, true);
+      }
+      return null;
+    } finally {
+      this._blueprintBatchRunning = false;
+      this._setAiBusyState(false);
+      this.renderWorldBlueprintPreview();
     }
   }
 
@@ -1795,10 +2531,16 @@ export class EditorUI {
 
     const currentPlan = this.aiPreview.getPlan();
     const originalPrompt = this.aiPreview.getPrompt() || this.el.aiPromptInput?.value || '';
-    const params = this._getAiParamsFromUi();
+    let params;
+    try {
+      params = this._getAiParamsFromUi();
+    } catch (err) {
+      this.showToast(err.message, true);
+      return null;
+    }
     const targetZone = params.targetZoneId
       ? this.worldState.getZone(params.targetZoneId)
-      : null;
+      : params.targetBounds ? { zoneId: null, name: 'Target Area', bounds: params.targetBounds } : null;
 
     this._setAiBusyState(true);
     const refineBtn = document.getElementById('btn-ai-refine');
@@ -1812,6 +2554,8 @@ export class EditorUI {
         prompt: originalPrompt,
         mode: params.mode,
         targetZone,
+        targetArea: params.targetArea,
+        targetBounds: params.targetBounds,
         worldSummary: this.worldState.getWorldSummary(),
         assetCatalog: this.worldState.getAssetCatalog(),
         seed: params.seed,
@@ -1830,6 +2574,8 @@ export class EditorUI {
           prompt: `${originalPrompt} | ${refineText}`,
           mode: params.mode,
           targetZoneId: params.targetZoneId,
+          targetArea: params.targetArea,
+          targetBounds: params.targetBounds,
           source: 'mock',
         });
       }
@@ -1837,6 +2583,8 @@ export class EditorUI {
         prompt: `${originalPrompt} | ${refineText}`,
         mode: params.mode,
         targetZoneId: params.targetZoneId,
+        targetArea: params.targetArea,
+        targetBounds: params.targetBounds,
         source: this.aiPreview.currentSource,
       });
     } catch (err) {
@@ -1886,7 +2634,7 @@ export class EditorUI {
     const prompt = this.aiPreview.getPrompt();
     const mode = currentPlan?.target?.mode || this.el.aiTargetMode?.value || 'new_zone';
     const targetZoneId =
-      mode === 'new_zone'
+      mode === 'new_zone' || mode === 'add_to_area' || mode === 'replace_area'
         ? null
         : currentPlan?.target?.zoneId ||
           this.el.aiTargetZone?.value ||
@@ -1896,6 +2644,8 @@ export class EditorUI {
       worldState: this.worldState,
       targetMode: mode,
       targetZoneId,
+      targetArea: currentPlan.target?.area,
+      targetBounds: currentPlan.target?.bounds,
       smartGenerate: this.getSmartGenerateConfig(),
     });
     if (!finalCheck.ok) {
@@ -1903,14 +2653,17 @@ export class EditorUI {
       return null;
     }
 
-    if (mode === 'replace_zone' && !replaceEdited) {
-      const targets = collectZoneReplaceTargets(this.worldState, targetZoneId, {
-        includeEdited: false,
-      });
+    if ((mode === 'replace_zone' || mode === 'replace_area') && !replaceEdited) {
+      const targets = mode === 'replace_area'
+        ? collectAreaReplaceTargets(this.worldState, {
+            bounds: currentPlan.target.bounds,
+            area: currentPlan.target.area,
+          }, { includeEdited: false })
+        : collectZoneReplaceTargets(this.worldState, targetZoneId, { includeEdited: false });
       if (targets.editedCount > 0) {
         this.openModal({
-          title: `Xác nhận Replace Zone (${targets.editedCount} AI Object đã chỉnh tay)`,
-          bodyHtml: `Zone đang có <strong>${targets.editedCount}</strong> Object do AI tạo nhưng đã được bạn chỉnh sửa tay (<code>edited: true</code>), cùng <strong>${targets.preservedUserCount}</strong> Object tự đặt.<br/><br/>Object tự đặt luôn được giữ nguyên. Bạn muốn xử lý các Object AI đã chỉnh tay như thế nào?`,
+          title: `Confirm Replace Area (${targets.editedCount} edited AI objects)`,
+          bodyHtml: `The target contains <strong>${targets.editedCount}</strong> AI generated objects edited by you, and <strong>${targets.preservedUserCount}</strong> user placed objects. User placed objects are preserved. Choose how to handle edited AI objects.`,
           actions: [
             {
               label: 'Giữ Object đã chỉnh, chỉ thay phần chưa chỉnh',
@@ -2586,6 +3339,55 @@ export class EditorUI {
     this.el.filterAsset?.addEventListener('change', (e) => {
       this.filterAsset = e.target.value;
       this.renderHierarchy();
+    });
+
+    this.el.filterLayer?.addEventListener('change', (e) => {
+      this.filterLayer = e.target.value;
+      this.renderHierarchy();
+    });
+
+    this.el.btnAddLayer?.addEventListener('click', () => {
+      const name = window.prompt('Layer name', 'New Layer');
+      if (name === null) return;
+      try {
+        const layer = this.commandManager.execute(new CreateLayerCommand({ name }));
+        this.worldState.setActiveLayerId(layer.layerId);
+        this.showToast(`Created Layer "${layer.name}".`);
+      } catch (err) {
+        this.showToast(err.message, true);
+      }
+    });
+
+    this.el.activeLayerSelect?.addEventListener('change', (event) => {
+      this.worldState.setActiveLayerId(event.target.value);
+    });
+
+    this.el.btnAddRegion?.addEventListener('click', () => {
+      this.showToast('Click at least three world points, then double-click to close the Region. Press Escape to cancel.');
+      this.viewport.beginRegionDrawing((points) => {
+        const name = window.prompt('Region name', 'New Region');
+        if (name === null) return;
+        try {
+          const region = this.commandManager.execute(new CreateRegionCommand({
+            name,
+            shape: { type: 'polygon', points },
+          }));
+          this.filterZone = region.regionId;
+          if (this.el.filterZone) this.el.filterZone.value = region.regionId;
+          this.showToast(`Created Region "${region.name}".`);
+        } catch (err) {
+          this.showToast(err.message, true);
+        }
+      });
+    });
+
+    this.el.btnDeleteRegion?.addEventListener('click', () => {
+      const regionId = this.filterZone;
+      const region = this.worldState.getRegion(regionId);
+      if (!region || !window.confirm(`Delete Region "${region.name}"? Objects will remain in the world.`)) return;
+      this.commandManager.execute(new DeleteRegionCommand({ regionId }));
+      this.filterZone = 'all';
+      this.showToast(`Deleted Region "${region.name}". Objects remain in the world.`);
     });
 
     this.el.zoneActiveSelect?.addEventListener('change', (e) => {
@@ -3571,6 +4373,51 @@ export class EditorUI {
     });
   }
 
+  async _loadImportedWorld(fileName, worldData) {
+    const missingAssets = await this.viewport.resolveAssetsForLoad(worldData.assets || []);
+    if (missingAssets.length === 0) {
+      this.aiPreview.clear();
+      this.worldState.replaceWorldData(worldData);
+      this.commandManager.clearHistory({ markClean: true });
+      this.showToast(`Đã tải ${fileName} thành công.`);
+      return;
+    }
+
+    const missingListHtml = missingAssets
+      .map((asset) => `<li><strong>${this._escape(asset.name)}</strong> (${this._escape(asset.assetId)}): <code>${this._escape(asset.path)}</code></li>`)
+      .join('');
+    this.openModal({
+      title: `Thiếu ${missingAssets.length} file Asset khi Load "${fileName}"`,
+      bodyHtml: `Các Asset sau chưa có file trong trình duyệt hoặc đường dẫn không truy cập được:<ul class="error-list">${missingListHtml}</ul><br/>Hãy chọn <strong>Import lại file</strong> cho từng Asset hoặc chỉ định dùng hộp đỏ <strong>MODEL LOAD FAILED</strong> (không dùng cây mẫu thay thế).`,
+      actions: [
+        {
+          label: `Import lại (${missingAssets[0].name})`,
+          className: 'primary',
+          onClick: () => {
+            this.closeModal();
+            this._reimportTargetAssetId = missingAssets[0].assetId;
+            this._pendingWorldLoad = { fileName, data: worldData };
+            this.el.inputImportGlb.value = '';
+            this.el.inputImportGlb.click();
+          },
+        },
+        {
+          label: 'Dùng Placeholder đỏ (MODEL LOAD FAILED)',
+          className: 'danger',
+          onClick: () => {
+            this.closeModal();
+            for (const missing of missingAssets) this.viewport.markAssetUsePlaceholder(missing.assetId, true);
+            this.aiPreview.clear();
+            this.worldState.replaceWorldData(worldData);
+            this.commandManager.clearHistory({ markClean: true });
+            this.showToast(`Đã tải ${fileName} với ${missingAssets.length} Asset dùng Placeholder đỏ.`, true);
+          },
+        },
+        { label: 'Hủy', onClick: () => this.closeModal() },
+      ],
+    });
+  }
+
   openModal({ title, bodyHtml, actions }) {
     this.el.modalTitle.textContent = title;
     this.el.modalBody.innerHTML = bodyHtml;
@@ -3618,6 +4465,17 @@ export class EditorUI {
     const selection = this.worldState.getSelection();
     const hasSelection = selection.length > 0;
     const hasAssets = this.worldState.getAssets().length > 0;
+    if (this.el.btnFoliageBrush) this.el.btnFoliageBrush.hidden = !this.worldState.isOpenWorld;
+    if (this.el.foliageAssetSelect) {
+      const previousAsset = this.el.foliageAssetSelect.value;
+      const assets = this.worldState.getAssets();
+      this.el.foliageAssetSelect.innerHTML = assets
+        .map((asset) => `<option value="${this._escape(asset.assetId)}">${this._escape(asset.name)}</option>`)
+        .join('');
+      this.el.foliageAssetSelect.value = assets.some((asset) => asset.assetId === previousAsset)
+        ? previousAsset
+        : (assets[0]?.assetId || '');
+    }
     const singleObj =
       selection.length === 1 ? this.worldState.getObject(selection[0]) : null;
     const selectedObjects = selection
@@ -3637,8 +4495,9 @@ export class EditorUI {
       : `${STRINGS.brandTitle} — ${STRINGS.tabs.worldEditor}`;
 
     if (this.el.btnAddObject) this.el.btnAddObject.disabled = !hasAssets;
+    if (this.el.btnWorldMap) this.el.btnWorldMap.hidden = !this.worldState.isOpenWorld;
     if (this.el.btnArrayPlacement) this.el.btnArrayPlacement.disabled = !hasAssets;
-    if (this.el.btnGroup) this.el.btnGroup.disabled = !sameZoneSelected;
+    if (this.el.btnGroup) this.el.btnGroup.disabled = !this.worldState.isOpenWorld && !sameZoneSelected;
     if (this.el.btnUngroup) this.el.btnUngroup.disabled = !(singleObj && singleObj.type === 'group');
     if (this.el.btnDuplicate) this.el.btnDuplicate.disabled = !hasSelection;
     if (this.el.btnDelete) this.el.btnDelete.disabled = !hasSelection;
@@ -3647,17 +4506,19 @@ export class EditorUI {
   }
 
   getFilteredHierarchyObjects() {
-    const objects = this.worldState.getObjects();
     const query = this.searchQuery;
+    const objects = query ? this.worldState.searchObjects(query) : this.worldState.getObjects();
     const typeFilter = this.filterType;
     const zoneFilter = this.filterZone;
     const assetFilter = this.filterAsset;
+    const layerFilter = this.filterLayer || 'all';
 
     const hasActiveFilter =
       Boolean(query) ||
       typeFilter !== 'all' ||
       zoneFilter !== 'all' ||
-      assetFilter !== 'all';
+      assetFilter !== 'all' ||
+      layerFilter !== 'all';
 
     if (!hasActiveFilter) {
       return { objects, hasActiveFilter: false, matchedIds: null, visibleIds: null };
@@ -3665,36 +4526,41 @@ export class EditorUI {
 
     const matchedIds = new Set();
     const visibleIds = new Set();
-    const byId = new Map(objects.map((o) => [o.objectId, o]));
+    const visibleObjects = new Map();
 
     for (const obj of objects) {
-      const matchQuery =
-        !query ||
-        obj.name.toLowerCase().includes(query) ||
-        obj.objectId.toLowerCase().includes(query);
       const matchType =
         typeFilter === 'all'
           ? true
           : typeFilter === 'procedural'
           ? isProceduralObject(obj)
           : (obj.type || 'object') === typeFilter;
-      const matchZone = zoneFilter === 'all' || obj.zoneId === zoneFilter;
+      const matchZone = zoneFilter === 'all' || (this.worldState.isOpenWorld
+        ? (obj.regionIds || []).includes(zoneFilter)
+        : obj.zoneId === zoneFilter);
+      const matchLayer = layerFilter === 'all' || obj.layerId === layerFilter;
       const matchAsset =
         assetFilter === 'all' || obj.assetId === assetFilter;
 
-      if (matchQuery && matchType && matchZone && matchAsset) {
+      if (matchType && matchZone && matchLayer && matchAsset) {
         matchedIds.add(obj.objectId);
         let cur = obj;
         const seen = new Set();
         while (cur && !seen.has(cur.objectId)) {
           seen.add(cur.objectId);
           visibleIds.add(cur.objectId);
-          cur = cur.parentId ? byId.get(cur.parentId) : null;
+          visibleObjects.set(cur.objectId, cur);
+          cur = cur.parentId ? this.worldState.getObject(cur.parentId) : null;
         }
       }
     }
 
-    return { objects, hasActiveFilter: true, matchedIds, visibleIds };
+    return {
+      objects: query ? [...visibleObjects.values()] : objects,
+      hasActiveFilter: true,
+      matchedIds,
+      visibleIds,
+    };
   }
 
   renderHierarchy() {
@@ -3710,22 +4576,22 @@ export class EditorUI {
     const filterZone = this.filterZone;
     const items = [];
     for (const l of lights) {
-      if (filterZone === 'all' || l.zoneId === filterZone) {
+      if (this.worldState.isOpenWorld || filterZone === 'all' || l.zoneId === filterZone) {
         items.push({ kind: 'light', id: l.lightId, name: l.name, badge: `LIGHT:${l.kind}`, zoneId: l.zoneId });
       }
     }
     for (const s of spawns) {
-      if (filterZone === 'all' || s.zoneId === filterZone) {
+      if (this.worldState.isOpenWorld || filterZone === 'all' || s.zoneId === filterZone) {
         items.push({ kind: 'spawn', id: s.spawnId, name: s.name, badge: 'SPAWN', zoneId: s.zoneId });
       }
     }
     for (const t of triggers) {
-      if (filterZone === 'all' || t.zoneId === filterZone) {
+      if (this.worldState.isOpenWorld || filterZone === 'all' || t.zoneId === filterZone) {
         items.push({ kind: 'trigger', id: t.triggerId, name: t.name, badge: 'TRIGGER', zoneId: t.zoneId });
       }
     }
     for (const tr of terrains) {
-      if (filterZone === 'all' || tr.zoneId === filterZone) {
+      if (this.worldState.isOpenWorld || filterZone === 'all' || tr.zoneId === filterZone) {
         items.push({ kind: 'terrain', id: tr.terrainId, name: tr.name, badge: 'TERRAIN', zoneId: tr.zoneId });
       }
     }
@@ -4268,7 +5134,12 @@ export class EditorUI {
 
   toggleTerrainBrushMode() {
     const next = !this.el.btnTerrainBrush?.classList.contains('active');
-    if (next && this.worldState.getTerrains().length === 0) {
+    if (next) {
+      this.el.btnFoliageBrush?.classList.remove('active-toggle');
+      if (this.el.foliageBrushBar) this.el.foliageBrushBar.style.display = 'none';
+      this.viewport.setFoliageBrushConfig({ enabled: false });
+    }
+    if (next && this.worldState.getTerrains().length === 0 && this.worldState.getTerrainTileSets().length === 0) {
       this.commandManager.execute(new CreateTerrainCommand({ width: 80, depth: 80, resolution: 33 }));
       this.showToast('Đã tự tạo Terrain 80×80 trong Zone hiện tại.');
     }
@@ -4281,6 +5152,32 @@ export class EditorUI {
       mode: this.el.brushModeSelect?.value || 'raise',
       radius: Number(this.el.brushRadiusInput?.value) || 6,
       strength: Number(this.el.brushStrengthInput?.value) || 0.6,
+    });
+  }
+
+  toggleFoliageBrushMode() {
+    if (!this.worldState.isOpenWorld) {
+      this.showToast('Foliage Instance Groups require an Open World project.', true);
+      return;
+    }
+    const next = !this.el.btnFoliageBrush?.classList.contains('active-toggle');
+    if (next) {
+      this.el.btnTerrainBrush?.classList.remove('active');
+      if (this.el.terrainBrushBar) this.el.terrainBrushBar.style.display = 'none';
+      this.viewport.setTerrainBrushConfig({ enabled: false });
+    }
+    this.el.btnFoliageBrush?.classList.toggle('active-toggle', next);
+    if (this.el.foliageBrushBar) this.el.foliageBrushBar.style.display = next ? 'inline-flex' : 'none';
+    const assets = this.worldState.getAssets();
+    if (this.el.foliageAssetSelect && !this.el.foliageAssetSelect.value) {
+      this.el.foliageAssetSelect.value = assets[0]?.assetId || '';
+    }
+    this.viewport.setFoliageBrushConfig({
+      enabled: next,
+      mode: this.el.foliageBrushMode?.value || 'paint',
+      assetId: this.el.foliageAssetSelect?.value || assets[0]?.assetId || null,
+      radius: Number(this.el.foliageRadius?.value) || 12,
+      density: Number(this.el.foliageDensity?.value) || 0.1,
     });
   }
 

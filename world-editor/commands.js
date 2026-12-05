@@ -29,6 +29,18 @@ import {
   isProceduralType,
 } from './state.js';
 import { validateTransform, validateWorld, validateZoneBounds } from './validation.js';
+import { pointInRegion, validateRegion } from './regions.js';
+import { validateWorldBlueprint } from './ai/worldBlueprint.js';
+import {
+  applyTerrainTileBrushChanges,
+  applyTerrainTileBrushStroke,
+  convertLegacyTerrainToTileSet,
+  createTerrainTileSet,
+  sampleTerrainTileSetHeight,
+  validateTerrainTileSet,
+} from './terrainTiles.js';
+import { appendInstancesToGroups, removeInstanceFromGroup } from './instanceGroups.js';
+import { getCellKey } from './migration.js';
 
 export const MAX_UNDO_STEPS = 50;
 
@@ -274,6 +286,7 @@ export class CommandManager {
   }
 
   execute(command) {
+    assertCommandLayersEditable(this.worldState, command);
     const result = command.execute(this.worldState);
     command._prevNodeId = this._currentNodeId;
     command._nextNodeId = this._nextNodeId++;
@@ -301,11 +314,33 @@ export class CommandManager {
   redo() {
     if (!this.canRedo()) return false;
     const command = this.redoStack.pop();
+    assertCommandLayersEditable(this.worldState, command);
     command.execute(this.worldState);
     this._currentNodeId = command._nextNodeId;
     this.undoStack.push(command);
     this._notify();
     return true;
+  }
+}
+
+function assertCommandLayersEditable(worldState, command) {
+  const ids = new Set([
+    ...(Array.isArray(command?.objectIds) ? command.objectIds : []),
+    ...(Array.isArray(command?.objects) ? command.objects.map((object) => object?.objectId) : []),
+    command?.objectId,
+    command?.newParentId,
+  ].filter(Boolean));
+  for (const objectId of ids) {
+    const object = worldState.getObject?.(objectId);
+    if (object && worldState.isLayerLocked?.(object.layerId)) {
+      const layer = worldState.getLayer(object.layerId);
+      throw new Error(`Layer "${layer?.name || object.layerId}" đang bị khóa.`);
+    }
+  }
+  const nextLayerId = command?.patch?.layerId;
+  if (nextLayerId && worldState.isLayerLocked?.(nextLayerId)) {
+    const layer = worldState.getLayer(nextLayerId);
+    throw new Error(`Layer "${layer?.name || nextLayerId}" đang bị khóa.`);
   }
 }
 
@@ -379,7 +414,7 @@ export class CreateObjectCommand {
       if (!parentObj) {
         throw new Error(`Không thể tạo Object: Parent "${this.parentId}" không tồn tại.`);
       }
-      if (this.zoneId && this.zoneId !== parentObj.zoneId) {
+      if (!worldState.isOpenWorld && this.zoneId && this.zoneId !== parentObj.zoneId) {
         throw new Error('Parent và Child phải thuộc cùng một Zone.');
       }
       resolvedZoneId = parentObj.zoneId;
@@ -521,6 +556,7 @@ export class UpdateObjectCommand {
       this.before = {};
       if (this.after.name !== undefined) this.before.name = current.name;
       if (this.after.visible !== undefined) this.before.visible = current.visible;
+      if (this.after.layerId !== undefined) this.before.layerId = current.layerId;
       if (this.after.materialRef !== undefined) this.before.materialRef = current.materialRef ?? null;
       if (this.after.collision !== undefined) {
         this.before.collision = current.collision ? deepClone(current.collision) : null;
@@ -650,7 +686,7 @@ export class ReparentObjectCommand {
       if (!parentObj) {
         throw new Error(`Parent "${this.newParentId}" không tồn tại.`);
       }
-      if (parentObj.zoneId !== current.zoneId) {
+      if (!worldState.isOpenWorld && parentObj.zoneId !== current.zoneId) {
         throw new Error('Parent và Child phải thuộc cùng một Zone.');
       }
       if (worldState.isDescendant(this.newParentId, this.objectId)) {
@@ -1215,6 +1251,118 @@ export class RemoveAssetCommand {
 // PHASE 2 COMMANDS
 // =========================================================================
 
+export class UpdateLayerCommand {
+  constructor({ layerId, patch }) {
+    this.label = 'Update Layer';
+    this.layerId = layerId;
+    this.patch = deepClone(patch || {});
+    this.before = null;
+  }
+
+  execute(worldState) {
+    const layer = worldState.getLayer(this.layerId);
+    if (!layer) throw new Error(`Layer "${this.layerId}" không tồn tại.`);
+    if (!this.before) this.before = layer;
+    worldState._patchLayer(this.layerId, this.patch);
+    return worldState.getLayer(this.layerId);
+  }
+
+  undo(worldState) {
+    if (this.before) worldState._patchLayer(this.layerId, this.before);
+  }
+}
+
+export class CreateRegionCommand {
+  constructor({ name = 'New Region', shape, priority = 0, biome = 'plains', blend = 0 }) {
+    this.label = 'Create Region';
+    this.name = String(name || '').trim();
+    this.shape = deepClone(shape);
+    this.priority = Number(priority);
+    this.biome = String(biome || 'plains');
+    this.blend = Number(blend) || 0;
+    this.created = null;
+  }
+
+  execute(worldState) {
+    if (!worldState.isOpenWorld) throw new Error('Regions are available after migrating this world to schema v2.');
+    if (!this.name) throw new Error('Region name cannot be empty.');
+    if (!this.created) {
+      const ids = new Set(worldState.getRegions().map((region) => region.regionId));
+      let index = 1;
+      let regionId = `region_${String(index).padStart(4, '0')}`;
+      while (ids.has(regionId)) {
+        index += 1;
+        regionId = `region_${String(index).padStart(4, '0')}`;
+      }
+      this.created = {
+        regionId,
+        name: this.name,
+        shape: this.shape,
+        priority: this.priority,
+        biome: this.biome,
+        blend: this.blend,
+        overrides: {},
+        gameplay: { tags: [] },
+      };
+    }
+    const errors = validateRegion(this.created);
+    if (errors.length) throw new Error(errors.join(' '));
+    if (!worldState.getRegion(this.created.regionId)) worldState._insertRegion(this.created);
+    return worldState.getRegion(this.created.regionId);
+  }
+
+  undo(worldState) {
+    if (this.created) worldState._removeRegionById(this.created.regionId);
+  }
+}
+
+export class DeleteRegionCommand {
+  constructor({ regionId }) {
+    this.label = 'Delete Region';
+    this.regionId = regionId;
+    this.region = null;
+  }
+
+  execute(worldState) {
+    if (!this.region) this.region = worldState.getRegion(this.regionId);
+    if (!this.region) throw new Error(`Region "${this.regionId}" does not exist.`);
+    worldState._removeRegionById(this.regionId);
+    return this.region;
+  }
+
+  undo(worldState) {
+    if (this.region && !worldState.getRegion(this.regionId)) worldState._insertRegion(this.region);
+  }
+}
+
+export class CreateLayerCommand {
+  constructor({ name = 'New Layer' } = {}) {
+    this.label = 'Create Layer';
+    this.name = String(name || '').trim();
+    this.created = null;
+  }
+
+  execute(worldState) {
+    if (!this.name) throw new Error('Layer name cannot be empty.');
+    if (!this.created) {
+      const ids = new Set(worldState.getLayers().map((layer) => layer.layerId));
+      let index = 1;
+      let layerId = `layer_${String(index).padStart(3, '0')}`;
+      while (ids.has(layerId)) {
+        index += 1;
+        layerId = `layer_${String(index).padStart(3, '0')}`;
+      }
+      this.created = { layerId, name: this.name, visible: true, locked: false };
+    }
+    if (!worldState.getLayer(this.created.layerId)) worldState._insertLayer(this.created);
+    return worldState.getLayer(this.created.layerId);
+  }
+
+  undo(worldState) {
+    if (this.created) worldState._removeLayerById(this.created.layerId);
+  }
+}
+
 export class CreateZoneCommand {
   constructor({ name = null, bounds = null } = {}) {
     this.label = 'Create Zone';
@@ -1631,7 +1779,7 @@ export class GroupObjectsCommand {
       });
 
       const targetZoneId = objects[0].zoneId;
-      if (objects.some((o) => o.zoneId !== targetZoneId)) {
+      if (!worldState.isOpenWorld && objects.some((o) => o.zoneId !== targetZoneId)) {
         throw new Error('Chỉ có thể Group các Object trong cùng một Zone.');
       }
 
@@ -3332,6 +3480,10 @@ export function decodeHeightmapRLE(runs, expectedLength = null) {
 }
 
 export function sampleTerrainHeightAt(worldState, x, z, zoneId = null) {
+  for (const tileSet of [...(worldState.getTerrainTileSets?.() || [])].reverse()) {
+    const height = sampleTerrainTileSetHeight(tileSet, x, z);
+    if (Number.isFinite(height)) return height;
+  }
   const terrains = zoneId
     ? worldState.getTerrainsInZone(zoneId)
     : worldState.getTerrains();
@@ -3526,6 +3678,396 @@ export class TerrainBrushCommand {
   }
 }
 
+export class CreateTerrainTileSetCommand {
+  constructor(options = {}) {
+    this.label = 'Create World Terrain Tiles';
+    this.options = deepClone(options);
+    this._snapshot = null;
+  }
+
+  execute(worldState) {
+    if (!worldState.isOpenWorld) throw new Error('Terrain Tiles require an Open World project.');
+    if (!this._snapshot) {
+      const settings = worldState.getWorldSettings();
+      const size = settings.worldSize || [4096, 4096];
+      const origin = settings.worldOrigin || [0, 0];
+      this._snapshot = createTerrainTileSet({
+        terrainSetId: worldState.generateTerrainTileSetId(),
+        tileSize: settings.cellSize,
+        worldBounds: {
+          minX: origin[0] - size[0] / 2,
+          maxX: origin[0] + size[0] / 2,
+          minZ: origin[1] - size[1] / 2,
+          maxZ: origin[1] + size[1] / 2,
+        },
+        seed: settings.worldSeed,
+        ...this.options,
+      });
+    }
+    const checked = validateTerrainTileSet(this._snapshot);
+    if (!checked.valid) throw new Error(checked.errors.join(' '));
+    worldState._insertTerrainTileSet(this._snapshot);
+    worldState.emit('world:changed', { reason: 'create-terrain-tiles', terrainSetId: this._snapshot.terrainSetId });
+    return deepClone(this._snapshot);
+  }
+
+  undo(worldState) {
+    if (!this._snapshot) return;
+    worldState._removeTerrainTileSetById(this._snapshot.terrainSetId);
+    worldState.emit('world:changed', { reason: 'undo-create-terrain-tiles', terrainSetId: this._snapshot.terrainSetId });
+  }
+}
+
+export class TerrainTileBrushCommand {
+  constructor({ terrainSetId, samples = [], mode = 'raise' }) {
+    this.label = `Terrain Tile Brush (${mode})`;
+    this.terrainSetId = terrainSetId;
+    this.samples = deepClone(samples);
+    this.mode = mode;
+    this._changes = null;
+    this._touchedTileKeys = [];
+  }
+
+  execute(worldState) {
+    const current = worldState.getTerrainTileSet(this.terrainSetId);
+    if (!current) throw new Error(`Terrain Tile Set "${this.terrainSetId}" does not exist.`);
+    if (!this._changes) {
+      const samples = this.samples.map((sample) => ({ ...sample, mode: sample.mode || this.mode }));
+      const result = applyTerrainTileBrushStroke(current, samples);
+      this._changes = result.changes;
+      this._touchedTileKeys = result.touchedTileKeys;
+      if (Object.keys(this._changes.after).length === 0) return;
+      worldState._replaceTerrainTileSet(result.terrainTileSet, this._touchedTileKeys);
+    } else {
+      worldState._replaceTerrainTileSet(applyTerrainTileBrushChanges(current, this._changes, 'after'), this._touchedTileKeys);
+    }
+    worldState.emit('world:changed', { reason: 'terrain-tile-brush', terrainSetId: this.terrainSetId, tileKeys: this._touchedTileKeys });
+  }
+
+  undo(worldState) {
+    if (!this._changes || Object.keys(this._changes.before).length === 0) return;
+    const current = worldState.getTerrainTileSet(this.terrainSetId);
+    if (!current) return;
+    worldState._replaceTerrainTileSet(applyTerrainTileBrushChanges(current, this._changes, 'before'), this._touchedTileKeys);
+    worldState.emit('world:changed', { reason: 'undo-terrain-tile-brush', terrainSetId: this.terrainSetId, tileKeys: this._touchedTileKeys });
+  }
+}
+
+export class AddFoliageInstancesCommand {
+  constructor({ instances = [], drawDistance = 1500, source = 'manual', label = 'Paint Foliage' } = {}) {
+    this.label = label;
+    this.instances = deepClone(instances);
+    this.drawDistance = drawDistance;
+    this.source = source;
+    this._beforeGroups = new Map();
+    this._afterGroups = new Map();
+    this._createdGroupIds = new Set();
+    this._executed = false;
+  }
+
+  execute(worldState) {
+    if (!worldState.isOpenWorld) throw new Error('Foliage Instance Groups require an Open World project.');
+    if (!this._executed) {
+      if (worldState.getFoliageInstanceCount() + this.instances.length > worldState.getWorldSettings().foliageInstanceLimit) {
+        throw new Error(`World foliage limit ${worldState.getWorldSettings().foliageInstanceLimit.toLocaleString()} would be exceeded.`);
+      }
+      const normalized = this.instances.map((instance) => ({
+        ...instance,
+        cellKey: instance.cellKey || getCellKey(instance.position[0], instance.position[2], worldState.getCellSize()),
+        layerId: instance.layerId || worldState.getActiveLayerId(),
+      }));
+      const lockedLayer = normalized.find((instance) => worldState.isLayerLocked(instance.layerId));
+      if (lockedLayer) throw new Error(`Layer "${lockedLayer.layerId}" is locked.`);
+      const updated = appendInstancesToGroups(worldState._instanceGroups, normalized, {
+        createGroupId: () => worldState.generateInstanceGroupId(),
+        createInstanceId: () => worldState.generateInstanceId(),
+        drawDistance: this.drawDistance,
+        source: this.source,
+      });
+      const currentById = new Map(worldState._instanceGroups.map((group) => [group.groupId, group]));
+      for (const group of updated) {
+        if (currentById.get(group.groupId) === group) continue;
+        const previous = currentById.get(group.groupId);
+        if (previous) this._beforeGroups.set(group.groupId, serializeInstanceGroupForCommand(previous));
+        else this._createdGroupIds.add(group.groupId);
+        this._afterGroups.set(group.groupId, serializeInstanceGroupForCommand(group));
+      }
+      this._executed = true;
+    }
+    for (const groupId of this._createdGroupIds) {
+      if (!worldState.hasInstanceGroup(groupId)) worldState._insertInstanceGroup(this._afterGroups.get(groupId));
+    }
+    for (const [groupId, group] of this._afterGroups) {
+      if (!this._createdGroupIds.has(groupId)) worldState._replaceInstanceGroup(group);
+    }
+    const groupIds = [...this._afterGroups.keys()];
+    worldState.emit('world:changed', { reason: 'paint-foliage', groupIds, instanceCount: this.instances.length });
+    return { groupIds, instanceCount: this.instances.length };
+  }
+
+  undo(worldState) {
+    for (const groupId of this._createdGroupIds) worldState._removeInstanceGroup(groupId);
+    for (const [groupId, group] of this._beforeGroups) {
+      if (worldState.hasInstanceGroup(groupId)) worldState._replaceInstanceGroup(group);
+      else worldState._insertInstanceGroup(group);
+    }
+    worldState.emit('world:changed', { reason: 'undo-paint-foliage' });
+  }
+}
+
+export class DeleteFoliageInstanceCommand {
+  constructor({ groupId, instanceId }) {
+    this.label = 'Erase Foliage Instance';
+    this.groupId = groupId;
+    this.instanceId = Number(instanceId);
+    this._before = null;
+    this._after = null;
+  }
+
+  execute(worldState) {
+    const group = worldState._instanceGroups.find((entry) => entry.groupId === this.groupId);
+    if (!group) throw new Error(`Instance Group "${this.groupId}" does not exist.`);
+    if (worldState.isLayerLocked(group.layerId)) throw new Error(`Layer "${group.layerId}" is locked.`);
+    if (!this._before) this._before = serializeInstanceGroupForCommand(group);
+    const result = removeInstanceFromGroup(group, this.instanceId);
+    if (!result.removed) throw new Error(`Instance ${this.instanceId} does not exist in group ${this.groupId}.`);
+    this._after = result.group.count > 0 ? serializeInstanceGroupForCommand(result.group) : null;
+    if (this._after) worldState._replaceInstanceGroup(this._after);
+    else worldState._removeInstanceGroup(this.groupId);
+    worldState.emit('world:changed', { reason: 'erase-foliage-instance', groupId: this.groupId, instanceId: this.instanceId });
+  }
+
+  undo(worldState) {
+    if (this._before) {
+      if (worldState.hasInstanceGroup(this.groupId)) worldState._replaceInstanceGroup(this._before);
+      else worldState._insertInstanceGroup(this._before);
+      worldState.emit('world:changed', { reason: 'undo-erase-foliage-instance', groupId: this.groupId, instanceId: this.instanceId });
+    }
+  }
+}
+
+export class DeleteFoliageInstancesCommand {
+  constructor({ instances = [] } = {}) {
+    this.label = 'Erase Foliage';
+    this.instances = deepClone(instances);
+    this._beforeGroups = new Map();
+  }
+
+  execute(worldState) {
+    const changed = new Map();
+    let removedCount = 0;
+    for (const item of this.instances) {
+      const group = changed.has(item.groupId)
+        ? changed.get(item.groupId)
+        : worldState._instanceGroups.find((entry) => entry.groupId === item.groupId);
+      if (!group) continue;
+      if (worldState.isLayerLocked(group.layerId)) throw new Error(`Layer "${group.layerId}" is locked.`);
+      if (!this._beforeGroups.has(group.groupId)) this._beforeGroups.set(group.groupId, serializeInstanceGroupForCommand(group));
+      const result = removeInstanceFromGroup(group, item.instanceId);
+      if (result.removed) {
+        removedCount += 1;
+        changed.set(group.groupId, result.group.count > 0 ? result.group : null);
+      }
+    }
+    for (const [groupId, group] of changed) {
+      if (group) worldState._replaceInstanceGroup(serializeInstanceGroupForCommand(group));
+      else worldState._removeInstanceGroup(groupId);
+    }
+    worldState.emit('world:changed', { reason: 'erase-foliage', removedCount, groupIds: [...changed.keys()] });
+    return { removedCount, groupIds: [...changed.keys()] };
+  }
+
+  undo(worldState) {
+    for (const [groupId, group] of this._beforeGroups) {
+      if (worldState.hasInstanceGroup(groupId)) worldState._replaceInstanceGroup(group);
+      else worldState._insertInstanceGroup(group);
+    }
+    worldState.emit('world:changed', { reason: 'undo-erase-foliage' });
+  }
+}
+
+function serializeInstanceGroupForCommand(group) {
+  return {
+    groupId: group.groupId,
+    cellKey: group.cellKey,
+    assetId: group.assetId,
+    layerId: group.layerId,
+    drawDistance: group.drawDistance,
+    windSway: Boolean(group.windSway),
+    tintEnabled: Boolean(group.tintEnabled),
+    count: group.count,
+    source: group.source,
+    transforms: Array.from(group.transforms),
+    instanceIds: Array.from(group.instanceIds),
+    provenance: group.provenance.map((entry) => entry ? deepClone(entry) : null),
+  };
+}
+
+export class PromoteFoliageInstanceCommand {
+  constructor({ groupId, instanceId }) {
+    this.label = 'Promote Instance to Object';
+    this.groupId = groupId;
+    this.instanceId = Number(instanceId);
+    this._beforeGroup = null;
+    this._afterGroup = null;
+    this._object = null;
+  }
+
+  execute(worldState) {
+    const group = worldState._instanceGroups.find((entry) => entry.groupId === this.groupId);
+    if (!group) throw new Error(`Instance Group "${this.groupId}" does not exist.`);
+    if (worldState.isLayerLocked(group.layerId)) throw new Error(`Layer "${group.layerId}" is locked.`);
+    if (!this._object) {
+      this._beforeGroup = serializeInstanceGroupForCommand(group);
+      const result = removeInstanceFromGroup(group, this.instanceId);
+      if (!result.removed) throw new Error(`Instance ${this.instanceId} does not exist.`);
+      this._afterGroup = result.group.count > 0 ? serializeInstanceGroupForCommand(result.group) : null;
+      const [x, y, z, yaw, sx, sy, sz] = result.removed.transform;
+      const generatedBy = result.removed.provenance;
+      this._object = {
+        objectId: worldState.generateObjectId(),
+        type: 'object',
+        name: worldState.generateObjectName(),
+        assetId: group.assetId,
+        zoneId: worldState.getActiveZoneId(),
+        legacyZoneId: null,
+        parentId: null,
+        layerId: group.layerId,
+        transform: { position: [x, y, z], rotation: [0, yaw * (180 / Math.PI), 0], scale: [sx, sy, sz] },
+        visible: true,
+        metadata: generatedBy ? { generatedBy: deepClone(generatedBy) } : {},
+      };
+    }
+    if (this._afterGroup) worldState._replaceInstanceGroup(this._afterGroup);
+    else worldState._removeInstanceGroup(this.groupId);
+    if (!worldState.hasObject(this._object.objectId)) worldState._insertObject(this._object);
+    worldState.emit('world:changed', { reason: 'promote-foliage-instance', groupId: this.groupId, instanceId: this.instanceId, objectId: this._object.objectId });
+    return deepClone(this._object);
+  }
+
+  undo(worldState) {
+    if (!this._beforeGroup || !this._object) return;
+    worldState._removeObjectsByIds(new Set([this._object.objectId]));
+    if (worldState.hasInstanceGroup(this.groupId)) worldState._replaceInstanceGroup(this._beforeGroup);
+    else worldState._insertInstanceGroup(this._beforeGroup);
+    worldState.emit('world:changed', { reason: 'undo-promote-foliage-instance' });
+  }
+}
+
+export class DemoteObjectToFoliageCommand {
+  constructor({ objectId, drawDistance = 1500 }) {
+    this.label = 'Demote Object to Foliage Instance';
+    this.objectId = objectId;
+    this.drawDistance = drawDistance;
+    this._object = null;
+    this._groupId = null;
+    this._instanceId = null;
+    this._beforeGroup = null;
+    this._afterGroup = null;
+  }
+
+  execute(worldState) {
+    const object = worldState.getObject(this.objectId);
+    if (!object) throw new Error(`Object "${this.objectId}" does not exist.`);
+    if (object.type !== 'object' || !object.assetId || object.parentId || object.materialRef) {
+      throw new Error('Only an unparented static Object without a material override can be demoted.');
+    }
+    if (!worldState.isOpenWorld) throw new Error('Demote to Foliage requires an Open World project.');
+    if (worldState.isLayerLocked(object.layerId)) throw new Error(`Layer "${object.layerId}" is locked.`);
+    if (!this._object) this._object = object;
+    const cellKey = getCellKey(object.transform.position[0], object.transform.position[2], worldState.getCellSize());
+    let group = worldState._instanceGroups.find((entry) => entry.cellKey === cellKey && entry.assetId === object.assetId && entry.layerId === object.layerId);
+    if (!group) {
+      this._groupId ||= worldState.generateInstanceGroupId();
+      group = { groupId: this._groupId, cellKey, assetId: object.assetId, layerId: object.layerId, drawDistance: this.drawDistance, windSway: true, source: object.metadata?.generatedBy ? 'ai' : 'manual', count: 0, transforms: new Float32Array(), instanceIds: new Uint32Array(), provenance: [] };
+    } else if (!this._beforeGroup) {
+      this._groupId = group.groupId;
+      this._beforeGroup = serializeInstanceGroupForCommand(group);
+    }
+    this._instanceId ||= worldState.generateInstanceId();
+    const packed = [
+      ...Array.from(group.transforms),
+      object.transform.position[0], object.transform.position[1], object.transform.position[2],
+      (object.transform.rotation[1] || 0) * (Math.PI / 180),
+      ...object.transform.scale,
+      0,
+    ];
+    const groupAfter = {
+      ...group,
+      count: group.count + 1,
+      transforms: packed,
+      instanceIds: [...Array.from(group.instanceIds), this._instanceId],
+      provenance: [...group.provenance, object.metadata?.generatedBy ? deepClone(object.metadata.generatedBy) : null],
+    };
+    if (!this._afterGroup) this._afterGroup = serializeInstanceGroupForCommand(groupAfter);
+    if (worldState.hasInstanceGroup(groupAfter.groupId)) worldState._replaceInstanceGroup(groupAfter);
+    else worldState._insertInstanceGroup(groupAfter);
+    worldState._removeObjectsByIds(new Set([this.objectId]));
+    worldState.emit('world:changed', { reason: 'demote-object-to-foliage', objectId: this.objectId, groupId: groupAfter.groupId, instanceId: this._instanceId });
+  }
+
+  undo(worldState) {
+    if (!this._object) return;
+    if (this._beforeGroup) worldState._replaceInstanceGroup(this._beforeGroup);
+    else worldState._removeInstanceGroup(this._groupId);
+    if (!worldState.hasObject(this.objectId)) worldState._insertObject(this._object);
+    worldState.emit('world:changed', { reason: 'undo-demote-object-to-foliage', objectId: this.objectId });
+  }
+}
+
+export class ConvertLegacyTerrainToTilesCommand {
+  constructor({ seed = 1, tileSize = null } = {}) {
+    this.label = 'Convert Terrain to Tiles';
+    this.seed = seed;
+    this.tileSize = tileSize;
+    this._sourceTerrains = null;
+    this._tileSets = null;
+  }
+
+  execute(worldState) {
+    if (!worldState.isOpenWorld) throw new Error('Convert Terrain to Tiles is available in Open World projects.');
+    if (!this._sourceTerrains) {
+      this._sourceTerrains = worldState.getTerrains();
+      if (this._sourceTerrains.length === 0) throw new Error('There are no legacy heightmap terrains to convert.');
+      const tileSize = this.tileSize || worldState.getCellSize();
+      this._tileSets = this._sourceTerrains.map((terrain) => convertLegacyTerrainToTileSet(terrain, {
+        tileSize,
+        seed: this.seed,
+        terrainSetId: worldState.generateTerrainTileSetId(),
+      }).terrainTileSet);
+      for (const tileSet of this._tileSets) {
+        const validation = validateTerrainTileSet(tileSet);
+        if (!validation.valid) throw new Error(validation.errors.join(' '));
+        if (worldState.hasTerrainTileSet(tileSet.terrainSetId)) throw new Error(`Terrain Tile Set "${tileSet.terrainSetId}" already exists.`);
+      }
+    }
+    const inserted = [];
+    try {
+      for (const tileSet of this._tileSets) {
+        worldState._insertTerrainTileSet(tileSet);
+        inserted.push(tileSet.terrainSetId);
+      }
+      for (const terrain of this._sourceTerrains) worldState._removeTerrainById(terrain.terrainId);
+    } catch (error) {
+      for (const id of inserted) worldState._removeTerrainTileSetById(id);
+      for (const terrain of this._sourceTerrains) {
+        if (!worldState.hasTerrain(terrain.terrainId)) worldState._insertTerrain(terrain);
+      }
+      throw error;
+    }
+    worldState.emit('world:changed', { reason: 'convert-terrain-to-tiles', terrainSetIds: this._tileSets.map((set) => set.terrainSetId) });
+    return deepClone(this._tileSets);
+  }
+
+  undo(worldState) {
+    for (const tileSet of this._tileSets || []) worldState._removeTerrainTileSetById(tileSet.terrainSetId);
+    for (const terrain of this._sourceTerrains || []) {
+      if (!worldState.hasTerrain(terrain.terrainId)) worldState._insertTerrain(terrain);
+    }
+    worldState.emit('world:changed', { reason: 'undo-convert-terrain-to-tiles' });
+  }
+}
+
 export class SnapToTerrainCommand {
   constructor({ objectId = null, objectIds = null, yOffset = 0 }) {
     this.label = 'Snap to Terrain';
@@ -3665,6 +4207,7 @@ export class ApplyBuildPlanCommand {
 
       let resolvedZoneId = this.targetZoneId || worldState.getActiveZoneId();
       let createdZoneId = null;
+      const isAreaMode = this.mode === 'add_to_area' || this.mode === 'replace_area';
 
       if (this.mode === 'new_zone') {
         const zoneId = worldState.generateZoneId();
@@ -3681,7 +4224,7 @@ export class ApplyBuildPlanCommand {
         worldState.setActiveZoneId(zoneId);
         resolvedZoneId = zoneId;
         createdZoneId = zoneId;
-      } else {
+      } else if (this.mode === 'add_to_zone' || this.mode === 'replace_zone') {
         if (!worldState.hasZone(resolvedZoneId)) {
           throw new Error(`Zone đích "${resolvedZoneId}" không tồn tại.`);
         }
@@ -3701,6 +4244,40 @@ export class ApplyBuildPlanCommand {
           for (const sid of targets.removableSpawnIds) worldState._removeSpawnPointById(sid);
           for (const tid of targets.removableTriggerIds) worldState._removeTriggerById(tid);
         }
+      } else if (isAreaMode) {
+        if (!worldState.isOpenWorld) throw new Error('Target Area requires a schema v2 world.');
+        const area = this.expandedPlan.target?.area;
+        if (!area || !this.expandedPlan.target?.bounds) throw new Error('Target Area is missing its shape or bounds.');
+        if (this.mode === 'replace_area') {
+          const region = { regionId: 'ai_target', name: 'AI Target', shape: area.shape };
+          const areaObjects = worldState.queryObjectsAABB(this.expandedPlan.target.bounds).filter((object) =>
+            (!area.shape || pointInRegion(object.transform?.position, region)) &&
+            isAiObject(object) && !worldState.isLayerLocked(object.layerId)
+          );
+          const edited = areaObjects.filter((object) => object.metadata?.generatedBy?.edited);
+          if (edited.length && !this.replaceEdited && !this.preserveEdited) {
+            throw new Error(`Target Area contains ${edited.length} edited AI object(s); confirmation is required.`);
+          }
+          const removable = areaObjects
+            .filter((object) => this.replaceEdited || !object.metadata?.generatedBy?.edited)
+            .map((object) => object.objectId);
+          if (removable.length) worldState._removeObjectsByIds(new Set(removable));
+          const foliageToRemove = [];
+          for (const group of worldState._instanceGroups) {
+            const transforms = group.transforms;
+            for (let index = 0; index < group.count; index += 1) {
+              const provenance = group.provenance[index];
+              if (!provenance?.planId || provenance.edited) continue;
+              const x = transforms[index * 8];
+              const z = transforms[index * 8 + 2];
+              if (x < this.expandedPlan.target.bounds.min[0] || x > this.expandedPlan.target.bounds.max[0] ||
+                  z < this.expandedPlan.target.bounds.min[2] || z > this.expandedPlan.target.bounds.max[2]) continue;
+              if (area.shape && !pointInRegion([x, 0, z], region)) continue;
+              foliageToRemove.push({ groupId: group.groupId, instanceId: group.instanceIds[index] });
+            }
+          }
+          if (foliageToRemove.length) new DeleteFoliageInstancesCommand({ instances: foliageToRemove }).execute(worldState);
+        }
       }
 
       const createdObjectIds = [];
@@ -3709,12 +4286,15 @@ export class ApplyBuildPlanCommand {
       const createdSpawnIds = [];
       const createdTriggerIds = [];
       const createdMaterialIds = [];
+      const foliageInstances = [];
+      let createdInstanceCount = 0;
+      let createdInstanceGroupIds = [];
       let assignedMaterialCount = 0;
       const tempIdMap = new Map();
       const objRoleById = new Map();
 
       // Phase 5 Smart Generate: Apply environment, pending terrainEdits, and procedural objects
-      if (this.expandedPlan.environment) {
+      if (this.expandedPlan.environment && !isAreaMode) {
         worldState._setEnvironment({
           ...deepClone(this.expandedPlan.environment),
           metadata: deepClone(provenanceMeta),
@@ -3777,6 +4357,28 @@ export class ApplyBuildPlanCommand {
 
       for (let i = 0; i < objectsToCreate.length; i += 1) {
         const item = objectsToCreate[i];
+        if (worldState.isOpenWorld && item.foliageCandidate && !item.parentTempId) {
+          const position = [...item.position];
+          const cellKey = getCellKey(position[0], position[2], worldState.getCellSize());
+          foliageInstances.push({
+            assetId: item.assetId,
+            layerId: worldState.getActiveLayerId(),
+            position,
+            rotationY: (Number(item.rotation?.[1]) || 0) * (Math.PI / 180),
+            scale: Array.isArray(item.scale) ? [...item.scale] : [1, 1, 1],
+            cellKey,
+            source: 'ai',
+            generatedBy: {
+              ...buildGeneratedByMeta({ planId, promptId, seed, edited: false }),
+              source: 'ai',
+              cellKey,
+            },
+          });
+          if (this.simulateMidError && i + 1 >= halfIdx) {
+            throw new Error('Simulated mid-transaction failure during ApplyBuildPlan');
+          }
+          continue;
+        }
         const isContainer = item.type === 'building' || item.type === 'group';
         if (!isContainer && !worldState.hasAsset(item.assetId)) {
           throw new Error(`Asset "${item.assetId}" không tồn tại trong Asset Library.`);
@@ -3856,6 +4458,16 @@ export class ApplyBuildPlanCommand {
         if (this.simulateMidError && i + 1 >= halfIdx) {
           throw new Error('Simulated mid-transaction failure during ApplyBuildPlan');
         }
+      }
+
+      if (foliageInstances.length > 0) {
+        const result = new AddFoliageInstancesCommand({
+          instances: foliageInstances,
+          source: 'ai',
+          label: 'AI Scatter Foliage',
+        }).execute(worldState);
+        createdInstanceCount = result.instanceCount;
+        createdInstanceGroupIds = result.groupIds;
       }
 
       if (this.simulateMidError && objectsToCreate.length === 0) {
@@ -3938,7 +4550,14 @@ export class ApplyBuildPlanCommand {
         const hasTargets = Array.isArray(mOp.targets) && mOp.targets.length > 0;
         const hasSelector = Boolean(hasTargets || mOp.assetId || mOp.role || mOp.targetName);
         const candidates =
-          createdObjectIds.length > 0 && !hasTargets
+          (this.mode === 'add_to_area' || this.mode === 'replace_area')
+            ? worldState.queryObjectsAABB(this.expandedPlan.target.bounds).filter((object) => {
+                const area = this.expandedPlan.target.area;
+                return !area?.shape || pointInRegion(object.transform?.position, {
+                  regionId: 'ai_target', name: 'AI Target', shape: area.shape,
+                });
+              })
+            : createdObjectIds.length > 0 && !hasTargets
             ? createdObjectIds.map((id) => worldState.getObject(id)).filter(Boolean)
             : worldState.getObjectsInZone(resolvedZoneId);
 
@@ -3986,6 +4605,8 @@ export class ApplyBuildPlanCommand {
         mode: this.mode,
         zoneId: resolvedZoneId,
         createdObjectIds,
+        createdInstanceGroupIds,
+        createdInstanceCount,
         createdProceduralIds,
         createdLightIds,
         createdSpawnIds,
@@ -3993,6 +4614,7 @@ export class ApplyBuildPlanCommand {
         createdMaterialIds,
         environmentApplied: Boolean(this.expandedPlan.environment),
         objectCount: createdObjectIds.length,
+        instanceCount: createdInstanceCount,
         createdAt: Date.now(),
       });
 
@@ -4005,6 +4627,8 @@ export class ApplyBuildPlanCommand {
         zoneId: resolvedZoneId,
         createdZoneId,
         createdObjectIds,
+        createdInstanceGroupIds,
+        createdInstanceCount,
         createdProceduralIds,
         createdLightIds,
         createdSpawnIds,
@@ -4033,6 +4657,212 @@ export class ApplyBuildPlanCommand {
       activeZoneId: this._beforeActiveZoneId,
       selection: this._beforeSelection || [],
       reason: 'undo-apply-build-plan',
+    });
+  }
+}
+
+export class ApplyWorldBlueprintCommand {
+  constructor({ blueprint } = {}) {
+    this.label = 'Apply World Blueprint';
+    this.blueprint = deepClone(blueprint);
+    this.beforeWorld = null;
+    this.afterWorld = null;
+    this.beforeActiveZoneId = null;
+    this.beforeSelection = null;
+    this.summary = null;
+  }
+
+  execute(worldState) {
+    if (!worldState.isOpenWorld) throw new Error('WorldBlueprint requires an Open World project.');
+    if (!this.blueprint) throw new Error('WorldBlueprint is missing.');
+    if (this.afterWorld) {
+      worldState.replaceWorldData(this.afterWorld, {
+        activeZoneId: this.beforeActiveZoneId,
+        selection: this.beforeSelection,
+        reason: 'redo-world-blueprint',
+      });
+      return deepClone(this.summary);
+    }
+
+    this.beforeWorld = worldState.serializeWorld();
+    this.beforeActiveZoneId = worldState.getActiveZoneId();
+    this.beforeSelection = worldState.getSelection();
+    return runWorldTransaction(worldState, () => {
+      const validation = validateWorldBlueprint(this.blueprint, { worldSettings: worldState.getWorldSettings() });
+      if (!validation.valid) throw new Error(validation.errors.join('; '));
+      const blueprint = validation.blueprint;
+      for (const region of worldState.getRegions().filter((item) => item.metadata?.worldBlueprintId)) {
+        worldState._removeRegionById(region.regionId);
+      }
+      for (const set of worldState.getTerrainTileSets().filter((item) => item.worldBlueprintId)) {
+        worldState._removeTerrainTileSetById(set.terrainSetId);
+      }
+      worldState.updateWorldSettings({ worldSeed: blueprint.worldSeed });
+      worldState._setWorldBlueprint(blueprint);
+
+      const usedRegionIds = new Set(worldState.getRegions().map((region) => region.regionId));
+      const regionIds = [];
+      for (const [index, source] of blueprint.regions.entries()) {
+        const baseId = `reg_bp_${blueprint.worldSeed.toString(16)}_${String(index + 1).padStart(2, '0')}`;
+        let regionId = baseId;
+        let suffix = 1;
+        while (usedRegionIds.has(regionId)) regionId = `${baseId}_${suffix++}`;
+        usedRegionIds.add(regionId);
+        worldState._insertRegion({
+          regionId,
+          name: source.name,
+          shape: { type: 'polygon', points: deepClone(source.polygon) },
+          priority: source.priority,
+          biome: source.biome,
+          overrides: {},
+          gameplay: {},
+          blend: source.blend,
+          metadata: { worldBlueprintId: blueprint.blueprintId },
+        });
+        regionIds.push(regionId);
+      }
+
+      let terrainSetId = null;
+      if (worldState.getTerrainTileSets().length === 0) {
+        const settings = worldState.getWorldSettings();
+        const origin = settings.worldOrigin || [0, 0];
+        const size = settings.worldSize || [4096, 4096];
+        const biomeElevation = { ocean: 8, plains: 16, wetlands: 14, desert: 20, urban: 12, forest: 28, snow: 38, hills: 48, mountains: 86 };
+        const biomeCounts = new Map();
+        for (const row of blueprint.grid.cells) for (const biome of row) biomeCounts.set(biome, (biomeCounts.get(biome) || 0) + 1);
+        const total = [...biomeCounts.values()].reduce((sum, count) => sum + count, 0) || 1;
+        const heightScale = [...biomeCounts].reduce((sum, [biome, count]) => sum + (biomeElevation[biome] || 20) * count, 0) / total;
+        const dominantBiome = [...biomeCounts].sort((a, b) => b[1] - a[1])[0]?.[0] || 'plains';
+        const set = {
+          ...createTerrainTileSet({
+          terrainSetId: worldState.generateTerrainTileSetId(),
+          name: `${blueprint.name} Terrain`,
+          tileSize: settings.cellSize,
+          origin,
+          worldBounds: {
+            minX: origin[0] - size[0] / 2,
+            maxX: origin[0] + size[0] / 2,
+            minZ: origin[1] - size[1] / 2,
+            maxZ: origin[1] + size[1] / 2,
+          },
+          seed: blueprint.worldSeed,
+          heightScale,
+          noise: { frequency: 0.00065, octaves: 3, persistence: 0.56, lacunarity: 2 },
+          palette: dominantBiome,
+          }),
+          worldBlueprintId: blueprint.blueprintId,
+        };
+        const terrainValidation = validateTerrainTileSet(set);
+        if (!terrainValidation.valid) throw new Error(terrainValidation.errors.join('; '));
+        worldState._insertTerrainTileSet(set);
+        terrainSetId = set.terrainSetId;
+      }
+      this.summary = {
+        blueprintId: blueprint.blueprintId,
+        cellCount: blueprint.grid.cols * blueprint.grid.rows,
+        settlementCount: blueprint.settlements.length,
+        roadCount: blueprint.roads.length,
+        riverCount: blueprint.rivers.length,
+        regionIds,
+        terrainSetId,
+      };
+      this.afterWorld = worldState.serializeWorld();
+      return deepClone(this.summary);
+    });
+  }
+
+  undo(worldState) {
+    if (!this.beforeWorld) return;
+    worldState.replaceWorldData(this.beforeWorld, {
+      activeZoneId: this.beforeActiveZoneId,
+      selection: this.beforeSelection,
+      reason: 'undo-world-blueprint',
+    });
+  }
+}
+
+export class ApplyWorldBlueprintCellBatchCommand {
+  constructor({ entries = [], prompt = '', simulateMidError = false } = {}) {
+    this.label = 'Generate World Cells';
+    this.entries = deepClone(entries);
+    this.prompt = String(prompt || '');
+    this.simulateMidError = Boolean(simulateMidError);
+    this.beforeWorld = null;
+    this.afterWorld = null;
+    this.beforeActiveZoneId = null;
+    this.beforeSelection = null;
+    this.summary = null;
+  }
+
+  execute(worldState) {
+    if (!worldState.isOpenWorld) throw new Error('Cell generation requires an Open World project.');
+    if (!Array.isArray(this.entries) || this.entries.length < 1 || this.entries.length > 4) {
+      throw new Error('A Cell generation batch must contain between 1 and 4 Cells.');
+    }
+    const cellKeys = this.entries.map((entry) => entry?.job?.cellKey);
+    if (cellKeys.some((key) => typeof key !== 'string') || new Set(cellKeys).size !== cellKeys.length) {
+      throw new Error('A Cell batch must have one valid plan per unique Cell.');
+    }
+    const objectCount = this.entries.reduce((sum, entry) => sum + (Number(entry?.expandedPlan?.stats?.objectCount ?? entry?.objectCount) || 0), 0);
+    if (objectCount > 2000) throw new Error(`A Cell batch cannot exceed 2,000 Objects (received ${objectCount}).`);
+    const invalidEntry = this.entries.find((entry) => !entry?.expandedPlan?.ok || !entry?.expandedPlan?.target?.bounds || !entry?.expandedPlan?.target?.area);
+    if (invalidEntry) throw new Error(`Cell ${invalidEntry?.job?.cellKey || '?'} is missing a validated, bounded Build Plan.`);
+    if (worldState.isLayerLocked(worldState.getActiveLayerId())) {
+      throw new Error(`Layer "${worldState.getActiveLayerId()}" is locked.`);
+    }
+    if (this.afterWorld) {
+      worldState.replaceWorldData(this.afterWorld, {
+        activeZoneId: this.beforeActiveZoneId,
+        selection: this.beforeSelection,
+        reason: 'redo-world-blueprint-cells',
+      });
+      return deepClone(this.summary);
+    }
+
+    this.beforeWorld = worldState.serializeWorld();
+    this.beforeActiveZoneId = worldState.getActiveZoneId();
+    this.beforeSelection = worldState.getSelection();
+    try {
+      this.summary = runWorldTransaction(worldState, () => {
+        const summaries = [];
+        for (const [index, entry] of this.entries.entries()) {
+          const cellCommand = new ApplyBuildPlanCommand({
+            expandedPlan: entry.expandedPlan,
+            prompt: this.prompt,
+            mode: 'add_to_area',
+            targetZoneId: null,
+          });
+          summaries.push(cellCommand.execute(worldState));
+          if (this.simulateMidError && index === Math.floor(this.entries.length / 2)) {
+            throw new Error('Simulated Cell batch failure.');
+          }
+        }
+        return {
+          cellKeys,
+          objectCount,
+          planIds: summaries.map((summary) => summary.planId),
+          createdObjectIds: summaries.flatMap((summary) => summary.createdObjectIds || []),
+          createdInstanceCount: summaries.reduce((sum, summary) => sum + (summary.createdInstanceCount || 0), 0),
+        };
+      });
+      this.afterWorld = worldState.serializeWorld();
+      return deepClone(this.summary);
+    } catch (error) {
+      worldState.replaceWorldData(this.beforeWorld, {
+        activeZoneId: this.beforeActiveZoneId,
+        selection: this.beforeSelection,
+        reason: 'rollback-world-blueprint-cells',
+      });
+      throw error;
+    }
+  }
+
+  undo(worldState) {
+    if (!this.beforeWorld) return;
+    worldState.replaceWorldData(this.beforeWorld, {
+      activeZoneId: this.beforeActiveZoneId,
+      selection: this.beforeSelection,
+      reason: 'undo-world-blueprint-cells',
     });
   }
 }
@@ -4067,6 +4897,15 @@ export class DeleteBuildPlanObjectsCommand {
           worldState._removeLightById(l.lightId);
         }
       }
+      const generatedInstanceIds = [];
+      for (const group of worldState._instanceGroups) {
+        for (let index = 0; index < group.count; index += 1) {
+          if (group.provenance[index]?.planId === this.planId) {
+            generatedInstanceIds.push({ groupId: group.groupId, instanceId: group.instanceIds[index] });
+          }
+        }
+      }
+      if (generatedInstanceIds.length) new DeleteFoliageInstancesCommand({ instances: generatedInstanceIds }).execute(worldState);
       for (const s of worldState.getSpawnPoints()) {
         if (s.metadata?.generatedBy?.planId === this.planId) {
           worldState._removeSpawnPointById(s.spawnId);

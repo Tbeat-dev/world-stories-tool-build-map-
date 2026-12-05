@@ -947,6 +947,9 @@ textarea.invalid {
   font-weight: 600;
   color: var(--cyan);
   cursor: pointer;
+  height: 28px;
+  box-sizing: border-box;
+  overflow: hidden;
 }
 
 .zone-group-header.active-zone {
@@ -988,6 +991,15 @@ textarea.invalid {
   border: 1px solid transparent;
   margin-bottom: 1px;
   position: relative;
+  height: 28px;
+  box-sizing: border-box;
+  overflow: hidden;
+}
+
+.outliner-virtual-spacer {
+  flex: none;
+  width: 1px;
+  pointer-events: none;
 }
 
 .tree-item:hover {
@@ -1582,6 +1594,31 @@ textarea.invalid {
 
 .ai-btn-row button {
   flex: 1;
+}
+
+.ai-blueprint-card {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xs);
+  background: var(--bg-card);
+  padding: 8px;
+  margin-bottom: 6px;
+}
+
+.ai-blueprint-summary {
+  color: var(--text-muted);
+  font-size: 10px;
+  line-height: 1.4;
+  margin-top: 4px;
+}
+
+.ai-blueprint-canvas {
+  display: block;
+  width: 100%;
+  max-height: 220px;
+  object-fit: contain;
+  margin: 7px 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xs);
 }
 
 .ai-sample-chips {
@@ -2981,5 +3018,25 @@ textarea.invalid {
 .accordion-header {
   min-height: 28px;
   height: 28px;
+}
+
+.world-map-canvas {
+  display: block;
+  width: min(100%, 960px);
+  height: auto;
+  aspect-ratio: 12 / 7;
+  background: rgb(7 17 31);
+  border: 1px solid var(--border-subtle, rgb(148 163 184 / 22%));
+  border-radius: 8px;
+  cursor: crosshair;
+}
+
+.world-map-status {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  margin-top: 8px;
+  color: var(--text-secondary, rgb(148 163 184));
+  font-size: 12px;
 }
 

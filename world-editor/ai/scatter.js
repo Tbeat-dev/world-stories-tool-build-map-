@@ -24,6 +24,7 @@ import {
   zoneHasGroundOrTerrain,
 } from './generators/heightQuery.js';
 import { buildPathCarveEdit, pointToPathDistance } from './generators/path.js';
+import { pointInRegion as pointInWorldRegion } from '../regions.js';
 
 function round4(n) {
   return Math.round(n * 10000) / 10000;
@@ -88,9 +89,19 @@ function computeSlopeAlignedRotation(normal, yawDeg) {
   ];
 }
 
-function buildCombinedQuerySource(worldState, resolvedZoneId, resolvedMode, pendingProcedural) {
-  const existingObjects =
-    worldState && resolvedZoneId && (resolvedMode === 'add_to_zone' || resolvedMode === 'replace_zone')
+function buildCombinedQuerySource(worldState, resolvedZoneId, resolvedMode, pendingProcedural, targetArea, bounds) {
+  const areaMode = resolvedMode === 'add_to_area' || resolvedMode === 'replace_area';
+  const areaObjects = areaMode && worldState
+    ? worldState.queryObjectsAABB(bounds).filter((object) => {
+        if (targetArea?.shape && !pointInWorldRegion(object.transform?.position, {
+          regionId: 'ai_target', name: 'AI Target', shape: targetArea.shape,
+        })) return false;
+        return !(resolvedMode === 'replace_area' && isAiObject(object) && !object.metadata?.generatedBy?.edited);
+      })
+    : null;
+  const existingObjects = areaMode
+    ? areaObjects
+    : worldState && resolvedZoneId && (resolvedMode === 'add_to_zone' || resolvedMode === 'replace_zone')
       ? worldState.getObjectsInZone(resolvedZoneId).filter((o) => {
           if (resolvedMode === 'replace_zone' && isAiObject(o) && !o.metadata?.generatedBy?.edited) {
             return false;
@@ -98,8 +109,9 @@ function buildCombinedQuerySource(worldState, resolvedZoneId, resolvedMode, pend
           return true;
         })
       : [];
-  const existingTerrains =
-    worldState && resolvedZoneId && (resolvedMode === 'add_to_zone' || resolvedMode === 'replace_zone')
+  const existingTerrains = areaMode
+    ? (areaObjects || []).filter((object) => object.type === 'terrain' || object.generator?.type === 'terrain')
+    : worldState && resolvedZoneId && (resolvedMode === 'add_to_zone' || resolvedMode === 'replace_zone')
       ? worldState.getTerrains().filter((t) => t.zoneId === resolvedZoneId)
       : [];
 
@@ -116,6 +128,8 @@ export function expandBuildPlan(
     assets = null,
     targetMode = null,
     targetZoneId = null,
+    targetArea = null,
+    targetBounds = null,
     smartGenerate = null,
     maxObjects = MAX_APPLY_OBJECTS,
   } = {}
@@ -130,6 +144,8 @@ export function expandBuildPlan(
     assets: assetList,
     targetMode,
     targetZoneId,
+    targetArea,
+    targetBounds,
     smartGenerate,
   });
 
@@ -170,6 +186,7 @@ export function expandBuildPlan(
   const bounds = plan.target.bounds;
   const resolvedMode = plan.target.mode;
   const resolvedZoneId = plan.target.zoneId;
+  const resolvedArea = plan.target.area;
 
   // Pass 1: Process procedural foundation generators in deterministic dependency order:
   // environment -> terrain/ground -> water -> path (+carveDepth)
@@ -242,9 +259,10 @@ export function expandBuildPlan(
           for (const t of planTerrains) {
             t.edits.push(carveEdit);
           }
-        } else if (worldState && resolvedZoneId && resolvedMode !== 'new_zone') {
-          const existingTerrains = worldState
-            .getObjectsInZone(resolvedZoneId)
+        } else if (worldState && resolvedMode !== 'new_zone') {
+          const existingTerrains = (resolvedMode === 'add_to_area' || resolvedMode === 'replace_area'
+            ? worldState.queryObjectsAABB(bounds)
+            : worldState.getObjectsInZone(resolvedZoneId))
             .filter((o) => o.type === 'terrain' || o.generator?.type === 'terrain');
           for (const et of existingTerrains) {
             terrainEdits.push({ targetObjectId: et.objectId, edit: carveEdit });
@@ -277,7 +295,9 @@ export function expandBuildPlan(
     worldState,
     resolvedZoneId,
     resolvedMode,
-    proceduralObjects
+    proceduralObjects,
+    resolvedArea,
+    bounds,
   );
   // Apply pending terrainEdits virtually on cloned references inside querySource
   if (terrainEdits.length > 0) {
@@ -356,8 +376,11 @@ export function expandBuildPlan(
 
   // Seed occupied footprints from existing objects in target zone
   const occupied = [];
-  if (worldState && resolvedZoneId && (resolvedMode === 'add_to_zone' || resolvedMode === 'replace_zone')) {
-    const existing = worldState.getObjectsInZone(resolvedZoneId);
+  if (worldState && (resolvedMode === 'add_to_area' || resolvedMode === 'replace_area' ||
+      resolvedMode === 'add_to_zone' || resolvedMode === 'replace_zone')) {
+    const existing = resolvedMode === 'add_to_area' || resolvedMode === 'replace_area'
+      ? querySource.objects.filter((object) => object.objectId)
+      : worldState.getObjectsInZone(resolvedZoneId);
     for (const obj of existing) {
       if (
         obj.type === 'group' ||
@@ -561,6 +584,7 @@ export function expandBuildPlan(
         const ok = pushObject(
           {
             assetId: cat.assetId,
+            foliageCandidate: (cat.tags || []).some((tag) => ['foliage', 'tree', 'grass', 'bush', 'fern', 'plant'].includes(String(tag).toLowerCase())),
             name: sanitizeObjectName(`${cat.name}_${String(objects.length + 1).padStart(3, '0')}`),
             position: [round4(rx), groundY, round4(rz)],
             rotation,
@@ -961,6 +985,83 @@ export function expandBuildPlan(
 
   if (hitObjectCap) {
     warnings.push(`Đã chạm giới hạn tối đa ${maxObjects} Object mỗi lần Apply.`);
+  }
+
+  if (resolvedArea?.shape) {
+    const inTarget = (position) => pointInWorldRegion(position, {
+      regionId: 'ai_target', name: 'AI Target', shape: resolvedArea.shape,
+    });
+    const beforeCount = objects.length + proceduralObjects.length + lights.length + spawnPoints.length + triggers.length;
+    for (let i = objects.length - 1; i >= 0; i -= 1) if (!inTarget(objects[i].position)) objects.splice(i, 1);
+    let droppedCarvingPath = false;
+    for (let i = proceduralObjects.length - 1; i >= 0; i -= 1) {
+      const item = proceduralObjects[i];
+      const type = item.generator?.type;
+      const params = item.generator?.params || {};
+      if (['terrain', 'ground', 'water'].includes(type)) {
+        const shape = resolvedArea.shape;
+        if ((shape.type !== 'rectangle' && shape.type !== 'rect') ||
+            !Array.isArray(params.center) || !Array.isArray(params.size)) {
+          proceduralObjects.splice(i, 1);
+          continue;
+        }
+        const shapeMin = shape.min || shape.bounds?.min;
+        const shapeMax = shape.max || shape.bounds?.max;
+        const left = Math.max(bounds.min[0], shapeMin[0], params.center[0] - params.size[0] * 0.5);
+        const right = Math.min(bounds.max[0], shapeMax[0], params.center[0] + params.size[0] * 0.5);
+        const near = Math.max(bounds.min[2], shapeMin[1], params.center[1] - params.size[1] * 0.5);
+        const far = Math.min(bounds.max[2], shapeMax[1], params.center[1] + params.size[1] * 0.5);
+        if (right - left < 1 || far - near < 1) {
+          proceduralObjects.splice(i, 1);
+          continue;
+        }
+        params.center = [round4((left + right) * 0.5), round4((near + far) * 0.5)];
+        params.size = [round4(right - left), round4(far - near)];
+        continue;
+      }
+      if (type === 'path') {
+        const pathPoints = Array.isArray(params.points) ? params.points : [];
+        const halfWidth = Math.max(0.25, (Number(params.width) || 3) * 0.5);
+        let contained = pathPoints.length >= 2;
+        for (let pointIndex = 0; contained && pointIndex < pathPoints.length; pointIndex += 1) {
+          const [x, z] = pathPoints[pointIndex].length >= 3
+            ? [pathPoints[pointIndex][0], pathPoints[pointIndex][2]]
+            : pathPoints[pointIndex];
+          if (!inTarget([x, 0, z])) { contained = false; break; }
+          if (pointIndex === pathPoints.length - 1) continue;
+          const nextPoint = pathPoints[pointIndex + 1];
+          const nx = nextPoint[0]; const nz = nextPoint.length >= 3 ? nextPoint[2] : nextPoint[1];
+          const dx = nx - x; const dz = nz - z;
+          const distance = Math.hypot(dx, dz);
+          const steps = Math.max(1, Math.ceil(distance / halfWidth));
+          const perpendicular = distance > 1e-8 ? [-dz / distance * halfWidth, dx / distance * halfWidth] : [halfWidth, 0];
+          for (let step = 0; step <= steps && contained; step += 1) {
+            const t = step / steps;
+            const px = x + dx * t; const pz = z + dz * t;
+            for (const sign of [-1, 1]) {
+              if (!inTarget([px + perpendicular[0] * sign, 0, pz + perpendicular[1] * sign])) contained = false;
+            }
+          }
+        }
+        if (!contained) {
+          droppedCarvingPath ||= Number(params.carveDepth) > 0;
+          proceduralObjects.splice(i, 1);
+        }
+        continue;
+      }
+      const center = params.center || item.position;
+      if (Array.isArray(center) && !inTarget([center[0], 0, center[1] ?? center[2]])) proceduralObjects.splice(i, 1);
+    }
+    if (droppedCarvingPath) terrainEdits.length = 0;
+    for (let i = lights.length - 1; i >= 0; i -= 1) if (!inTarget(lights[i].position)) lights.splice(i, 1);
+    for (let i = spawnPoints.length - 1; i >= 0; i -= 1) if (!inTarget(spawnPoints[i].position)) spawnPoints.splice(i, 1);
+    for (let i = triggers.length - 1; i >= 0; i -= 1) {
+      const trigger = triggers[i];
+      const center = trigger.bounds.min.map((value, axis) => (value + trigger.bounds.max[axis]) * 0.5);
+      if (!inTarget(center)) triggers.splice(i, 1);
+    }
+    const afterCount = objects.length + proceduralObjects.length + lights.length + spawnPoints.length + triggers.length;
+    if (beforeCount !== afterCount) warnings.push(`${beforeCount - afterCount} generated item(s) outside the selected Region were removed from the preview.`);
   }
 
   const proceduralTypes = [...new Set(proceduralObjects.map((p) => p.type))];

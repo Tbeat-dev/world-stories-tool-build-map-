@@ -1,0 +1,159 @@
+{
+  "skills": {
+    "openspec-apply-change": {
+      "commit": "92789c1eda17bbfade4a4274903038dcfe6cbff0",
+      "computedHash": "0a0307e447211b8c9e30aab39f7521ddc14c68458ee84982d84cc28f15bf920d",
+      "skillPath": ".agents/skills/openspec-apply-change/SKILL.md",
+      "source": "full-stack-skills/threejs-skills",
+      "sourceType": "github"
+    },
+    "openspec-archive-change": {
+      "commit": "92789c1eda17bbfade4a4274903038dcfe6cbff0",
+      "computedHash": "6d066b645b8328a96588934bdab235c69f5567b5894481efe55e789cb0a79b59",
+      "skillPath": ".agents/skills/openspec-archive-change/SKILL.md",
+      "source": "full-stack-skills/threejs-skills",
+      "sourceType": "github"
+    },
+    "openspec-explore": {
+      "commit": "92789c1eda17bbfade4a4274903038dcfe6cbff0",
+      "computedHash": "ab4d00600960f050f7c01a231e03cc3efa6bb1f2a0591cf24aa1ede3915327eb",
+      "skillPath": ".agents/skills/openspec-explore/SKILL.md",
+      "source": "full-stack-skills/threejs-skills",
+      "sourceType": "github"
+    },
+    "openspec-propose": {
+      "commit": "92789c1eda17bbfade4a4274903038dcfe6cbff0",
+      "computedHash": "02b282e7e88189a8e5af7e835bb13267cf717ec9cc8bfed057b748aa17b91fae",
+      "skillPath": ".agents/skills/openspec-propose/SKILL.md",
+      "source": "full-stack-skills/threejs-skills",
+      "sourceType": "github"
+    },
+    "threejs-animation": {
+      "commit": "92789c1eda17bbfade4a4274903038dcfe6cbff0",
+      "computedHash": "a71d94bcaa0083074ac3317dc60387f5908f9cdf0067d07984a4656414c93804",
+      "skillPath": "skills/threejs-animation/SKILL.md",
+      "source": "full-stack-skills/threejs-skills",
+      "sourceType": "github"
+    },
+    "threejs-audio": {
+      "commit": "92789c1eda17bbfade4a4274903038dcfe6cbff0",
+      "computedHash": "8ae7b7d4b0ad6d7682a5ac4149d62a126b47f576bcb7381acbc25c2c3d17e60b",
+      "skillPath": "skills/threejs-audio/SKILL.md",
+      "source": "full-stack-skills/threejs-skills",
+      "sourceType": "github"
+    },
+    "threejs-camera": {
+      "commit": "92789c1eda17bbfade4a4274903038dcfe6cbff0",
+      "computedHash": "3a974f9ea24851313c105f7f806681a3f1775694269011c2ba94c090ee40752d",
+      "skillPath": "skills/threejs-camera/SKILL.md",
+      "source": "full-stack-skills/threejs-skills",
+      "sourceType": "github"
+    },
+    "threejs-controls": {
+      "commit": "92789c1eda17bbfade4a4274903038dcfe6cbff0",
+      "computedHash": "a5d863edca152decaa98c828958262a212b9b0a1802dace62ce3325fa57559dc",
+      "skillPath": "skills/threejs-controls/SKILL.md",
+      "source": "full-stack-skills/threejs-skills",
+      "sourceType": "github"
+    },
+    "threejs-dev-setup": {
+      "commit": "92789c1eda17bbfade4a4274903038dcfe6cbff0",
+      "computedHash": "a667a787fd36b3e7a29205d3212658fd04db21a1cd6b7fb3ae64318a946fd5d3",
+      "skillPath": "skills/threejs-dev-setup/SKILL.md",
+      "source": "full-stack-skills/threejs-skills",
+      "sourceType": "github"
+    },
+    "threejs-geometries": {
+      "commit": "92789c1eda17bbfade4a4274903038dcfe6cbff0",
+      "computedHash": "32a59d8849914bcdf11e0d6a16625c84e28802413a1badad9351167c980e6591",
+      "skillPath": "skills/threejs-geometries/SKILL.md",
+      "source": "full-stack-skills/threejs-skills",
+      "sourceType": "github"
+    },
+    "threejs-helpers": {
+      "commit": "92789c1eda17bbfade4a4274903038dcfe6cbff0",
+      "computedHash": "cb710e49d003db3698ac26f051eb9bdaa6e84d1d112171775a06a2ab4c3d0772",
+      "skillPath": "skills/threejs-helpers/SKILL.md",
+      "source": "full-stack-skills/threejs-skills",
+      "sourceType": "github"
+    },
+    "threejs-lights": {
+      "commit": "92789c1eda17bbfade4a4274903038dcfe6cbff0",
+      "computedHash": "7f2a44914bab05e3b8f1e00d0cbcfb070ae7dfa2cd378adacbbdf34c1f1627b3",
+      "skillPath": "skills/threejs-lights/SKILL.md",
+      "source": "full-stack-skills/threejs-skills",
+      "sourceType": "github"
+    },
+    "threejs-loaders": {
+      "commit": "92789c1eda17bbfade4a4274903038dcfe6cbff0",
+      "computedHash": "3d028865e9896dfd87d240617171e10592c26b627eb24c616d8b51bd8254b55a",
+      "skillPath": "skills/threejs-loaders/SKILL.md",
+      "source": "full-stack-skills/threejs-skills",
+      "sourceType": "github"
+    },
+    "threejs-materials": {
+      "commit": "92789c1eda17bbfade4a4274903038dcfe6cbff0",
+      "computedHash": "665cfa4cc16727d5c780c7009c4cb2b230778653d3bc024318f282ae17d26e98",
+      "skillPath": "skills/threejs-materials/SKILL.md",
+      "source": "full-stack-skills/threejs-skills",
+      "sourceType": "github"
+    },
+    "threejs-math": {
+      "commit": "92789c1eda17bbfade4a4274903038dcfe6cbff0",
+      "computedHash": "dc8eec6654db9663252930efcd51755fe33f456ac413f6e51b1fa800dad8b98a",
+      "skillPath": "skills/threejs-math/SKILL.md",
+      "source": "full-stack-skills/threejs-skills",
+      "sourceType": "github"
+    },
+    "threejs-node-tsl": {
+      "commit": "92789c1eda17bbfade4a4274903038dcfe6cbff0",
+      "computedHash": "3ec2af8651246439249f83de9058739933f762ef898e5d4d6faa72e7e6fbb32c",
+      "skillPath": "skills/threejs-node-tsl/SKILL.md",
+      "source": "full-stack-skills/threejs-skills",
+      "sourceType": "github"
+    },
+    "threejs-objects": {
+      "commit": "92789c1eda17bbfade4a4274903038dcfe6cbff0",
+      "computedHash": "ed3c34bef1ebc5e3815e7310a7ec94890e46dc4b4af693feaba883a7a859a869",
+      "skillPath": "skills/threejs-objects/SKILL.md",
+      "source": "full-stack-skills/threejs-skills",
+      "sourceType": "github"
+    },
+    "threejs-postprocessing": {
+      "commit": "92789c1eda17bbfade4a4274903038dcfe6cbff0",
+      "computedHash": "d0f946ac828dd1cd9d6039e23816d52e17101bbb445abe5590f504f35c5be2da",
+      "skillPath": "skills/threejs-postprocessing/SKILL.md",
+      "source": "full-stack-skills/threejs-skills",
+      "sourceType": "github"
+    },
+    "threejs-renderers": {
+      "commit": "92789c1eda17bbfade4a4274903038dcfe6cbff0",
+      "computedHash": "afdc18f65d10abcf50f3673f2d5f19dad3fd67d5feee789473cf49831bbb9f8b",
+      "skillPath": "skills/threejs-renderers/SKILL.md",
+      "source": "full-stack-skills/threejs-skills",
+      "sourceType": "github"
+    },
+    "threejs-scenes": {
+      "commit": "92789c1eda17bbfade4a4274903038dcfe6cbff0",
+      "computedHash": "e1e5f2f015f4a81e317f535ff666f6a0296a6c195411bffc14f28bd08914be5a",
+      "skillPath": "skills/threejs-scenes/SKILL.md",
+      "source": "full-stack-skills/threejs-skills",
+      "sourceType": "github"
+    },
+    "threejs-textures": {
+      "commit": "92789c1eda17bbfade4a4274903038dcfe6cbff0",
+      "computedHash": "b0c7bfa8d3ca0a5d5e6696ffd3e41a9c98d36ae6c909ff50025a5cd64e8245c2",
+      "skillPath": "skills/threejs-textures/SKILL.md",
+      "source": "full-stack-skills/threejs-skills",
+      "sourceType": "github"
+    },
+    "threejs-webxr": {
+      "commit": "92789c1eda17bbfade4a4274903038dcfe6cbff0",
+      "computedHash": "244fcb2225ab1e18cbc9b266703a143edf564cb08a6192a3ad715dbabf25a61e",
+      "skillPath": "skills/threejs-webxr/SKILL.md",
+      "source": "full-stack-skills/threejs-skills",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}

@@ -8,7 +8,7 @@
 [![Dockview](https://img.shields.io/badge/Dockview-8.11.1-6366F1?style=for-the-badge)](https://dockview.dev/)
 [![Vite](https://img.shields.io/badge/Vite-8.3-646CFF?style=for-the-badge&logo=vite&logoColor=white)](https://vitejs.dev/)
 [![Gemini API](https://img.shields.io/badge/Gemini_API-Free--Only_Guard-10B981?style=for-the-badge&logo=googlegemini&logoColor=white)](https://ai.google.dev/)
-[![Tests](https://img.shields.io/badge/Tests-13%20Node%20%2B%20120%20Browser%20PASS-22C55E?style=for-the-badge)](#-kiểm-thử--chất-lượng)
+[![Tests](https://img.shields.io/badge/Tests-83%20Node%20%2B%20156%20Browser%20PASS-22C55E?style=for-the-badge)](#-kiểm-thử--chất-lượng)
 
 </div>
 
@@ -19,7 +19,7 @@
 | Nhóm | Tính năng đã hoàn thiện |
 |---|---|
 | **🎮 Viewport & Gizmo 3D** | Select / Move / Rotate / Scale (`TransformControls`), Grid / Angle / Scale Snap, World & Local space, Camera Speed, View modes (`Perspective`, `Lit`, `Show`), Collisions & Terrain Sculpt/Paint |
-| **🧱 Quản lý World & Zone** | Tạo/Sửa/Nhân bản/Xóa **Zone**, cây phân cấp **World Outliner** (`Parent ↔ Child` đồng nhất Zone), **Material Library**, **Lighting** (`directional`/`point`/`ambient`), **Spawn Point**, **Trigger Volume**, **Prefab** |
+| **🧱 Quản lý World & Zone** | **Zone legacy** và schema v2 cho **Region / Cell / Layer**, Outliner theo Layer/Region/Cell, **Material Library**, **Lighting**, **Spawn Point**, **Trigger Volume**, **Prefab** |
 | **📦 Content Browser & Asset Intel** | Nhập `.glb` hoặc nguyên thư mục `.gltf + .bin + texture` (`.gltf` / `FileSystemDirectoryHandle`), tự tạo thumbnail (`IndexedDB`), tự động phân tích **Role** (`wall`, `corner`, `door`, `window`, `floor`, `roof`, `tree`, `rock`...), **Style**, kích thước **Module**, **Pivot**, **Facing**, danh sách **Materials** |
 | **🤖 AI World Builder** | Tạo JSON **Build Plan** qua Gemini REST API (`x-goog-api-key`) hoặc chế độ **Mock offline**; **Ghost Preview** trước khi Apply; áp dụng vào World trong **1 Transaction (1-step Undo)**; ghi **Provenance** truy vết từng object do AI tạo; hỗ trợ `place`, `scatter`, `line`, `grid`, `ring`, `modular_building`, `set_material`, `add_light`, `add_spawn`, `add_trigger` |
 | **🛡️ Validator khoan dung & Free-Only Guard** | Chuẩn hóa alias hình học (`box → rect`, `sphere/disk → circle`), bỏ qua op lỗi lẻ kèm cảnh báo + vòng **Auto-Repair**; khóa cứng chỉ gọi model miễn phí (`assertAllowedModel`), tự fallback sang các model Flash/Hydrogen khả dụng khi gặp `429`/`503`/`404` và giới hạn quota theo ngày/project |
@@ -109,7 +109,7 @@ Mở trình duyệt tại **`http://localhost:3000`**.
     ├── viewport.js                   # Three.js Renderer, TransformControls, Terrain & Ghost Preview
     ├── folderImport.js               # Nạp thư mục .gltf + .bin + texture an toàn
     ├── thumbnails.js                 # Tạo & cache thumbnail 3D trong IndexedDB
-    ├── selftest.js                   # Bộ Self-Test tự động trong trình duyệt (120 test cases)
+    ├── selftest.js                   # Bộ Self-Test tự động trong trình duyệt (156 test cases)
     ├── ui.js                         # Điều phối giao diện chính & thao tác người dùng
     ├── ai/
     │   ├── modelPolicy.js            # Free-Only Guard (assertAllowedModel), Fallback Chain & Quota
@@ -141,16 +141,16 @@ Dự án đi kèm 2 tầng kiểm thử độc lập:
 
 1. **Unit Test (Node.js):**
    ```bash
-   node --test world-editor/ai/aiBuilder.test.mjs
+   npm test
    ```
-   Kiểm tra Asset Catalog (ẩn đường dẫn file), `validateBuildPlan`, deterministic scatter & terrain snapping, `modular_building`, `assetAnalyzer` & `set_material`, bảo mật API key, schema fallback và Free-Only Guard.
+   Chạy 83 test về AI Builder, terrain, môi trường, Zone migration, Open World và schema.
 
 2. **Browser Self-Test (chạy trực tiếp trên WebGL + IndexedDB + Dockview):**
    - Trong ứng dụng mở menu **Help → Run Self-Test**, hoặc mở DevTools Console chạy:
      ```js
      await window.__WORLD_EDITOR__.runSelfTests();
      ```
-   - Bao phủ **120 bài kiểm tra** qua tất cả giai đoạn (`P1`–`P4`, `UX-1..3`, `GEM-1..10`, `GEM2-1..4`, `P5F-1..3`, `AIM-1..3`, `DOCK-1..2`, `POP-1`).
+   - Bao phủ **156 bài kiểm tra** qua tất cả giai đoạn hiện có, gồm migration, backup, Region/Cell/Layer, AI Target Area và Outliner 100.000 Object.
 
 ---
 

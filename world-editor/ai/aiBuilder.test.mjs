@@ -23,6 +23,9 @@ import {
   FALLBACK_MODEL_CHAIN,
   GEMINI_API_BASE,
   HYDROGEN_MODEL_ID,
+  REPAIR_SYSTEM_PROMPT,
+  SYSTEM_PROMPT,
+  WORLD_BLUEPRINT_SYSTEM_PROMPT,
   assertAllowedModel,
   maskApiKey,
   parsePlanResponse,
@@ -398,6 +401,10 @@ test('Gemini REST client sends key only in header, strips thought/fences, tracks
   );
   assert.equal(requests[0].url.includes(fakeKey), false);
   assert.equal(requests[0].init.headers['x-goog-api-key'], fakeKey);
+  assert.equal(requests[0].body.systemInstruction.parts[0].text, SYSTEM_PROMPT);
+  assert.match(requests[0].body.systemInstruction.parts[0].text, /ART DIRECTION SKILL/);
+  assert.match(requests[0].body.systemInstruction.parts[0].text, /stylized storybook fantasy adventure/);
+  assert.match(requests[0].body.contents[0].parts[0].text, /artDirectionProfile/);
   assert.equal(DEFAULT_PLAN_MODEL, HYDROGEN_MODEL_ID);
   assert.equal(requests[0].body.generationConfig.temperature, undefined);
   assert.equal(requests[0].body.generationConfig.maxOutputTokens, undefined);
@@ -407,6 +414,55 @@ test('Gemini REST client sends key only in header, strips thought/fences, tracks
   );
   assert.equal(client.stats.promptTokens, 200);
   assert.equal(client.stats.candidateTokens, 90);
+});
+
+test('AI Builder carries art direction into per-Cell Build Plan requests', async () => {
+  let requestBody;
+  const client = new AIWorldBuilderClient({
+    sleepFn: async () => {},
+    fetchImpl: async (_url, init) => {
+      requestBody = JSON.parse(init.body);
+      return makeGeminiOkResponse('{"planId":"p_cell","summary":"Cell plan","seed":45,"target":{"mode":"add_to_area"},"ops":[]}');
+    },
+  });
+  client.setApiKey('AIzaSyCellArtDirectionTest123456');
+
+  await client.generatePlan({
+    prompt: 'Build a forest clearing',
+    mode: 'add_to_area',
+    seed: 45,
+    targetBounds: { min: [-128, 0, -128], max: [128, 128, 128] },
+    blueprintCell: { cellKey: '0,0', biome: 'forest', neighbors: { north: 'forest' } },
+    assetCatalog: [{ assetId: 'asset_tree_001', name: 'tree' }],
+  });
+
+  assert.equal(requestBody.systemInstruction.parts[0].text, SYSTEM_PROMPT);
+  assert.match(requestBody.contents[0].parts[0].text, /generate_blueprint_cell/);
+  assert.match(requestBody.contents[0].parts[0].text, /stylized storybook fantasy adventure/);
+  assert.match(requestBody.contents[0].parts[0].text, /userStyleOverridesDefault/);
+});
+
+test('AI repair requests retain the project art direction while fixing a plan', async () => {
+  let requestBody;
+  const client = new AIWorldBuilderClient({
+    sleepFn: async () => {},
+    fetchImpl: async (_url, init) => {
+      requestBody = JSON.parse(init.body);
+      return makeGeminiOkResponse('{"planId":"p_repaired","summary":"Repaired village","seed":12,"target":{"mode":"add_to_zone"},"ops":[]}');
+    },
+  });
+  client.setApiKey('AIzaSyRepairArtDirectionTest123456');
+
+  await client.repairPlan({
+    prompt: 'A small village',
+    mode: 'add_to_zone',
+    seed: 12,
+    assetCatalog: [{ assetId: 'asset_house_001', name: 'house' }],
+  }, ['The previous plan was invalid.']);
+
+  assert.equal(requestBody.systemInstruction.parts[0].text, REPAIR_SYSTEM_PROMPT);
+  assert.match(requestBody.systemInstruction.parts[0].text, /ART DIRECTION SKILL/);
+  assert.match(requestBody.contents[0].parts[0].text, /A small village/);
 });
 
 test('Gemini REST client falls back Mode A -> Mode B -> Simplified -> Plain JSON and persists mode', async () => {

@@ -15,6 +15,9 @@ import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import * as SkeletonUtils from 'three/addons/utils/SkeletonUtils.js';
 import {
   TerrainBrushCommand,
+  TerrainTileBrushCommand,
+  AddFoliageInstancesCommand,
+  DeleteFoliageInstancesCommand,
   UpdateObjectCommand,
   UpdateObjectsBatchCommand,
   decodeHeightmapRLE,
@@ -25,10 +28,19 @@ import {
   getGeneratorCacheKey,
 } from './ai/generators/registry.js';
 import { getHeightAt } from './ai/generators/heightQuery.js';
+import { buildInstanceMatrices, generateFoliageBrushInstances } from './instanceGroups.js';
 import { resolveRelativePath } from './folderImport.js';
 import { isProceduralType } from './state.js';
 import { getAssetBundleFromIDB } from './storage.js';
 import { EnvironmentRenderer } from './render/environment.js';
+import { CellStreamingController, getAdaptiveCameraPlanes, getFloatingOrigin } from './streaming.js';
+import {
+  buildTerrainTileMeshData,
+  chooseTerrainTileLod,
+  getTerrainTileBounds,
+  getTerrainTileKeys,
+  getTerrainTileSignature,
+} from './terrainTiles.js';
 
 const INSTANCING_THRESHOLD = 50;
 
@@ -280,50 +292,66 @@ export class Viewport {
     this.scene = new THREE.Scene();
     this.scene.background = new THREE.Color(0x0b111c);
 
+    this.worldOriginRoot = new THREE.Group();
+    this.worldOriginRoot.name = 'WorldRenderOrigin';
+    this.scene.add(this.worldOriginRoot);
+    this.renderOrigin = [0, 0];
+
     this.zoneRoot = new THREE.Group();
     this.zoneRoot.name = 'ZoneRoot';
-    this.scene.add(this.zoneRoot);
+    this.worldOriginRoot.add(this.zoneRoot);
+
+    this.regionRoot = new THREE.Group();
+    this.regionRoot.name = 'WorldRegionsRoot';
+    this.worldOriginRoot.add(this.regionRoot);
+    this._regionDrawing = null;
+    this._regionDrawLine = null;
+
+    this.blueprintRoot = new THREE.Group();
+    this.blueprintRoot.name = 'WorldBlueprintFeaturesRoot';
+    this.worldOriginRoot.add(this.blueprintRoot);
+    this._blueprintRenderRevision = -1;
 
     this.worldRoot = new THREE.Group();
     this.worldRoot.name = 'WorldRoot';
-    this.scene.add(this.worldRoot);
+    this.worldOriginRoot.add(this.worldRoot);
 
     this.instancedRoot = new THREE.Group();
     this.instancedRoot.name = 'InstancedWorldRoot';
-    this.scene.add(this.instancedRoot);
+    this.worldOriginRoot.add(this.instancedRoot);
 
     this.aiPreviewRoot = new THREE.Group();
     this.aiPreviewRoot.name = 'AIPreviewRoot';
-    this.scene.add(this.aiPreviewRoot);
+    this.worldOriginRoot.add(this.aiPreviewRoot);
 
     this.lightRoot = new THREE.Group();
     this.lightRoot.name = 'WorldLightsRoot';
-    this.scene.add(this.lightRoot);
+    this.worldOriginRoot.add(this.lightRoot);
 
     this.spawnRoot = new THREE.Group();
     this.spawnRoot.name = 'SpawnPointsRoot';
-    this.scene.add(this.spawnRoot);
+    this.worldOriginRoot.add(this.spawnRoot);
 
     this.triggerRoot = new THREE.Group();
     this.triggerRoot.name = 'TriggersRoot';
-    this.scene.add(this.triggerRoot);
+    this.worldOriginRoot.add(this.triggerRoot);
 
     this.collisionRoot = new THREE.Group();
     this.collisionRoot.name = 'CollisionWireframesRoot';
     this.collisionRoot.visible = false;
-    this.scene.add(this.collisionRoot);
+    this.worldOriginRoot.add(this.collisionRoot);
 
     this.terrainRoot = new THREE.Group();
     this.terrainRoot.name = 'TerrainsRoot';
-    this.scene.add(this.terrainRoot);
+    this.worldOriginRoot.add(this.terrainRoot);
 
     this.multiPivotGroup = new THREE.Group();
     this.multiPivotGroup.name = 'MultiSelectPivot';
-    this.scene.add(this.multiPivotGroup);
+    this.worldOriginRoot.add(this.multiPivotGroup);
 
     this.dropGhostRoot = new THREE.Group();
     this.dropGhostRoot.name = 'DropGhostRoot';
-    this.scene.add(this.dropGhostRoot);
+    this.worldOriginRoot.add(this.dropGhostRoot);
 
     const width = Math.max(container.clientWidth || 800, 1);
     const height = Math.max(container.clientHeight || 600, 1);
@@ -342,6 +370,7 @@ export class Viewport {
     );
     this.camera = this.perspectiveCamera;
     this._cameraPreset = 'perspective';
+    this.scene.add(this.perspectiveCamera, this.orthoCamera);
 
     this.renderer = new THREE.WebGLRenderer({ antialias: !this.isSoftwareGl });
     this.renderer.setPixelRatio(
@@ -380,7 +409,21 @@ export class Viewport {
     this.triggerHelperMap = new Map(); // triggerId -> { group, boxHelper, fillMesh }
     this.collisionHelperMap = new Map(); // objectId -> THREE.LineSegments
     this.terrainMeshMap = new Map(); // terrainId -> THREE.Mesh
+    this.terrainTileMeshMap = new Map(); // `${terrainSetId}|${tileKey}` -> THREE.Mesh
     this.instancedBatches = []; // [{ assetId, mesh, objectIds }]
+    this.foliageBatches = []; // [{ groupId, assetId, mesh, center }]
+    this._foliageBuildQueue = [];
+    this._foliageBuildAllReady = false;
+    this._foliageBuildPending = new Map();
+    this._foliageBuildWorker = null;
+    this._foliageBuildWorkerFailed = false;
+    this._foliageBuildGeneration = 0;
+    this._foliageBuildStats = { frames: 0, totalMs: 0, peakFrameMs: 0, peakSetupMs: 0, peakFillMs: 0, peakFinalizeMs: 0, builtInstances: 0 };
+    this._foliageLoadPending = new Set();
+    this._foliageLoadFailures = new Set();
+    this._foliageMaterials = new Map();
+    this._foliageGeometryCache = new Map();
+    this._lastFoliageCullPosition = null;
     this._activeAiPreview = null;
     this._dropGhostAssetId = null;
     this._aiGhostMaterial = new THREE.MeshStandardMaterial({
@@ -427,8 +470,12 @@ export class Viewport {
       flattenHeight: 0,
     };
     this._brushStroke = null;
+    this._foliageBrushConfig = { enabled: false, mode: 'paint', radius: 12, density: 0.1, assetId: null, drawDistance: 1500 };
+    this._foliageBrushStroke = null;
+    this._foliageBrushSequence = 0;
     this._brushCursor = this._createBrushCursor();
     this.scene.add(this._brushCursor);
+    this.worldOriginRoot.add(this._brushCursor);
     this.assetTemplateCache = new Map(); // assetId -> { promise, template, isErrorPlaceholder }
     this.runtimeAssetBundles = new Map(); // assetId -> bundle
     this.sharedResourceBlobUrls = new Map(); // resourceKey -> shared blob: URL
@@ -439,6 +486,7 @@ export class Viewport {
 
     this.selectionHelpers = [];
     this.selectionHelper = null;
+    this._selectedInstanceHelper = null;
     this._attachedObjectId = null;
     this._dragStartTransform = null;
     this._multiDragEntries = null;
@@ -449,15 +497,137 @@ export class Viewport {
     this._disposed = false;
     this._animFrameId = null;
     this._needsRender = true;
+    this.cellStreaming = new CellStreamingController(this.worldState.getWorldSettings());
+    this._lastStreamStats = { loadedCellCount: 0, desiredCellCount: 0, elapsedMs: 0, withinBudget: true };
+    this._gridAnchor = [NaN, NaN];
 
     this._bindEvents();
     this._bindTerrainBrushEvents();
+    this._bindFoliageBrushEvents();
     this.syncFromWorldState();
     this._startLoop();
   }
 
   requestRender() {
     this._needsRender = true;
+  }
+
+  toRenderPosition(worldPosition) {
+    return [worldPosition[0] - this.renderOrigin[0], worldPosition[1], worldPosition[2] - this.renderOrigin[1]];
+  }
+
+  toWorldPosition(renderPosition) {
+    return new THREE.Vector3(renderPosition.x + this.renderOrigin[0], renderPosition.y, renderPosition.z + this.renderOrigin[1]);
+  }
+
+  getCameraWorldPosition() {
+    return this.toWorldPosition(this.camera.position);
+  }
+
+  setCameraWorldPosition(position) {
+    const rendered = this.toRenderPosition(position);
+    this.camera.position.set(...rendered);
+    this._needsRender = true;
+  }
+
+  getOrbitTargetWorldPosition() {
+    return this.toWorldPosition(this.orbitControls.target);
+  }
+
+  setOrbitTargetWorldPosition(position) {
+    const rendered = this.toRenderPosition(position);
+    this.orbitControls.target.set(...rendered);
+    this._needsRender = true;
+  }
+
+  getLoadedCellKeys() {
+    return this.cellStreaming.getLoadedCellKeys();
+  }
+
+  getStreamStats() {
+    return { ...this._lastStreamStats };
+  }
+
+  _reconcileCellStreaming() {
+    const settings = this.worldState.getWorldSettings();
+    const keys = this.worldState.getWorldCellKeys();
+    if (!this.worldState.isStreamingEnabled) {
+      const before = this.cellStreaming.loaded.size;
+      this.cellStreaming.loaded = new Set(keys);
+      this._lastStreamStats = {
+        loadedCellCount: keys.length,
+        desiredCellCount: keys.length,
+        elapsedMs: 0,
+        withinBudget: true,
+        singleCellMode: true,
+      };
+      return before !== keys.length;
+    }
+    this.cellStreaming.configure(settings);
+    const estimatedGpuMB = (this.renderer.info.memory.geometries || 0) * 0.25 + (this.renderer.info.memory.textures || 0) * 1.5;
+    const estimatedMBPerLoadedCell = this.cellStreaming.loaded.size > 0
+      ? Math.max(0.25, estimatedGpuMB / this.cellStreaming.loaded.size)
+      : 0.25;
+    this.cellStreaming.setMemoryCellLimit(Math.max(1, Math.floor(settings.memoryBudgetMB / estimatedMBPerLoadedCell)));
+    this.cellStreaming.setPinnedCells(this.worldState.getSelection()
+      .map((objectId) => this.worldState.getObjectAnchorCellKey(objectId))
+      .concat(this.worldState.getSelectedInstance()?.groupId
+        ? [this.worldState.getInstanceGroupCellKey(this.worldState.getSelectedInstance().groupId)]
+        : [])
+      .filter(Boolean));
+    const cameraWorld = this.getCameraWorldPosition();
+    const result = this.cellStreaming.update(
+      [cameraWorld.x, cameraWorld.z],
+      keys
+    );
+    this._lastStreamStats = result;
+    return result.loaded > 0 || result.unloaded > 0;
+  }
+
+  _updateFloatingOrigin() {
+    if (!this.worldState.isOpenWorld) return false;
+    const settings = this.worldState.getWorldSettings();
+    const cameraWorld = this.getCameraWorldPosition();
+    const previousOrigin = [...this.renderOrigin];
+    const next = getFloatingOrigin(
+      [cameraWorld.x, cameraWorld.z],
+      this.renderOrigin,
+      settings.floatingOriginThreshold
+    );
+    const changed = next[0] !== this.renderOrigin[0] || next[1] !== this.renderOrigin[1];
+    if (changed) {
+      const shiftX = previousOrigin[0] - next[0];
+      const shiftZ = previousOrigin[1] - next[1];
+      this.camera.position.x += shiftX;
+      this.camera.position.z += shiftZ;
+      this.orbitControls.target.x += shiftX;
+      this.orbitControls.target.z += shiftZ;
+      this.renderOrigin = next;
+      this.worldOriginRoot.position.set(-next[0], 0, -next[1]);
+      this.worldOriginRoot.updateMatrixWorld(true);
+      this.camera.updateMatrixWorld(true);
+      this._needsRender = true;
+    }
+    const worldCamera = this.getCameraWorldPosition();
+    const gridX = Math.floor(worldCamera.x / 100) * 100;
+    const gridZ = Math.floor(worldCamera.z / 100) * 100;
+    if (gridX !== this._gridAnchor[0] || gridZ !== this._gridAnchor[1]) {
+      this._gridAnchor = [gridX, gridZ];
+      this.gridHelper.position.set(gridX, 0, gridZ);
+      this.axesHelper.position.set(gridX, 0.01, gridZ);
+    }
+    const planes = getAdaptiveCameraPlanes(
+      Math.abs(this.camera.position.y),
+      this.camera.position.distanceTo(this.orbitControls.target)
+    );
+    if (this.camera.near !== planes.near || this.camera.far !== planes.far) {
+      this.camera.near = planes.near;
+      this.camera.far = planes.far;
+      this.camera.updateProjectionMatrix();
+      this._needsRender = true;
+    }
+    if (this.scene.fog && this.worldState.isOpenWorld) this.scene.fog.density = 0.00012;
+    return changed;
   }
 
   _setupLightsAndGrid() {
@@ -497,11 +667,11 @@ export class Viewport {
         m.opacity = 0.55;
       }
     }
-    this.scene.add(this.gridHelper);
+    this.worldOriginRoot.add(this.gridHelper);
 
     this.axesHelper = new THREE.AxesHelper(2.2);
     this.axesHelper.position.y = 0.01;
-    this.scene.add(this.axesHelper);
+    this.worldOriginRoot.add(this.axesHelper);
   }
 
   _setupControls() {
@@ -566,11 +736,31 @@ export class Viewport {
       if (eventType === 'world:changed' || eventType === 'assets:changed') {
         this.syncFromWorldState();
       } else if (eventType === 'selection:changed') {
+        this.cellStreaming.setPinnedCells(this.worldState.getSelection()
+          .map((objectId) => this.worldState.getObjectAnchorCellKey(objectId))
+          .concat(this.worldState.getSelectedInstance()?.groupId
+            ? [this.worldState.getInstanceGroupCellKey(this.worldState.getSelectedInstance().groupId)]
+            : [])
+          .filter(Boolean));
         this._syncInstancedBatches();
         this.syncSelection();
         this._needsRender = true;
+      } else if (eventType === 'instance-selection:changed') {
+        const selected = this.worldState.getSelectedInstance();
+        const cellKey = selected ? this.worldState.getInstanceGroupCellKey(selected.groupId) : null;
+        this.cellStreaming.setPinnedCells(cellKey ? [cellKey] : []);
+        this._syncSelectedInstanceHelper();
+        this._needsRender = true;
       } else if (eventType === 'zone:active-changed') {
         this.syncZones();
+        this._needsRender = true;
+      } else if (eventType === 'layers:changed') {
+        this.syncFromWorldState();
+      } else if (eventType === 'assets:changed') {
+        this._foliageLoadFailures.clear();
+        this.syncFromWorldState();
+      } else if (eventType === 'regions:changed') {
+        this.syncRegions();
         this._needsRender = true;
       }
     });
@@ -634,8 +824,23 @@ export class Viewport {
         if (this.transformControls.dragging || this.transformControls.axis !== null) {
           return;
         }
+        if (this._brushConfig.enabled || this._foliageBrushConfig?.enabled) return;
+        if (this._regionDrawing) {
+          const point = this.getDropWorldPosition(e.clientX, e.clientY);
+          const last = this._regionDrawing.points.at(-1);
+          if (!last || Math.hypot(point[0] - last[0], point[2] - last[1]) > 0.1) {
+            this._regionDrawing.points.push([point[0], point[2]]);
+            this._updateRegionDrawLine();
+          }
+          if (e.detail >= 2) this.finishRegionDrawing();
+          return;
+        }
         this._pickObjectAt(e.clientX, e.clientY, e);
       }
+    };
+
+    this._onRegionDoubleClick = () => {
+      if (this._regionDrawing) this.finishRegionDrawing();
     };
 
     this._onWheelCapture = (e) => {
@@ -651,6 +856,10 @@ export class Viewport {
     };
 
     this._onKeyDownFly = (e) => {
+      if (e.key === 'Escape' && this._regionDrawing) {
+        this.cancelRegionDrawing();
+        return;
+      }
       const k = e.key?.toLowerCase();
       if (k === 'w' || k === 'a' || k === 's' || k === 'd' || k === 'q' || k === 'e') {
         this._heldKeys.add(k);
@@ -671,6 +880,7 @@ export class Viewport {
 
     dom.addEventListener('pointerdown', this._onPointerDownCapture, true);
     dom.addEventListener('pointerdown', this._onPointerDown);
+    dom.addEventListener('dblclick', this._onRegionDoubleClick);
     dom.addEventListener('wheel', this._onWheelCapture, { capture: true, passive: false });
     dom.addEventListener('contextmenu', this._onContextMenu);
     window.addEventListener('pointermove', this._onPointerMove);
@@ -737,6 +947,15 @@ export class Viewport {
 
       const flyMoved = this.stepFlyCamera(dt);
       const controlsMoved = this._rmbDown ? false : this.orbitControls.update();
+      this._updateFloatingOrigin();
+      if (this._processFoliageBuildQueue()) this._needsRender = true;
+      if (this._updateFoliageDrawDistanceCulling()) this._needsRender = true;
+      for (const material of this._foliageMaterials.values()) {
+        const uniform = material.userData?._foliageWindUniform;
+        if (uniform) uniform.value = now / 1000;
+      }
+      const cellsChanged = this._reconcileCellStreaming();
+      if (cellsChanged) this.syncFromWorldState();
       for (const helper of this.selectionHelpers) {
         if (helper.visible) helper.update();
       }
@@ -978,6 +1197,17 @@ export class Viewport {
     this._needsRender = true;
   }
 
+  focusWorldPosition(position, height = 0) {
+    const rendered = this.toRenderPosition([Number(position?.[0]) || 0, Number(height) || 0, Number(position?.[2]) || 0]);
+    const target = new THREE.Vector3(...rendered);
+    const delta = target.clone().sub(this.orbitControls.target);
+    this.camera.position.add(delta);
+    this.orbitControls.target.copy(target);
+    this.orbitControls.update();
+    this._needsRender = true;
+    return target.toArray();
+  }
+
   _computeTerrainHash() {
     const objs = this.worldState.getObjects ? this.worldState.getObjects() : [];
     const terrains = objs
@@ -1035,6 +1265,9 @@ export class Viewport {
         mesh.material.wireframe = isWire;
       }
     }
+    for (const mesh of this.terrainTileMeshMap.values()) {
+      if (mesh.material && 'wireframe' in mesh.material) mesh.material.wireframe = isWire;
+    }
     this._needsRender = true;
   }
 
@@ -1044,6 +1277,7 @@ export class Viewport {
       ((clientX - rect.left) / Math.max(rect.width, 1)) * 2 - 1,
       -((clientY - rect.top) / Math.max(rect.height, 1)) * 2 + 1
     );
+    this.camera.updateMatrixWorld(true);
     this.raycaster.setFromCamera(ndc, this.camera);
 
     const terrainMeshes = Array.from(this.terrainMeshMap.values());
@@ -1063,14 +1297,14 @@ export class Viewport {
     if (terrainMeshes.length > 0) {
       const hits = this.raycaster.intersectObjects(terrainMeshes, false);
       if (hits.length > 0) {
-        pt = hits[0].point.clone();
+        pt = this.toWorldPosition(hits[0].point);
       }
     }
     if (!pt) {
       const plane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
       const out = new THREE.Vector3();
       if (this.raycaster.ray.intersectPlane(plane, out)) {
-        pt = out;
+        pt = this.toWorldPosition(out);
       } else {
         pt = this.orbitControls.target.clone();
         pt.y = 0;
@@ -1084,6 +1318,87 @@ export class Viewport {
     }
 
     return [round4(pt.x), round4(pt.y), round4(pt.z)];
+  }
+
+  beginRegionDrawing(onComplete) {
+    this.cancelRegionDrawing();
+    this._regionDrawing = { points: [], onComplete };
+    this.transformControls.detach();
+    this._regionDrawLine = new THREE.Line(
+      new THREE.BufferGeometry(),
+      new THREE.LineBasicMaterial({ color: 0xf59e0b, depthTest: false })
+    );
+    this._regionDrawLine.renderOrder = 20;
+    this.regionRoot.add(this._regionDrawLine);
+    this._needsRender = true;
+    return true;
+  }
+
+  _updateRegionDrawLine() {
+    if (!this._regionDrawLine || !this._regionDrawing) return;
+    this._regionDrawLine.geometry.dispose();
+    this._regionDrawLine.geometry = new THREE.BufferGeometry().setFromPoints(
+      this._regionDrawing.points.map(([x, z]) => new THREE.Vector3(x, 0.15, z))
+    );
+    this._needsRender = true;
+  }
+
+  finishRegionDrawing() {
+    if (!this._regionDrawing || this._regionDrawing.points.length < 3) return false;
+    const drawing = this._regionDrawing;
+    const points = drawing.points.map((point) => [...point]);
+    this.cancelRegionDrawing();
+    drawing.onComplete?.(points);
+    return true;
+  }
+
+  cancelRegionDrawing() {
+    if (this._regionDrawLine) {
+      this.regionRoot.remove(this._regionDrawLine);
+      this._regionDrawLine.geometry.dispose();
+      this._regionDrawLine.material.dispose();
+      this._regionDrawLine = null;
+    }
+    this._regionDrawing = null;
+    this._needsRender = true;
+  }
+
+  syncRegions() {
+    for (const child of [...this.regionRoot.children]) {
+      if (child === this._regionDrawLine) continue;
+      this.regionRoot.remove(child);
+      child.geometry?.dispose();
+      child.material?.dispose();
+    }
+    for (const region of this.worldState.getRegions()) {
+      const shape = region.shape;
+      let points = [];
+      if (shape.type === 'polygon') {
+        points = shape.points;
+      } else if (shape.type === 'circle') {
+        points = Array.from({ length: 64 }, (_, index) => {
+          const angle = (index / 64) * Math.PI * 2;
+          return [shape.center[0] + Math.cos(angle) * shape.radius, shape.center[1] + Math.sin(angle) * shape.radius];
+        });
+      } else {
+        const min = shape.min || shape.bounds?.min;
+        const max = shape.max || shape.bounds?.max;
+        points = [[min[0], min[1]], [max[0], min[1]], [max[0], max[1]], [min[0], max[1]]];
+      }
+      if (points.length < 3) continue;
+      const geometry = new THREE.BufferGeometry().setFromPoints(
+        [...points, points[0]].map(([x, z]) => new THREE.Vector3(x, 0.12, z))
+      );
+      const line = new THREE.Line(geometry, new THREE.LineBasicMaterial({
+        color: 0x60a5fa,
+        transparent: true,
+        opacity: 0.85,
+        depthTest: false,
+      }));
+      line.userData.regionId = region.regionId;
+      line.renderOrder = 19;
+      this.regionRoot.add(line);
+    }
   }
 
   getViewCenterGroundPos() {
@@ -1414,7 +1729,13 @@ export class Viewport {
     const intersects = this.raycaster.intersectObjects(targets, true);
 
     let hitObjectId = null;
+    let hitInstance = null;
     for (const hit of intersects) {
+      const foliage = this.resolveInstanceFromHit(hit);
+      if (foliage) {
+        hitInstance = foliage;
+        break;
+      }
       if (
         hit.object?.isInstancedMesh &&
         typeof hit.instanceId === 'number' &&
@@ -1435,6 +1756,11 @@ export class Viewport {
         cur = cur.parent;
       }
       if (hitObjectId) break;
+    }
+
+    if (hitInstance) {
+      this.worldState.setSelectedInstance(hitInstance);
+      return hitInstance;
     }
 
     return this._applyPickedObjectSelection(hitObjectId, event);
@@ -2194,9 +2520,18 @@ export class Viewport {
       this.instancedRoot.remove(mesh);
       if (typeof mesh.dispose === 'function') mesh.dispose();
     }
+    for (const material of this._foliageMaterials.values()) material.dispose();
+    this._foliageMaterials.clear();
     this.instancedBatches = [];
+    this.foliageBatches = [];
+    this._foliageBuildQueue = [];
+    this._foliageBuildGeneration += 1;
 
-    const objects = this.worldState.getObjects();
+    const allObjects = this.worldState.getObjects();
+    const loadedCells = this.cellStreaming.loaded;
+    const objects = this.worldState.isStreamingEnabled
+      ? allObjects.filter((object) => loadedCells.has(this.worldState.getObjectAnchorCellKey(object.objectId)))
+      : allObjects;
     const selectionSet = new Set(this.worldState.getSelection());
     const parentIds = new Set(objects.map((o) => o.parentId).filter(Boolean));
     const groupedByAsset = new Map();
@@ -2205,12 +2540,13 @@ export class Viewport {
       const grp = this.object3DMap.get(obj.objectId);
       if (grp) {
         grp.userData.instanced = false;
-        grp.visible = Boolean(obj.visible);
+        grp.visible = Boolean(obj.visible) && this.worldState.isLayerVisible(obj.layerId);
       }
       if (
         obj.type !== 'object' ||
         !obj.assetId ||
         !obj.visible ||
+        !this.worldState.isLayerVisible(obj.layerId) ||
         obj.materialRef ||
         selectionSet.has(obj.objectId) ||
         parentIds.has(obj.objectId)
@@ -2272,7 +2608,592 @@ export class Viewport {
         });
       }
     }
+    this._syncFoliageInstanceGroups();
+    this._syncSelectedInstanceHelper();
     this._needsRender = true;
+  }
+
+  _syncSelectedInstanceHelper() {
+    if (this._selectedInstanceHelper) {
+      this.instancedRoot.remove(this._selectedInstanceHelper);
+      this._selectedInstanceHelper.geometry.dispose();
+      this._selectedInstanceHelper.material.dispose();
+      this._selectedInstanceHelper = null;
+    }
+    const selection = this.worldState.getSelectedInstance();
+    const instance = selection ? this.worldState.getInstanceData(selection.groupId, selection.instanceId) : null;
+    if (!instance) return;
+    const [x, y, z, yaw, sx, sy, sz] = instance.transform;
+    const marker = new THREE.Mesh(
+      new THREE.BoxGeometry(1, 1, 1),
+      new THREE.MeshBasicMaterial({ color: 0xffd166, wireframe: true, depthTest: false })
+    );
+    marker.name = 'SelectedFoliageInstanceHelper';
+    marker.position.set(x, y, z);
+    marker.rotation.y = yaw;
+    marker.scale.set(Math.max(1, Math.abs(sx) * 1.25), Math.max(1, Math.abs(sy) * 1.25), Math.max(1, Math.abs(sz) * 1.25));
+    marker.renderOrder = 1000;
+    marker.userData.instanceSelection = { ...selection };
+    marker.visible = !this._showFlags.gameView;
+    this.instancedRoot.add(marker);
+    this._selectedInstanceHelper = marker;
+  }
+
+  _syncWorldBlueprint() {
+    const revision = this.worldState.getWorldBlueprintRevision?.() ?? -1;
+    if (revision === this._blueprintRenderRevision) return;
+    this._blueprintRenderRevision = revision;
+    while (this.blueprintRoot.children.length > 0) {
+      const feature = this.blueprintRoot.children[0];
+      this.blueprintRoot.remove(feature);
+      feature.geometry?.dispose?.();
+      if (Array.isArray(feature.material)) feature.material.forEach((material) => material.dispose?.());
+      else feature.material?.dispose?.();
+    }
+    if (!this.worldState.isOpenWorld) return;
+    const blueprint = this.worldState.getWorldBlueprint?.();
+    if (!blueprint) return;
+    const addPolyline = (points, color, y, name) => {
+      if (!Array.isArray(points) || points.length < 2) return;
+      const vertices = points.map(([x, z]) => new THREE.Vector3(x, y, z));
+      const geometry = new THREE.BufferGeometry().setFromPoints(vertices);
+      const material = new THREE.LineBasicMaterial({ color, depthWrite: false, transparent: true, opacity: 0.9 });
+      const line = new THREE.Line(geometry, material);
+      line.name = name;
+      line.userData.worldBlueprintFeature = true;
+      this.blueprintRoot.add(line);
+    };
+    for (const road of blueprint.roads || []) addPolyline(road.points, road.type === 'paved' ? 0xd1d5db : 0x9b8a6d, 1.5, `BlueprintRoad:${road.from}-${road.to}`);
+    for (const river of blueprint.rivers || []) addPolyline(river.points, 0x38bdf8, 1, `BlueprintRiver:${river.name}`);
+    for (const settlement of blueprint.settlements || []) {
+      const marker = new THREE.Mesh(
+        new THREE.SphereGeometry(settlement.size === 'large' ? 7 : settlement.size === 'medium' ? 5 : 3.5, 8, 6),
+        new THREE.MeshBasicMaterial({ color: 0xfbbf24, depthWrite: false })
+      );
+      marker.name = `BlueprintSettlement:${settlement.name}`;
+      marker.position.set(settlement.pos[0], 6, settlement.pos[1]);
+      marker.userData.worldBlueprintFeature = true;
+      this.blueprintRoot.add(marker);
+    }
+  }
+
+  _getFoliageMaterial(baseMaterial, windSway) {
+    const key = `${baseMaterial.uuid}|${windSway ? 'wind' : 'static'}`;
+    if (this._foliageMaterials.has(key)) return this._foliageMaterials.get(key);
+    const material = baseMaterial.clone();
+    material.userData._foliageOwnedMaterial = true;
+    if (windSway) {
+      const windUniform = { value: 0 };
+      material.userData._foliageWindUniform = windUniform;
+      const originalKey = material.customProgramCacheKey?.bind(material);
+      material.customProgramCacheKey = () => `${originalKey ? originalKey() : ''}|foliage-wind-v1`;
+      material.onBeforeCompile = (shader) => {
+        shader.uniforms.uFoliageTime = windUniform;
+        shader.vertexShader = `uniform float uFoliageTime;\n${shader.vertexShader}`;
+        shader.vertexShader = shader.vertexShader.replace(
+          '#include <begin_vertex>',
+          `#include <begin_vertex>\n#ifdef USE_INSTANCING\nfloat foliageWindHeight = clamp(max(position.y, 0.0) * 0.16, 0.0, 1.0);\nfloat foliageWindPhase = uFoliageTime * 1.35 + instanceMatrix[3].x * 0.11 + instanceMatrix[3].z * 0.09 + position.y * 0.2;\ntransformed.x += sin(foliageWindPhase) * foliageWindHeight * 0.05;\ntransformed.z += cos(foliageWindPhase * 0.83) * foliageWindHeight * 0.035;\n#endif`
+        );
+      };
+    }
+    this._foliageMaterials.set(key, material);
+    return material;
+  }
+
+  _syncFoliageInstanceGroups() {
+    const camera = this.getCameraWorldPosition();
+    const groups = this.worldState.getInstanceGroupsForRendering?.() || [];
+    this._foliageBuildQueue = [];
+    this._foliageBuildAllReady = false;
+    this._foliageBuildGeneration += 1;
+    if (this._foliageBuildWorker && this._foliageBuildPending.size > 0) {
+      this._foliageBuildWorker.terminate();
+      this._foliageBuildWorker = null;
+    }
+    this._foliageBuildPending.clear();
+    this._foliageBuildStats = { frames: 0, totalMs: 0, peakFrameMs: 0, peakSetupMs: 0, peakFillMs: 0, peakFinalizeMs: 0, builtInstances: 0 };
+    const activeAssetIds = new Set(groups.map((group) => group.assetId));
+    const assetMap = new Map(this.worldState.getAssets().map((asset) => [asset.assetId, asset]));
+    const cellSize = this.worldState.getCellSize();
+    const loadedCells = this.cellStreaming.loaded;
+
+    for (const group of groups) {
+      if (this.worldState.isStreamingEnabled && !loadedCells.has(group.cellKey)) continue;
+      if (!this.worldState.isLayerVisible(group.layerId)) continue;
+      const cached = this.assetTemplateCache.get(group.assetId);
+      if (!cached?.template || cached.isErrorPlaceholder) {
+        const asset = assetMap.get(group.assetId);
+        if (asset && !cached && !this._foliageLoadPending.has(group.assetId) && !this._foliageLoadFailures.has(group.assetId)) {
+          this._foliageLoadPending.add(group.assetId);
+          this._loadAssetTemplate(asset).then((template) => {
+            if (!template) this._foliageLoadFailures.add(group.assetId);
+          }).catch(() => {
+            this._foliageLoadFailures.add(group.assetId);
+          }).finally(() => {
+            this._foliageLoadPending.delete(group.assetId);
+            if (!this._disposed && this.worldState.getInstanceGroupsForRendering().some((entry) => entry.assetId === group.assetId)) {
+              this.syncFromWorldState();
+            }
+          });
+        }
+        continue;
+      }
+      const template = cached.template;
+      template.updateMatrixWorld(true);
+      const parts = [];
+      template.traverse((node) => {
+        if (!node.isMesh || !node.geometry || node.isSkinnedMesh) return;
+        const geometryKey = `${group.assetId}|${node.uuid}`;
+        let geometry = this._foliageGeometryCache.get(geometryKey);
+        if (!geometry) {
+          geometry = node.geometry.clone();
+          geometry.applyMatrix4(node.matrixWorld);
+          if (!geometry.boundingSphere) geometry.computeBoundingSphere();
+          this._foliageGeometryCache.set(geometryKey, geometry);
+        }
+        parts.push({
+          geometry,
+          material: Array.isArray(node.material)
+            ? node.material.map((material) => this._getFoliageMaterial(material, group.windSway))
+            : this._getFoliageMaterial(node.material, group.windSway),
+        });
+      });
+      if (parts.length === 0) continue;
+      const [cellX, cellZ] = group.cellKey.split(',').map(Number);
+      const centerX = (cellX + 0.5) * cellSize;
+      const centerZ = (cellZ + 0.5) * cellSize;
+      const center = [centerX, 0, centerZ];
+      const cullRadius = cellSize * Math.SQRT1_2;
+      const distance = Math.hypot(center[0] - camera.x, center[2] - camera.z);
+      const inDrawDistance = distance <= group.drawDistance + cullRadius;
+
+      if (group.count > 0) {
+        this._foliageBuildQueue.push({
+          group,
+          parts,
+          center,
+          cullRadius,
+          visible: inDrawDistance,
+          tintEnabled: group.tintEnabled,
+          generation: this._foliageBuildGeneration,
+          nextIndex: 0,
+          nextPart: 0,
+          nextWorkerIndex: 0,
+          instanceMatrix: null,
+          instanceIds: group.instanceIds,
+          meshes: [],
+          minY: Infinity,
+          maxY: -Infinity,
+          maxScale: 1,
+        });
+      }
+    }
+    this._lastFoliageCullPosition = [camera.x, camera.z];
+  }
+
+  _processFoliageBuildQueue() {
+    if (this._foliageBuildQueue.length === 0) return false;
+    const worker = this._ensureFoliageBuildWorker();
+    if (!worker) return this._processFoliageBuildQueueMainThread();
+    const start = performance.now();
+    // InstancedMesh construction and postMessage serialization are indivisible
+    // main-thread tasks. Do only one of them per frame so a multi-part asset
+    // cannot combine several small tasks into a frame-budget spike.
+    let setupMs = 0;
+    let changed = false;
+    while (this._foliageBuildQueue.length > 0) {
+      const job = this._foliageBuildQueue[0];
+      if (job.generation !== this._foliageBuildGeneration) {
+        this._foliageBuildQueue.shift();
+        continue;
+      }
+      if ((job.nextPart || 0) < job.parts.length) {
+        const setupStart = performance.now();
+        const part = job.parts[job.nextPart || 0];
+        const group = job.group;
+        const mesh = new THREE.InstancedMesh(part.geometry, part.material, 0);
+        mesh.count = 0;
+        mesh.castShadow = !this.isSoftwareGl;
+        mesh.receiveShadow = true;
+        mesh.userData.assetId = group.assetId;
+        mesh.userData.instanceGroupId = group.groupId;
+        mesh.userData.instanceIds = group.instanceIds;
+        mesh.userData.instanceGroupCellKey = group.cellKey;
+        mesh.userData.drawDistance = group.drawDistance;
+        mesh.userData.windSway = Boolean(group.windSway);
+        mesh.visible = false;
+        job.meshes.push({ mesh, geometry: part.geometry });
+        this.instancedRoot.add(mesh);
+        this.foliageBatches.push({
+          groupId: group.groupId,
+          assetId: group.assetId,
+          instanceStart: 0,
+          mesh,
+          center: job.center,
+          cullRadius: job.cullRadius,
+          drawDistance: group.drawDistance,
+          ready: false,
+        });
+        job.nextPart = (job.nextPart || 0) + 1;
+        setupMs += performance.now() - setupStart;
+        changed = true;
+        // Dispatch on a later frame, separate from mesh creation.
+        break;
+      }
+
+      this._foliageBuildQueue.shift();
+      const group = job.group;
+      const key = `${job.generation}:${group.groupId}`;
+      this._foliageBuildPending.set(key, job);
+      const setupStart = performance.now();
+      try {
+        const startIndex = job.nextWorkerIndex || 0;
+        const chunkCount = Math.min(1024, group.count - startIndex);
+        const transforms = group.transforms.slice(startIndex * 8, (startIndex + chunkCount) * 8);
+        worker.postMessage({
+          generation: job.generation,
+          groupId: group.groupId,
+          transforms,
+          includeColors: job.tintEnabled,
+          startIndex,
+          totalCount: group.count,
+        }, [transforms.buffer]);
+      } catch (error) {
+        this._foliageBuildPending.delete(key);
+        this._removeFoliageJobMeshes(job);
+        job.nextWorkerIndex = 0;
+        this._foliageBuildWorkerFailed = true;
+        worker.terminate();
+        this._foliageBuildWorker = null;
+        this._foliageBuildQueue.unshift(job);
+        break;
+      }
+      setupMs += performance.now() - setupStart;
+      changed = true;
+      break;
+    }
+    const elapsedMs = performance.now() - start;
+    if (changed) {
+      this._foliageBuildStats.frames += 1;
+      this._foliageBuildStats.totalMs += elapsedMs;
+      this._foliageBuildStats.peakFrameMs = Math.max(this._foliageBuildStats.peakFrameMs, elapsedMs);
+      this._foliageBuildStats.peakSetupMs = Math.max(this._foliageBuildStats.peakSetupMs, setupMs);
+    }
+    return changed;
+  }
+
+  _ensureFoliageBuildWorker() {
+    if (this._foliageBuildWorker) return this._foliageBuildWorker;
+    if (this._foliageBuildWorkerFailed || typeof Worker !== 'function') return null;
+    try {
+      const worker = new Worker(new URL('./foliageWorker.js', import.meta.url), { type: 'module' });
+      worker.addEventListener('message', (event) => {
+        const data = event.data || {};
+        const key = `${data.generation}:${data.groupId}`;
+        const job = this._foliageBuildPending.get(key);
+        if (!job || data.generation !== this._foliageBuildGeneration) return;
+        this._foliageBuildPending.delete(key);
+        if (data.error) {
+          this.onStatus(`Foliage instance build failed: ${data.error}`);
+          this._removeFoliageJobMeshes(job);
+          job.nextWorkerIndex = 0;
+          this._foliageBuildQueue.unshift(job);
+          this._foliageBuildWorkerFailed = true;
+          worker.terminate();
+          this._foliageBuildWorker = null;
+          this._needsRender = true;
+          return;
+        }
+        if (Number.isInteger(data.nextIndex)) {
+          job.nextWorkerIndex = data.nextIndex;
+          this._foliageBuildQueue.unshift(job);
+          this._needsRender = true;
+          return;
+        }
+        this._finishFoliageBuild(job, {
+          matrices: new Float32Array(data.matrices),
+          colors: data.colors ? new Float32Array(data.colors) : null,
+          minY: data.minY,
+          maxY: data.maxY,
+          maxScale: data.maxScale,
+        });
+      });
+      worker.addEventListener('error', (event) => {
+        console.error('Foliage instance worker error:', event.message || event);
+        worker.terminate();
+        if (this._foliageBuildWorker === worker) this._foliageBuildWorker = null;
+        this._foliageBuildWorkerFailed = true;
+        for (const job of this._foliageBuildPending.values()) {
+          job.nextWorkerIndex = 0;
+          this._removeFoliageJobMeshes(job);
+          this._foliageBuildQueue.unshift(job);
+        }
+        this._foliageBuildPending.clear();
+        this._needsRender = true;
+      });
+      this._foliageBuildWorker = worker;
+    } catch (error) {
+      this._foliageBuildWorkerFailed = true;
+      console.error('Unable to start foliage instance worker:', error);
+    }
+    return this._foliageBuildWorker;
+  }
+
+  _removeFoliageJobMeshes(job) {
+    const meshes = new Set((job.meshes || []).map(({ mesh }) => mesh));
+    for (const mesh of meshes) this.instancedRoot.remove(mesh);
+    this.foliageBatches = this.foliageBatches.filter((batch) => !meshes.has(batch.mesh));
+    job.meshes = [];
+    job.nextPart = 0;
+    job.instanceMatrix = null;
+    job.nextIndex = 0;
+    job.minY = Infinity;
+    job.maxY = -Infinity;
+    job.maxScale = 1;
+  }
+
+  _finishFoliageBuild(job, result) {
+    if (job.generation !== this._foliageBuildGeneration) return;
+    const start = performance.now();
+    const instanceMatrix = new THREE.InstancedBufferAttribute(result.matrices, 16);
+    instanceMatrix.needsUpdate = true;
+    const instanceColor = result.colors ? new THREE.InstancedBufferAttribute(result.colors, 3) : null;
+    if (instanceColor) instanceColor.needsUpdate = true;
+    const centerY = Number.isFinite(result.minY) ? (result.minY + result.maxY) / 2 : 0;
+    const verticalRadius = Number.isFinite(result.minY) ? (result.maxY - result.minY) / 2 : 0;
+    for (const { mesh, geometry } of job.meshes) {
+      mesh.instanceMatrix = instanceMatrix;
+      mesh.count = job.group.count;
+      if (instanceColor) mesh.instanceColor = instanceColor;
+      const sphere = geometry.boundingSphere;
+      const geometryRadius = sphere ? sphere.radius + sphere.center.length() : 10;
+      mesh.boundingSphere = new THREE.Sphere(
+        new THREE.Vector3(job.center[0], centerY, job.center[2]),
+        Math.hypot(job.cullRadius, verticalRadius) + geometryRadius * result.maxScale
+      );
+    }
+    for (const batch of this.foliageBatches) {
+      if (batch.groupId === job.group.groupId) batch.ready = true;
+    }
+    const elapsedMs = performance.now() - start;
+    this._foliageBuildStats.frames += 1;
+    this._foliageBuildStats.totalMs += elapsedMs;
+    this._foliageBuildStats.peakFrameMs = Math.max(this._foliageBuildStats.peakFrameMs, elapsedMs);
+    this._foliageBuildStats.peakFinalizeMs = Math.max(this._foliageBuildStats.peakFinalizeMs, elapsedMs);
+    this._foliageBuildStats.builtInstances += job.group.count;
+    this._revealFoliageBatchesIfReady();
+    this._needsRender = true;
+  }
+
+  _processFoliageBuildQueueMainThread() {
+    if (this._foliageBuildQueue.length === 0) return false;
+    const start = performance.now();
+    const budgetMs = this.worldState.getWorldSettings().streamBudgetMs || 4;
+    const workSliceMs = budgetMs * 0.5;
+    const chunkSize = 64;
+    let frameSetupMs = 0;
+    let frameFillMs = 0;
+    let frameFinalizeMs = 0;
+    let changed = false;
+    while (this._foliageBuildQueue.length > 0 && performance.now() - start < workSliceMs) {
+      const job = this._foliageBuildQueue.shift();
+      if (job.generation !== this._foliageBuildGeneration) {
+        continue;
+      }
+      const { group } = job;
+      const startIndex = job.nextIndex;
+      const count = Math.min(chunkSize, group.count - startIndex);
+      if (count <= 0) continue;
+      const setupStart = performance.now();
+      if (!job.instanceMatrix) {
+        job.instanceMatrix = new THREE.InstancedBufferAttribute(new Float32Array(group.count * 16), 16);
+        for (const part of job.parts) {
+          const mesh = new THREE.InstancedMesh(part.geometry, part.material, 0);
+          mesh.instanceMatrix = job.instanceMatrix;
+          mesh.count = 0;
+          mesh.castShadow = !this.isSoftwareGl;
+          mesh.receiveShadow = true;
+          mesh.userData.assetId = group.assetId;
+          mesh.userData.instanceGroupId = group.groupId;
+          mesh.userData.instanceIds = job.instanceIds;
+          mesh.userData.instanceGroupCellKey = group.cellKey;
+          mesh.userData.drawDistance = group.drawDistance;
+          mesh.userData.windSway = Boolean(group.windSway);
+          mesh.visible = false;
+          job.meshes.push({ mesh, geometry: part.geometry });
+          this.instancedRoot.add(mesh);
+          this.foliageBatches.push({
+            groupId: group.groupId,
+            assetId: group.assetId,
+            instanceStart: 0,
+            mesh,
+            center: job.center,
+            cullRadius: job.cullRadius,
+            drawDistance: group.drawDistance,
+            ready: false,
+          });
+        }
+      }
+      frameSetupMs += performance.now() - setupStart;
+      const instanceMatrices = job.instanceMatrix.array;
+      const color = job.tintEnabled ? new THREE.Color() : null;
+      const colorAttributes = job.tintEnabled ? job.meshes.map(({ mesh }) => {
+        if (!mesh.instanceColor) {
+          mesh.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(group.count * 3), 3);
+        }
+        return mesh.instanceColor.array;
+      }) : [];
+      const fillStart = performance.now();
+      for (let localIndex = 0; localIndex < count; localIndex += 1) {
+        const index = startIndex + localIndex;
+        const offset = index * 8;
+        const x = group.transforms[offset];
+        const y = group.transforms[offset + 1];
+        const z = group.transforms[offset + 2];
+        job.minY = Math.min(job.minY, y);
+        job.maxY = Math.max(job.maxY, y);
+        const yaw = group.transforms[offset + 3];
+        const sx = group.transforms[offset + 4];
+        const sy = group.transforms[offset + 5];
+        const sz = group.transforms[offset + 6];
+        job.maxScale = Math.max(job.maxScale, Math.abs(sx), Math.abs(sy), Math.abs(sz));
+        const cosine = Math.cos(yaw);
+        const sine = Math.sin(yaw);
+        const row0x = cosine * sx;
+        const row0z = sine * sz;
+        const row1y = sy;
+        const row2x = -sine * sx;
+        const row2z = cosine * sz;
+        const out = index * 16;
+        instanceMatrices[out] = row0x;
+        instanceMatrices[out + 1] = 0;
+        instanceMatrices[out + 2] = row2x;
+        instanceMatrices[out + 3] = 0;
+        instanceMatrices[out + 4] = 0;
+        instanceMatrices[out + 5] = row1y;
+        instanceMatrices[out + 6] = 0;
+        instanceMatrices[out + 7] = 0;
+        instanceMatrices[out + 8] = row0z;
+        instanceMatrices[out + 9] = 0;
+        instanceMatrices[out + 10] = row2z;
+        instanceMatrices[out + 11] = 0;
+        instanceMatrices[out + 12] = x;
+        instanceMatrices[out + 13] = y;
+        instanceMatrices[out + 14] = z;
+        instanceMatrices[out + 15] = 1;
+        if (job.tintEnabled) {
+          const hue = group.transforms[offset + 7];
+          color.setHSL(hue || 0.12, 0.78, 0.6);
+          if (hue === 0) color.setRGB(1, 1, 1);
+          const colorOffset = index * 3;
+          for (const colors of colorAttributes) {
+            colors[colorOffset] = color.r;
+            colors[colorOffset + 1] = color.g;
+            colors[colorOffset + 2] = color.b;
+          }
+        }
+      }
+      frameFillMs += performance.now() - fillStart;
+      job.nextIndex += count;
+      this._foliageBuildStats.builtInstances += count;
+      if (job.nextIndex >= group.count) {
+        const finalizeStart = performance.now();
+        job.instanceMatrix.needsUpdate = true;
+        const centerY = Number.isFinite(job.minY) ? (job.minY + job.maxY) / 2 : 0;
+        const verticalRadius = Number.isFinite(job.minY) ? (job.maxY - job.minY) / 2 : 0;
+        for (const { mesh, geometry } of job.meshes) {
+          mesh.count = group.count;
+          if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
+          const sphere = geometry.boundingSphere;
+          const geometryRadius = sphere ? sphere.radius + sphere.center.length() : 10;
+          mesh.boundingSphere = new THREE.Sphere(
+            new THREE.Vector3(job.center[0], centerY, job.center[2]),
+            Math.hypot(job.cullRadius, verticalRadius) + geometryRadius * job.maxScale
+          );
+        }
+        for (const batch of this.foliageBatches) {
+          if (batch.groupId === group.groupId) batch.ready = true;
+        }
+        frameFinalizeMs += performance.now() - finalizeStart;
+      } else {
+        this._foliageBuildQueue.push(job);
+      }
+      changed = true;
+    }
+    const elapsedMs = performance.now() - start;
+    this._foliageBuildStats.frames += 1;
+    this._foliageBuildStats.totalMs += elapsedMs;
+    this._foliageBuildStats.peakFrameMs = Math.max(this._foliageBuildStats.peakFrameMs, elapsedMs);
+    this._foliageBuildStats.peakSetupMs = Math.max(this._foliageBuildStats.peakSetupMs, frameSetupMs);
+    this._foliageBuildStats.peakFillMs = Math.max(this._foliageBuildStats.peakFillMs, frameFillMs);
+    this._foliageBuildStats.peakFinalizeMs = Math.max(this._foliageBuildStats.peakFinalizeMs, frameFinalizeMs);
+    this._revealFoliageBatchesIfReady();
+    return changed;
+  }
+
+  _revealFoliageBatchesIfReady() {
+    if (this._foliageBuildQueue.length > 0 || this._foliageBuildPending.size > 0) return false;
+    this._foliageBuildAllReady = true;
+    const camera = this.getCameraWorldPosition();
+    const groups = new Map((this.worldState.getInstanceGroupsForRendering?.() || []).map((group) => [group.groupId, group]));
+    for (const batch of this.foliageBatches) {
+      const group = groups.get(batch.groupId);
+      batch.mesh.visible = Boolean(batch.ready && group &&
+        (!this.worldState.isStreamingEnabled || this.cellStreaming.isLoaded(group.cellKey)) &&
+        this.worldState.isLayerVisible(group.layerId) &&
+        Math.hypot(batch.center[0] - camera.x, batch.center[2] - camera.z) <= batch.drawDistance + batch.cullRadius);
+    }
+    return true;
+  }
+
+  _updateFoliageDrawDistanceCulling() {
+    if (this.foliageBatches.length === 0) return false;
+    if (!this._foliageBuildAllReady) return false;
+    const camera = this.getCameraWorldPosition();
+    const previous = this._lastFoliageCullPosition;
+    if (previous && Math.hypot(camera.x - previous[0], camera.z - previous[1]) < 8) return false;
+    this._lastFoliageCullPosition = [camera.x, camera.z];
+    const groups = new Map((this.worldState.getInstanceGroupsForRendering?.() || []).map((group) => [group.groupId, group]));
+    for (const batch of this.foliageBatches) {
+      const group = groups.get(batch.groupId);
+      batch.mesh.visible = Boolean(group && (!this.worldState.isStreamingEnabled || this.cellStreaming.isLoaded(group.cellKey)) &&
+        this.worldState.isLayerVisible(group.layerId) &&
+        Math.hypot(batch.center[0] - camera.x, batch.center[2] - camera.z) <= batch.drawDistance + batch.cullRadius);
+    }
+    return true;
+  }
+
+  getInstanceGroupMeshes(groupId) {
+    return this.foliageBatches.filter((batch) => batch.groupId === groupId).map((batch) => batch.mesh);
+  }
+
+  getFoliageRenderStats() {
+    const ranges = new Set();
+    let loadedInstances = 0;
+    for (const batch of this.foliageBatches) {
+      const key = `${batch.groupId}:${batch.instanceStart}`;
+      if (ranges.has(key)) continue;
+      ranges.add(key);
+      loadedInstances += batch.mesh.count;
+    }
+    return {
+      loadedInstances,
+      batchCount: this.foliageBatches.length,
+      queuedBatches: this._foliageBuildQueue.length + this._foliageBuildPending.size,
+      buildFrames: this._foliageBuildStats.frames,
+      buildTotalMs: this._foliageBuildStats.totalMs,
+      buildPeakFrameMs: this._foliageBuildStats.peakFrameMs,
+      buildPeakSetupMs: this._foliageBuildStats.peakSetupMs,
+      buildPeakFillMs: this._foliageBuildStats.peakFillMs,
+      buildPeakFinalizeMs: this._foliageBuildStats.peakFinalizeMs,
+    };
+  }
+
+  resolveInstanceFromHit(hit) {
+    const mesh = hit?.object;
+    if (!mesh?.isInstancedMesh || !mesh.userData?.instanceGroupId || !Number.isInteger(hit.instanceId)) return null;
+    const instanceId = mesh.userData.instanceIds?.[hit.instanceId];
+    return Number.isInteger(instanceId) ? { groupId: mesh.userData.instanceGroupId, instanceId } : null;
   }
 
   getInstancedStats() {
@@ -2334,6 +3255,141 @@ export class Viewport {
     return mesh;
   }
 
+  setFoliageBrushConfig(config = {}) {
+    Object.assign(this._foliageBrushConfig, config);
+    this._foliageBrushConfig.enabled = Boolean(this._foliageBrushConfig.enabled);
+    this._foliageBrushConfig.mode = this._foliageBrushConfig.mode === 'erase' ? 'erase' : 'paint';
+    this._foliageBrushConfig.radius = Math.max(1, Math.min(100, Number(this._foliageBrushConfig.radius) || 12));
+    this._foliageBrushConfig.density = Math.max(0.001, Math.min(4, Number(this._foliageBrushConfig.density) || 0.1));
+    if (this._foliageBrushConfig.enabled) {
+      this._brushConfig.enabled = false;
+      this._brushStroke = null;
+      this.orbitControls.enabled = false;
+      this._brushCursor.material.color.set(this._foliageBrushConfig.mode === 'erase' ? 0xff6b6b : 0x5ee6a8);
+      this._brushCursor.scale.set(this._foliageBrushConfig.radius, this._foliageBrushConfig.radius, 1);
+    } else {
+      this._foliageBrushStroke = null;
+      this.orbitControls.enabled = true;
+      if (!this._brushConfig.enabled) this._brushCursor.visible = false;
+    }
+    this._needsRender = true;
+    return { ...this._foliageBrushConfig };
+  }
+
+  _bindFoliageBrushEvents() {
+    const dom = this.renderer.domElement;
+    const getSurfaceHit = (event) => {
+      const rect = dom.getBoundingClientRect();
+      if (!rect.width || !rect.height) return null;
+      const ndc = new THREE.Vector2(
+        ((event.clientX - rect.left) / rect.width) * 2 - 1,
+        -((event.clientY - rect.top) / rect.height) * 2 + 1
+      );
+      this.camera.updateMatrixWorld(true);
+      this.raycaster.setFromCamera(ndc, this.camera);
+      const meshes = [...this.terrainMeshMap.values(), ...this.terrainTileMeshMap.values()];
+      const hit = meshes.length ? this.raycaster.intersectObjects(meshes, false)[0] : null;
+      if (hit) return this.toWorldPosition(hit.point);
+      const planeHit = new THREE.Vector3();
+      const plane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
+      const point = this.raycaster.ray.intersectPlane(plane, planeHit);
+      return point ? this.toWorldPosition(point) : null;
+    };
+    const appendStrokePoint = (point) => {
+      const stroke = this._foliageBrushStroke;
+      if (!stroke || !point) return;
+      const prev = stroke.points.at(-1);
+      const spacing = Math.max(2, this._foliageBrushConfig.radius * 0.35);
+      if (!prev || Math.hypot(point.x - prev[0], point.z - prev[1]) >= spacing) stroke.points.push([point.x, point.z]);
+    };
+    this._onFoliagePointerDown = (event) => {
+      if (!this._foliageBrushConfig.enabled || event.button !== 0) return;
+      const layerId = this.worldState.getActiveLayerId();
+      if (this.worldState.isLayerLocked(layerId)) {
+        this.onStatus('The active Layer is locked.', true);
+        return;
+      }
+      if (this._foliageBrushConfig.mode === 'paint' && !this.worldState.hasAsset(this._foliageBrushConfig.assetId)) {
+        this.onStatus('Choose a foliage Asset before painting.', true);
+        return;
+      }
+      const point = getSurfaceHit(event);
+      if (!point) return;
+      this._foliageBrushStroke = { points: [], mode: this._foliageBrushConfig.mode, layerId, assetId: this._foliageBrushConfig.assetId };
+      appendStrokePoint(point);
+      this.orbitControls.enabled = false;
+      this._brushCursor.visible = true;
+      this._brushCursor.position.set(point.x, point.y + 0.08, point.z);
+      this._needsRender = true;
+      event.preventDefault();
+    };
+    this._onFoliagePointerMove = (event) => {
+      if (!this._foliageBrushConfig.enabled) return;
+      const point = getSurfaceHit(event);
+      if (!point) {
+        if (!this._foliageBrushStroke) this._brushCursor.visible = false;
+        return;
+      }
+      this._brushCursor.visible = true;
+      this._brushCursor.scale.set(this._foliageBrushConfig.radius, this._foliageBrushConfig.radius, 1);
+      this._brushCursor.position.set(point.x, point.y + 0.08, point.z);
+      appendStrokePoint(point);
+      this._needsRender = true;
+    };
+    this._onFoliagePointerUp = () => {
+      const stroke = this._foliageBrushStroke;
+      if (!stroke) return;
+      this._foliageBrushStroke = null;
+      this.orbitControls.enabled = true;
+      const radius = this._foliageBrushConfig.radius;
+      try {
+        if (stroke.mode === 'paint') {
+          const seed = (this.worldState.getWorldSettings().worldSeed + (++this._foliageBrushSequence * 2654435761)) >>> 0;
+          const seen = new Set();
+          const instances = [];
+          for (const center of stroke.points) {
+            const scatter = generateFoliageBrushInstances({
+              center,
+              radius,
+              density: this._foliageBrushConfig.density,
+              seed,
+              assetId: stroke.assetId,
+              layerId: stroke.layerId,
+              cellSize: this.worldState.getCellSize(),
+              getHeightAt: (x, z) => getHeightAt(x, z, this.worldState, null),
+            });
+            for (const instance of scatter) {
+              const key = `${Math.round(instance.position[0] * 10000)},${Math.round(instance.position[2] * 10000)}`;
+              if (seen.has(key)) continue;
+              seen.add(key);
+              instances.push(instance);
+            }
+          }
+          if (instances.length) this.commandManager.execute(new AddFoliageInstancesCommand({ instances, label: 'Paint Foliage' }));
+        } else {
+          const groups = this.worldState.getInstanceGroupsForRendering();
+          const toRemove = [];
+          for (const group of groups) {
+            if (this.worldState.isLayerLocked(group.layerId)) continue;
+            for (let index = 0; index < group.count; index += 1) {
+              const x = group.transforms[index * 8];
+              const z = group.transforms[index * 8 + 2];
+              if (stroke.points.some(([cx, cz]) => (x - cx) ** 2 + (z - cz) ** 2 <= radius ** 2)) {
+                toRemove.push({ groupId: group.groupId, instanceId: group.instanceIds[index] });
+              }
+            }
+          }
+          if (toRemove.length) this.commandManager.execute(new DeleteFoliageInstancesCommand({ instances: toRemove }));
+        }
+      } catch (error) {
+        this.onStatus(error.message, true);
+      }
+    };
+    dom.addEventListener('pointerdown', this._onFoliagePointerDown);
+    window.addEventListener('pointermove', this._onFoliagePointerMove);
+    window.addEventListener('pointerup', this._onFoliagePointerUp);
+  }
+
   _bindTerrainBrushEvents() {
     const dom = this.renderer.domElement;
 
@@ -2343,15 +3399,34 @@ export class Viewport {
         ((ev.clientX - rect.left) / rect.width) * 2 - 1,
         -((ev.clientY - rect.top) / rect.height) * 2 + 1
       );
+      this.camera.updateMatrixWorld(true);
       this.raycaster.setFromCamera(ndc, this.camera);
-      const meshes = Array.from(this.terrainMeshMap.values());
+      const meshes = [...this.terrainMeshMap.values(), ...this.terrainTileMeshMap.values()];
       if (meshes.length === 0) return null;
       const hits = this.raycaster.intersectObjects(meshes, false);
-      return hits[0] || null;
+      if (!hits[0]) return null;
+      return { ...hits[0], point: this.toWorldPosition(hits[0].point) };
     };
 
     const applyBrushAtHit = (hit) => {
       if (!this._brushStroke || !hit) return;
+      if (this._brushStroke.terrainSetId) {
+        const radius = Math.max(0.5, Number(this._brushConfig.radius) || 6);
+        const previous = this._brushStroke.samples[this._brushStroke.samples.length - 1];
+        if (!previous || Math.hypot(previous.x - hit.point.x, previous.z - hit.point.z) >= radius * 0.35) {
+          this._brushStroke.samples.push({
+            x: hit.point.x,
+            z: hit.point.z,
+            radius,
+            strength: Number(this._brushConfig.strength) || 0.6,
+            mode: this._brushConfig.mode || 'raise',
+            flattenHeight: Number(this._brushConfig.flattenHeight) || 0,
+          });
+        }
+        this._brushCursor.position.set(hit.point.x, hit.point.y + 0.08, hit.point.z);
+        this._needsRender = true;
+        return;
+      }
       const ter = this.worldState.getTerrain(this._brushStroke.terrainId);
       const mesh = this.terrainMeshMap.get(this._brushStroke.terrainId);
       if (!ter || !mesh) return;
@@ -2415,6 +3490,13 @@ export class Viewport {
       if (!this._brushConfig.enabled || ev.button !== 0) return;
       const hit = getTerrainHit(ev);
       if (!hit) return;
+      const terrainSetId = hit.object.userData?.terrainTileSetId;
+      if (terrainSetId && this.worldState.getTerrainTileSet(terrainSetId)) {
+        this._brushStroke = { terrainSetId, samples: [] };
+        this.orbitControls.enabled = false;
+        applyBrushAtHit(hit);
+        return;
+      }
       const terrainId = hit.object.userData?.terrainId;
       const ter = this.worldState.getTerrain(terrainId);
       if (!ter) return;
@@ -2448,6 +3530,17 @@ export class Viewport {
       if (!this._brushStroke) return;
       const stroke = this._brushStroke;
       this._brushStroke = null;
+      this.orbitControls.enabled = true;
+      if (stroke.terrainSetId) {
+        if (stroke.samples.length > 0 && this.commandManager) {
+          this.commandManager.execute(new TerrainTileBrushCommand({
+            terrainSetId: stroke.terrainSetId,
+            samples: stroke.samples,
+            mode: this._brushConfig.mode || 'raise',
+          }));
+        }
+        return;
+      }
       const deltas = [];
       for (const [index, oldVal] of stroke.initialValues.entries()) {
         const newVal = stroke.currentGrid[index];
@@ -2641,6 +3734,7 @@ export class Viewport {
       grp.updateMatrixWorld(true);
       const worldPos = new THREE.Vector3();
       grp.getWorldPosition(worldPos);
+      worldPos.copy(this.toWorldPosition(worldPos));
       const size = obj.collision.size || [1, 1, 1];
       const sx = Math.max(0.05, Number(size[0]) || 1);
       const sy = Math.max(0.05, Number(size[1]) || 1);
@@ -2767,6 +3861,68 @@ export class Viewport {
     }
   }
 
+  syncTerrainTileSets() {
+    const sets = this.worldState.getTerrainTileSets?.() || [];
+    const desired = new Set();
+    const camera = this.getCameraWorldPosition();
+    for (const set of sets) {
+      const bounds = set.worldBounds || set.legacySource?.bounds;
+      if (!bounds) continue;
+      const keys = getTerrainTileKeys(bounds, set.tileSize, set.origin);
+      for (const tileKey of keys) {
+        if (this.worldState.isStreamingEnabled && !this.cellStreaming.isLoaded(tileKey)) continue;
+        const id = `${set.terrainSetId}|${tileKey}`;
+        desired.add(id);
+        const tileBounds = getTerrainTileBounds(set, tileKey);
+        if (!tileBounds) continue;
+        const centerX = (tileBounds.minX + tileBounds.maxX) / 2;
+        const centerZ = (tileBounds.minZ + tileBounds.maxZ) / 2;
+        const distance = Math.hypot(centerX - camera.x, centerZ - camera.z);
+        const lodStep = chooseTerrainTileLod(distance, set.tileSize);
+        const signature = getTerrainTileSignature(set, tileKey);
+        const current = this.terrainTileMeshMap.get(id);
+        if (current && current.userData.terrainSignature === signature && current.userData.lodStep === lodStep) continue;
+        if (current) {
+          this.terrainRoot.remove(current);
+          current.geometry?.dispose();
+          current.material?.dispose();
+          this.terrainTileMeshMap.delete(id);
+        }
+        const data = buildTerrainTileMeshData(set, tileKey, lodStep);
+        const geometry = new THREE.BufferGeometry();
+        geometry.setAttribute('position', new THREE.BufferAttribute(data.positions, 3));
+        geometry.setAttribute('normal', new THREE.BufferAttribute(data.normals, 3));
+        geometry.setIndex(new THREE.BufferAttribute(data.indices, 1));
+        geometry.computeBoundingBox();
+        geometry.computeBoundingSphere();
+        const material = new THREE.MeshStandardMaterial({
+          color: set.palette === 'desert' ? 0x9a7544 : set.palette === 'snow' ? 0xc7d6df : 0x496d45,
+          roughness: 0.9,
+          metalness: 0.02,
+          side: THREE.DoubleSide,
+          wireframe: this._shadingMode === 'wireframe',
+        });
+        const mesh = new THREE.Mesh(geometry, material);
+        mesh.position.set(tileBounds.minX, 0, tileBounds.minZ);
+        mesh.receiveShadow = true;
+        mesh.name = `TerrainTile ${set.terrainSetId} ${tileKey}`;
+        mesh.userData.terrainTileSetId = set.terrainSetId;
+        mesh.userData.terrainTileKey = tileKey;
+        mesh.userData.terrainSignature = signature;
+        mesh.userData.lodStep = lodStep;
+        this.terrainRoot.add(mesh);
+        this.terrainTileMeshMap.set(id, mesh);
+      }
+    }
+    for (const [id, mesh] of this.terrainTileMeshMap.entries()) {
+      if (desired.has(id)) continue;
+      this.terrainRoot.remove(mesh);
+      mesh.geometry?.dispose();
+      mesh.material?.dispose();
+      this.terrainTileMeshMap.delete(id);
+    }
+  }
+
   _attachProceduralToWrapper(wrapper, obj, terrainHash) {
     const procGroup = buildGeneratorObject3DCached(obj.generator, obj.edits || [], {
       terrainHash,
@@ -2793,13 +3949,19 @@ export class Viewport {
   }
 
   syncFromWorldState() {
+    this._reconcileCellStreaming();
     this._syncEnvironment();
     this.syncZones();
     this.syncLights();
     this.syncSpawnPoints();
     this.syncTriggers();
     this.syncTerrains();
-    const objects = this.worldState.getObjects();
+    this.syncTerrainTileSets();
+    this._syncWorldBlueprint();
+    const allObjects = this.worldState.getObjects();
+    const objects = this.worldState.isStreamingEnabled
+      ? allObjects.filter((object) => this.cellStreaming.isLoaded(this.worldState.getObjectAnchorCellKey(object.objectId)))
+      : allObjects;
     const assets = this.worldState.getAssets();
     const assetMap = new Map(assets.map((a) => [a.assetId, a]));
     const objectMap = new Map(objects.map((o) => [o.objectId, o]));
@@ -2914,6 +4076,7 @@ export class Viewport {
         .filter((o) => o.type !== 'group' && o.type !== 'building' && !isProceduralType(o.type) && o.assetId)
         .map((o) => o.assetId)
     );
+    for (const group of this.worldState.getInstanceGroupsForRendering?.() || []) usedAssetIds.add(group.assetId);
     if (this._activeAiPreview) {
       for (const item of this._activeAiPreview.objects || []) {
         if (item.assetId) usedAssetIds.add(item.assetId);
@@ -2925,12 +4088,19 @@ export class Viewport {
           disposeObjectResources(cached.template);
         }
         this.assetTemplateCache.delete(assetId);
+        for (const [geometryKey, geometry] of this._foliageGeometryCache) {
+          if (geometryKey.startsWith(`${assetId}|`)) {
+            geometry.dispose();
+            this._foliageGeometryCache.delete(geometryKey);
+          }
+        }
       }
     }
 
     this._syncInstancedBatches();
     this.syncCollisions();
     this.syncSelection();
+    this.syncRegions();
     this._needsRender = true;
   }
 
@@ -2943,7 +4113,11 @@ export class Viewport {
     this.selectionHelper = null;
 
     const selection = this.worldState.getSelection();
-    const selectedGroups = selection
+    const editableSelection = selection.filter((id) => {
+      const object = this.worldState.getObject(id);
+      return object && !this.worldState.isLayerLocked(object.layerId);
+    });
+    const selectedGroups = editableSelection
       .map((id) => this.object3DMap.get(id))
       .filter(Boolean);
 
@@ -2964,7 +4138,7 @@ export class Viewport {
     this.selectionHelper = this.selectionHelpers[0] || null;
 
     if (selectedGroups.length === 1) {
-      this._attachedObjectId = selection[0];
+      this._attachedObjectId = editableSelection[0];
       if (this._toolMode === 'select') {
         this.transformControls.detach();
       } else {
@@ -2979,7 +4153,7 @@ export class Viewport {
     const tmp = new THREE.Vector3();
     for (const grp of selectedGroups) {
       grp.getWorldPosition(tmp);
-      centroid.add(tmp);
+      centroid.add(this.toWorldPosition(tmp));
     }
     centroid.divideScalar(selectedGroups.length);
 
@@ -3061,17 +4235,39 @@ export class Viewport {
       instancedInstanceCount: inst.instancedInstanceCount,
       geometries: this.renderer.info.memory.geometries,
       textures: this.renderer.info.memory.textures,
+      loadedCellCount: this.cellStreaming.loaded.size,
+      totalCellCount: this.worldState.getWorldCellKeys().length,
+      streamElapsedMs: this._lastStreamStats.elapsedMs || 0,
+      memoryBudgetMB: this.worldState.getWorldSettings().memoryBudgetMB || 512,
+      renderOrigin: [...this.renderOrigin],
     };
   }
 
   dispose() {
     this._disposed = true;
+    while (this.blueprintRoot?.children.length > 0) {
+      const feature = this.blueprintRoot.children[0];
+      this.blueprintRoot.remove(feature);
+      feature.geometry?.dispose?.();
+      if (Array.isArray(feature.material)) feature.material.forEach((material) => material.dispose?.());
+      else feature.material?.dispose?.();
+    }
+    this._foliageBuildWorker?.terminate();
+    this._foliageBuildWorker = null;
+    this._foliageBuildPending.clear();
+    if (this._selectedInstanceHelper) {
+      this.instancedRoot.remove(this._selectedInstanceHelper);
+      this._selectedInstanceHelper.geometry.dispose();
+      this._selectedInstanceHelper.material.dispose();
+      this._selectedInstanceHelper = null;
+    }
     if (this._animFrameId !== null) cancelAnimationFrame(this._animFrameId);
     if (this._unsubWorld) this._unsubWorld();
     if (this._resizeObserver) this._resizeObserver.disconnect();
     const dom = this.renderer.domElement;
     dom.removeEventListener('pointerdown', this._onPointerDownCapture, true);
     dom.removeEventListener('pointerdown', this._onPointerDown);
+    dom.removeEventListener('dblclick', this._onRegionDoubleClick);
     dom.removeEventListener('wheel', this._onWheelCapture, true);
     dom.removeEventListener('contextmenu', this._onContextMenu);
     window.removeEventListener('pointermove', this._onPointerMove);
@@ -3082,6 +4278,9 @@ export class Viewport {
     dom.removeEventListener('pointerdown', this._onBrushPointerDown, true);
     dom.removeEventListener('pointermove', this._onBrushPointerMove);
     window.removeEventListener('pointerup', this._onBrushPointerUp);
+    dom.removeEventListener('pointerdown', this._onFoliagePointerDown);
+    window.removeEventListener('pointermove', this._onFoliagePointerMove);
+    window.removeEventListener('pointerup', this._onFoliagePointerUp);
 
     this.clearAiPreview();
     this.clearDropGhost();
@@ -3089,6 +4288,10 @@ export class Viewport {
     for (const [, cached] of this.assetTemplateCache.entries()) {
       if (cached.template) disposeObjectResources(cached.template);
     }
+    for (const material of this._foliageMaterials.values()) material.dispose();
+    this._foliageMaterials.clear();
+    for (const geometry of this._foliageGeometryCache.values()) geometry.dispose();
+    this._foliageGeometryCache.clear();
     this.assetTemplateCache.clear();
     for (const [, bundle] of this.runtimeAssetBundles.entries()) {
       revokeBundle(bundle);

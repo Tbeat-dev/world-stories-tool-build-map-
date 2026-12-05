@@ -333,11 +333,25 @@ export class MenuBarController {
             action: () => this.ui.exportWorldJson(),
           },
           {
+            label: 'Export Open World .zip',
+            disabled: !this.ui.worldState.isOpenWorld,
+            action: () => this.ui.exportWorldZip(),
+          },
+          {
             label: 'Load world.json...',
             action: () => {
               if (this.ui.el.inputLoadJson) {
                 this.ui.el.inputLoadJson.value = '';
                 this.ui.el.inputLoadJson.click();
+              }
+            },
+          },
+          {
+            label: 'Load Open World .zip...',
+            action: () => {
+              if (this.ui.el.inputLoadZip) {
+                this.ui.el.inputLoadZip.value = '';
+                this.ui.el.inputLoadZip.click();
               }
             },
           },
@@ -495,6 +509,19 @@ export class MenuBarController {
           {
             label: 'Array Placement...',
             action: () => this.ui.openArrayPlacementModal(),
+          },
+          { sep: true },
+          {
+            label: 'Create World Terrain Tiles',
+            disabled: !ws.isOpenWorld || ws.getTerrainTileSets().length > 0,
+            tooltip: ws.isOpenWorld ? 'Generate continuous world-space terrain Tiles' : 'Open World only',
+            action: () => this.ui.createWorldTerrainTiles(),
+          },
+          {
+            label: 'Convert Terrain to Tiles...',
+            disabled: !ws.isOpenWorld || ws.getTerrains().length === 0,
+            tooltip: ws.isOpenWorld ? 'Preview conversion and create a verified backup first' : 'Open World only',
+            action: () => this.ui.openTerrainTileConversionModal(),
           },
           { sep: true },
           {
@@ -687,7 +714,7 @@ export class MenuBarController {
   }
 
   _buildModesItems() {
-    const hasTerrain = this.ui.worldState.getTerrains().length > 0;
+    const hasTerrain = this.ui.worldState.getTerrains().length > 0 || this.ui.worldState.getTerrainTileSets().length > 0;
     const isBrush = Boolean(this.ui.viewport._brushConfig?.enabled);
     return [
       {
@@ -735,6 +762,7 @@ export class MenuBarController {
       { label: 'Prefab Manager...', action: () => this.ui.openPrefabManagerModal() },
       { label: 'Checkpoints...', action: () => this.ui.openCheckpointsModal() },
       { label: 'Export world.json', action: () => this.ui.exportWorldJson() },
+      { label: 'Export Open World .zip', disabled: !this.ui.worldState.isOpenWorld, action: () => this.ui.exportWorldZip() },
       { sep: true },
       { label: 'Reset Layout', action: () => this.ui.layoutManager?.resetLayout() },
       { label: 'Editor Preferences...', disabled: true, tooltip: 'Sắp có' },

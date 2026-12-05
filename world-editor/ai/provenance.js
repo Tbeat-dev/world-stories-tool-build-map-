@@ -93,6 +93,23 @@ export function collectZoneReplaceTargets(
   };
 }
 
+export function collectAreaReplaceTargets(worldState, { bounds, area }, { includeEdited = false } = {}) {
+  const region = area?.shape ? { regionId: 'ai_target', name: 'AI Target', shape: area.shape } : null;
+  const objects = worldState.queryObjectsAABB(bounds).filter((object) =>
+    !region || pointInRegion(object.transform?.position, region)
+  );
+  const editedObjects = objects.filter((object) => isEditedAiObject(object));
+  const removableObjectIds = objects
+    .filter((object) => isAiObject(object) && (includeEdited || !isEditedAiObject(object)))
+    .map((object) => object.objectId);
+  return {
+    removableObjectIds,
+    editedObjectIds: editedObjects.map((object) => object.objectId),
+    editedCount: editedObjects.length,
+    preservedUserCount: objects.filter((object) => !isAiObject(object)).length,
+  };
+}
+
 export function appendPromptHistory(historyList, entry, maxEntries = MAX_PROMPT_HISTORY) {
   const base = Array.isArray(historyList) ? cloneVal(historyList) : [];
   base.unshift(cloneVal(entry));
@@ -101,3 +118,4 @@ export function appendPromptHistory(historyList, entry, maxEntries = MAX_PROMPT_
   }
   return base;
 }
+import { pointInRegion } from '../regions.js';

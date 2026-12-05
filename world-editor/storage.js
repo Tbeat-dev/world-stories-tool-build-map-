@@ -5,6 +5,7 @@
 
 import { migrateWorldToLatest } from './state.js';
 import { validateWorld } from './validation.js';
+import { getTerrainTileBounds, getTerrainTileKeys } from './terrainTiles.js';
 
 function canonicalSortValue(val) {
   if (Array.isArray(val)) {
@@ -37,6 +38,19 @@ export function canonicalizeWorld(worldData) {
     ...(worldData.environment ? { environment: worldData.environment } : {}),
     objects: worldData.objects || [],
   };
+  // Zone schema v1 is the legacy checksum shape. Keep its digest byte-for-byte
+  // compatible with existing manifests; newer schemas include their marker.
+  if (Number.isInteger(worldData.schemaVersion) && worldData.schemaVersion > 1) {
+    clean.schemaVersion = worldData.schemaVersion;
+    clean.regions = worldData.regions || [];
+    clean.layers = worldData.layers || [];
+    clean.worldSettings = worldData.worldSettings || {};
+    clean.cellIndex = worldData.cellIndex || {};
+    clean.legacyZones = worldData.legacyZones || [];
+    clean.terrainMode = worldData.terrainMode || 'legacy';
+    clean.terrainTileSets = worldData.terrainTileSets || [];
+    clean.instanceGroups = worldData.instanceGroups || [];
+  }
   return JSON.stringify(canonicalSortValue(clean));
 }
 
@@ -79,6 +93,11 @@ export function computeWorldCounts(worldData) {
     groups: objects.filter((o) => o.type === 'group').length,
     buildings: objects.filter((o) => o.type === 'building').length,
     zones: Array.isArray(worldData.zones) ? worldData.zones.length : 0,
+    regions: Array.isArray(worldData.regions) ? worldData.regions.length : 0,
+    layers: Array.isArray(worldData.layers) ? worldData.layers.length : 0,
+    cells: worldData.cellIndex && typeof worldData.cellIndex === 'object'
+      ? Object.keys(worldData.cellIndex).length
+      : 0,
     assets: Array.isArray(worldData.assets) ? worldData.assets.length : 0,
     materials: Array.isArray(worldData.materials) ? worldData.materials.length : 0,
     lights: Array.isArray(worldData.lights) ? worldData.lights.length : 0,
@@ -86,6 +105,9 @@ export function computeWorldCounts(worldData) {
     triggers: Array.isArray(worldData.triggers) ? worldData.triggers.length : 0,
     prefabs: Array.isArray(worldData.prefabs) ? worldData.prefabs.length : 0,
     terrains: Array.isArray(worldData.terrains) ? worldData.terrains.length : 0,
+    terrainTileSets: Array.isArray(worldData.terrainTileSets) ? worldData.terrainTileSets.length : 0,
+    instanceGroups: Array.isArray(worldData.instanceGroups) ? worldData.instanceGroups.length : 0,
+    foliageInstances: (worldData.instanceGroups || []).reduce((sum, group) => sum + (Number(group.count) || 0), 0),
   };
 }
 
@@ -93,6 +115,7 @@ export async function buildManifest(worldData) {
   const checksum = await computeWorldChecksum(worldData);
   return {
     projectVersion: worldData.version ?? 4,
+    schemaVersion: worldData.schemaVersion ?? 1,
     savedAt: new Date().toISOString(),
     counts: computeWorldCounts(worldData),
     assets: (worldData.assets || []).map((a) => ({
@@ -113,6 +136,12 @@ export async function verifyManifest(worldData, manifest) {
   if (manifest.projectVersion !== worldVer) {
     errors.push(
       `Sai projectVersion trong Manifest: ${manifest.projectVersion} ≠ ${worldVer}.`
+    );
+  }
+  const schemaVer = worldData.schemaVersion ?? 1;
+  if (manifest.schemaVersion !== undefined && manifest.schemaVersion !== schemaVer) {
+    errors.push(
+      `Sai schemaVersion trong Manifest: ${manifest.schemaVersion} ≠ ${schemaVer}.`
     );
   }
 
@@ -553,10 +582,11 @@ export async function deleteAssetBundleFromIDB(assetId) {
 // =========================================================================
 
 const PROJECT_DB_NAME = 'world-editor-project-db';
-const PROJECT_DB_VERSION = 1;
+const PROJECT_DB_VERSION = 2;
 const STORE_PROJECTS = 'projects';
 const STORE_CHECKPOINTS = 'checkpoints';
 const STORE_SESSION = 'sessionMeta';
+const STORE_PROJECT_CELLS = 'projectCells';
 export const MAX_CHECKPOINTS = 10;
 const CLEAN_EXIT_LS_KEY = 'tbeat_world_clean_exit';
 
@@ -580,10 +610,215 @@ function openProjectDB() {
       if (!db.objectStoreNames.contains(STORE_SESSION)) {
         db.createObjectStore(STORE_SESSION, { keyPath: 'id' });
       }
+      if (!db.objectStoreNames.contains(STORE_PROJECT_CELLS)) {
+        db.createObjectStore(STORE_PROJECT_CELLS, { keyPath: 'recordId' });
+      }
     };
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error || new Error('Không mở được Project DB.'));
   });
+}
+
+function splitWorldCells(worldData) {
+  if (worldData?.schemaVersion !== 2 || !Array.isArray(worldData.objects)) return null;
+  const cells = new Map();
+  const getCell = (cellKey) => {
+    if (!cells.has(cellKey)) cells.set(cellKey, { objects: [], terrainTiles: [], instanceGroups: [] });
+    return cells.get(cellKey);
+  };
+  for (const object of worldData.objects) {
+    if (typeof object.cellKey !== 'string') continue;
+    getCell(object.cellKey).objects.push(object);
+  }
+  const worldCellSize = worldData.worldSettings?.cellSize || 256;
+  for (const set of worldData.terrainTileSets || []) {
+    const tileKeys = getTerrainTileKeys(set.worldBounds || set.legacySource?.bounds, set.tileSize, set.origin);
+    for (const tileKey of tileKeys) {
+      const tileBounds = getTerrainTileBounds(set, tileKey);
+      if (!tileBounds) continue;
+      const cellKeys = getTerrainTileKeys(tileBounds, worldCellSize, [0, 0]);
+      for (const cellKey of cellKeys) {
+        const [cx, cz] = cellKey.split(',').map(Number);
+        const cellBounds = { minX: cx * worldCellSize, maxX: (cx + 1) * worldCellSize, minZ: cz * worldCellSize, maxZ: (cz + 1) * worldCellSize };
+        const heightOverrides = Object.entries(set.heightOverrides || {}).filter(([gridKey]) => {
+          const [x, z] = gridKey.split(',').map(Number);
+          return x >= Math.max(tileBounds.minX, cellBounds.minX) && x <= Math.min(tileBounds.maxX, cellBounds.maxX) &&
+            z >= Math.max(tileBounds.minZ, cellBounds.minZ) && z <= Math.min(tileBounds.maxZ, cellBounds.maxZ);
+        }).sort(([a], [b]) => a.localeCompare(b));
+        if (heightOverrides.length > 0) getCell(cellKey).terrainTiles.push({ terrainSetId: set.terrainSetId, tileKey, heightOverrides: Object.fromEntries(heightOverrides) });
+      }
+    }
+  }
+  for (const group of worldData.instanceGroups || []) getCell(group.cellKey).instanceGroups.push(group);
+  for (const cell of cells.values()) {
+    cell.objects.sort((a, b) => a.objectId.localeCompare(b.objectId));
+    cell.terrainTiles.sort((a, b) => `${a.terrainSetId}|${a.tileKey}`.localeCompare(`${b.terrainSetId}|${b.tileKey}`));
+    cell.instanceGroups.sort((a, b) => a.groupId.localeCompare(b.groupId));
+  }
+  return cells;
+}
+
+function makePartitionedRecord(worldData, previousRecord, partitionId) {
+  const cells = splitWorldCells(worldData);
+  if (!cells) return null;
+  const previousIndex = previousRecord?.worldData?.cellIndex || {};
+  const cellIndex = {};
+  const terrainTileIndex = {};
+  const changedCells = [];
+  let reusedCellCount = 0;
+  for (const cellKey of [...cells.keys()].sort()) {
+    const payload = cells.get(cellKey);
+    const objects = payload.objects;
+    const text = JSON.stringify(payload);
+    const checksum = fnv1aHex(text);
+    const previous = previousIndex[cellKey];
+    let storageId = previous?.storageId;
+    if (previous?.payloadVersion === 3 && previous?.checksum === checksum && typeof storageId === 'string') {
+      reusedCellCount += 1;
+    } else {
+      storageId = `${partitionId}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+      changedCells.push({ storageId, cellKey, ...payload, checksum, bytes: text.length });
+    }
+    cellIndex[cellKey] = {
+      ...(worldData.cellIndex?.[cellKey] || {}),
+      objects: objects.map((object) => object.objectId),
+      groups: objects.filter((object) => object.type === 'group' || object.type === 'building').map((object) => object.objectId),
+      terrainTiles: payload.terrainTiles.map(({ terrainSetId, tileKey }) => ({ terrainSetId, tileKey })),
+      instanceGroups: payload.instanceGroups.map((group) => group.groupId),
+      bytes: text.length,
+      checksum,
+      storageId,
+      payloadVersion: 3,
+      version: previous?.checksum === checksum ? (previous.version || 1) : (previous?.version || 0) + 1,
+    };
+    for (const tile of payload.terrainTiles) {
+      const key = `${tile.terrainSetId}|${tile.tileKey}`;
+      (terrainTileIndex[key] ||= []).push(cellKey);
+    }
+  }
+  const terrainTileSets = (worldData.terrainTileSets || []).map((set) => ({ ...set, heightOverrides: {} }));
+  const instanceGroupHeaders = (worldData.instanceGroups || []).map(({ transforms, instanceIds, provenance, ...header }) => ({
+    ...header,
+    transforms: [],
+    instanceIds: [],
+    provenance: [],
+  }));
+  const storedWorldData = {
+    ...worldData,
+    objects: [],
+    cellIndex,
+    terrainTileSets,
+    terrainTileIndex,
+    instanceGroups: instanceGroupHeaders,
+  };
+  return { storedWorldData, changedCells, reusedCellCount, cellCount: cells.size };
+}
+
+async function hydratePartitionedRecord(record) {
+  if (!record?.partitionedCells || !record.worldData) return record;
+  const db = await openProjectDB();
+  const index = record.worldData.cellIndex || {};
+  const objects = [];
+  const tileOverrides = new Map();
+  const instanceGroups = [];
+  try {
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction(STORE_PROJECT_CELLS, 'readonly');
+      const store = tx.objectStore(STORE_PROJECT_CELLS);
+      let remaining = Object.keys(index).length;
+      if (remaining === 0) return resolve();
+      for (const [cellKey, entry] of Object.entries(index)) {
+        const storageId = entry.storageId;
+        const req = store.get(`${storageId}|${cellKey}`);
+        req.onsuccess = () => {
+          const cell = req.result;
+          const legacyChecksumValid = cell && !entry.payloadVersion && fnv1aHex(JSON.stringify(cell.objects)) === entry.checksum;
+          const versionTwoValid = cell && entry.payloadVersion === 2 &&
+            fnv1aHex(JSON.stringify({ objects: cell.objects || [], terrainTiles: cell.terrainTiles || [] })) === entry.checksum;
+          const versionThreeValid = cell && entry.payloadVersion === 3 &&
+            fnv1aHex(JSON.stringify({ objects: cell.objects || [], terrainTiles: cell.terrainTiles || [], instanceGroups: cell.instanceGroups || [] })) === entry.checksum;
+          if (!cell || cell.checksum !== entry.checksum || !(legacyChecksumValid || versionTwoValid || versionThreeValid)) {
+            reject(new Error(`Cell ${cellKey} thiếu hoặc sai checksum trong IndexedDB.`));
+            try { tx.abort(); } catch {}
+            return;
+          }
+          objects.push(...cell.objects);
+          instanceGroups.push(...(cell.instanceGroups || []));
+          for (const tile of cell.terrainTiles || []) {
+            const key = `${tile.terrainSetId}|${tile.tileKey}`;
+            const target = tileOverrides.get(key) || {};
+            Object.assign(target, tile.heightOverrides || {});
+            tileOverrides.set(key, target);
+          }
+          remaining -= 1;
+          if (remaining === 0) resolve();
+        };
+        req.onerror = () => reject(req.error || new Error(`Không đọc được Cell ${cellKey}.`));
+      }
+    });
+  } finally {
+    db.close();
+  }
+  const terrainTileSets = (record.worldData.terrainTileSets || []).map((set) => {
+    const heightOverrides = { ...(set.heightOverrides || {}) };
+    for (const [key, values] of tileOverrides) {
+      if (key.startsWith(`${set.terrainSetId}|`)) Object.assign(heightOverrides, values);
+    }
+    return { ...set, heightOverrides };
+  });
+  const groupsById = new Map(instanceGroups.map((group) => [group.groupId, group]));
+  const hydratedGroups = (record.worldData.instanceGroups || []).map((header) => groupsById.get(header.groupId) || header);
+  return { ...record, worldData: { ...record.worldData, objects, terrainTileSets, instanceGroups: hydratedGroups } };
+}
+
+function writePartitionCells(store, changedCells) {
+  for (const cell of changedCells) {
+    store.put({
+      recordId: `${cell.storageId}|${cell.cellKey}`,
+      storageId: cell.storageId,
+      cellKey: cell.cellKey,
+      objects: cell.objects,
+      terrainTiles: cell.terrainTiles || [],
+      instanceGroups: cell.instanceGroups || [],
+      checksum: cell.checksum,
+      bytes: cell.bytes,
+      version: 1,
+      writtenAt: Date.now(),
+    });
+  }
+}
+
+async function pruneUnreferencedProjectCells() {
+  if (typeof indexedDB === 'undefined') return 0;
+  const db = await openProjectDB();
+  const [projects, checkpoints, cells] = await new Promise((resolve, reject) => {
+    const tx = db.transaction([STORE_PROJECTS, STORE_CHECKPOINTS, STORE_PROJECT_CELLS], 'readonly');
+    const reqProjects = tx.objectStore(STORE_PROJECTS).getAll();
+    const reqCheckpoints = tx.objectStore(STORE_CHECKPOINTS).getAll();
+    const reqCells = tx.objectStore(STORE_PROJECT_CELLS).getAll();
+    tx.oncomplete = () => resolve([reqProjects.result || [], reqCheckpoints.result || [], reqCells.result || []]);
+    tx.onerror = () => reject(tx.error || new Error('Không thể kiểm tra Cell orphan trong IndexedDB.'));
+  });
+  db.close();
+  const referenced = new Set();
+  for (const record of [...projects, ...checkpoints]) {
+    if (!record.partitionedCells) continue;
+    for (const entry of Object.values(record.worldData?.cellIndex || {})) {
+      if (typeof entry.storageId === 'string') referenced.add(entry.storageId);
+    }
+  }
+  const orphanIds = cells.filter((cell) => !referenced.has(cell.storageId)).map((cell) => cell.recordId);
+  if (orphanIds.length === 0) return 0;
+  const cleanupDb = await openProjectDB();
+  await new Promise((resolve, reject) => {
+    const tx = cleanupDb.transaction(STORE_PROJECT_CELLS, 'readwrite');
+    const store = tx.objectStore(STORE_PROJECT_CELLS);
+    for (const id of orphanIds) store.delete(id);
+    tx.oncomplete = resolve;
+    tx.onerror = () => reject(tx.error || new Error('Không thể dọn Cell orphan.'));
+  });
+  cleanupDb.close();
+  return orphanIds.length;
 }
 
 export async function readProjectSlot(slotId) {
@@ -592,9 +827,13 @@ export async function readProjectSlot(slotId) {
   return new Promise((resolve, reject) => {
     const tx = db.transaction(STORE_PROJECTS, 'readonly');
     const req = tx.objectStore(STORE_PROJECTS).get(slotId);
-    req.onsuccess = () => {
+    req.onsuccess = async () => {
       db.close();
-      resolve(req.result || null);
+      try {
+        resolve(await hydratePartitionedRecord(req.result || null));
+      } catch (error) {
+        reject(error);
+      }
     };
     req.onerror = () => {
       db.close();
@@ -620,6 +859,166 @@ export async function writeProjectSlot(slotId, record) {
   });
 }
 
+async function checksumBackupText(text) {
+  if (
+    typeof globalThis.crypto !== 'undefined' &&
+    globalThis.crypto.subtle &&
+    typeof TextEncoder !== 'undefined'
+  ) {
+    const digest = await globalThis.crypto.subtle.digest(
+      'SHA-256',
+      new TextEncoder().encode(text)
+    );
+    return Array.from(new Uint8Array(digest))
+      .map((byte) => byte.toString(16).padStart(2, '0'))
+      .join('');
+  }
+  return fnv1aHex(text);
+}
+
+let _migrationBackupSeq = 0;
+
+/**
+ * Store an untouched JSON snapshot under its own IndexedDB slot before any
+ * migration. The caller must pass an explicit confirmation from the user.
+ */
+export async function createMigrationBackup(
+  worldData,
+  { confirmed = false, sourceName = 'world.json' } = {}
+) {
+  if (confirmed !== true) {
+    return {
+      ok: false,
+      requiresConfirmation: true,
+      errors: ['Cần người dùng xác nhận sao lưu trước khi chuẩn bị di trú.'],
+    };
+  }
+  if (!worldData || typeof worldData !== 'object' || Array.isArray(worldData)) {
+    return { ok: false, errors: ['Dữ liệu backup phải là JSON object.'] };
+  }
+
+  let json;
+  let snapshot;
+  try {
+    snapshot = JSON.parse(JSON.stringify(worldData));
+    if (!snapshot.manifest) {
+      try {
+        snapshot = { ...snapshot, manifest: await buildManifest(snapshot) };
+      } catch {
+        // Keep malformed legacy input recoverable even when a project
+        // manifest cannot be derived from it.
+      }
+    }
+    json = JSON.stringify(snapshot, null, 2);
+    if (typeof json !== 'string') throw new Error('Không thể tuần tự hóa world.');
+    snapshot = JSON.parse(json);
+  } catch (error) {
+    return { ok: false, errors: [`Không thể tạo backup JSON: ${error.message}`] };
+  }
+  if (typeof indexedDB === 'undefined') {
+    return {
+      ok: false,
+      errors: ['IndexedDB không khả dụng; không thể xác nhận backup an toàn.'],
+    };
+  }
+
+  const createdAt = Date.now();
+  const checksum = await checksumBackupText(json);
+  const safeSourceName = typeof sourceName === 'string' && sourceName.trim()
+    ? sourceName.trim()
+    : 'world.json';
+  let backupId = null;
+  let attempts = 0;
+  do {
+    _migrationBackupSeq += 1;
+    const randomPart = Math.random().toString(36).slice(2, 9);
+    const candidate = `migration-backup-${createdAt}-${_migrationBackupSeq}-${randomPart}`;
+    attempts += 1;
+    if (!(await readProjectSlot(candidate))) backupId = candidate;
+  } while (!backupId && attempts < 10);
+  if (!backupId) {
+    return { ok: false, errors: ['Không thể tạo khóa backup mới mà không ghi đè bản cũ.'] };
+  }
+
+  try {
+    const written = await writeProjectSlot(backupId, {
+      recordType: 'zone-migration-backup',
+      sourceName: safeSourceName,
+      schemaVersion: snapshot.schemaVersion ?? 1,
+      worldData: snapshot,
+      checksum,
+      createdAt,
+    });
+    if (!written) throw new Error('IndexedDB không ghi được backup.');
+
+    const persisted = await readProjectSlot(backupId);
+    const persistedJson = persisted ? JSON.stringify(persisted.worldData, null, 2) : '';
+    if (
+      !persisted ||
+      persisted.recordType !== 'zone-migration-backup' ||
+      (await checksumBackupText(persistedJson)) !== checksum
+    ) {
+      throw new Error('Không xác minh được backup sau khi ghi IndexedDB.');
+    }
+
+    return {
+      ok: true,
+      backupId,
+      sourceName: safeSourceName,
+      createdAt,
+      checksum,
+      json,
+      filename: `world-zone-backup-${createdAt}.json`,
+    };
+  } catch (error) {
+    return { ok: false, errors: [`Tạo backup thất bại: ${error.message}`] };
+  }
+}
+
+export async function readMigrationBackup(backupId) {
+  const record = await readProjectSlot(backupId);
+  if (!record || record.recordType !== 'zone-migration-backup') return null;
+  const json = JSON.stringify(record.worldData, null, 2);
+  if (typeof json !== 'string') {
+    return { ok: false, backupId, errors: ['Dữ liệu backup trong IndexedDB không hợp lệ.'] };
+  }
+  const checksum = await checksumBackupText(json);
+  if (checksum !== record.checksum) {
+    return {
+      ok: false,
+      backupId,
+      errors: ['Checksum backup trong IndexedDB không khớp; không dùng bản backup này.'],
+    };
+  }
+  return { ok: true, ...record, json };
+}
+
+export async function deleteMigrationBackup(backupId) {
+  const record = await readProjectSlot(backupId);
+  if (!record || record.recordType !== 'zone-migration-backup') return false;
+  return deleteProjectSlot(backupId);
+}
+
+export function downloadMigrationBackup(backup, filename = null) {
+  if (!backup?.ok || typeof backup.json !== 'string') {
+    return { ok: false, errors: ['Không có backup đã xác minh để tải xuống.'] };
+  }
+  if (typeof document === 'undefined' || typeof globalThis.URL?.createObjectURL !== 'function') {
+    return { ok: false, errors: ['Tải backup chỉ khả dụng trong trình duyệt.'] };
+  }
+
+  const blob = new Blob([backup.json], { type: 'application/json' });
+  const url = globalThis.URL.createObjectURL(blob);
+  const anchor = document.createElement('a');
+  anchor.href = url;
+  anchor.download = filename || backup.filename || 'world-zone-backup.json';
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  setTimeout(() => globalThis.URL.revokeObjectURL(url), 1000);
+  return { ok: true, filename: anchor.download };
+}
+
 export async function deleteProjectSlot(slotId) {
   if (typeof indexedDB === 'undefined') return false;
   const db = await openProjectDB();
@@ -628,6 +1027,7 @@ export async function deleteProjectSlot(slotId) {
     tx.objectStore(STORE_PROJECTS).delete(slotId);
     tx.oncomplete = () => {
       db.close();
+      pruneUnreferencedProjectCells().catch(() => {});
       resolve(true);
     };
     tx.onerror = () => {
@@ -654,6 +1054,46 @@ export async function atomicSaveProject(
   }
 
   const now = Date.now();
+  if (worldData.schemaVersion === 2) {
+    const previous = await readProjectSlot('main');
+    const partition = makePartitionedRecord(worldData, previous, `main_${now.toString(36)}`);
+    if (simulateError) throw new Error('Simulated error mid-save before atomic commit');
+    const db = await openProjectDB();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction([STORE_PROJECTS, STORE_PROJECT_CELLS], 'readwrite');
+      const projects = tx.objectStore(STORE_PROJECTS);
+      writePartitionCells(tx.objectStore(STORE_PROJECT_CELLS), partition.changedCells);
+      projects.put({
+        id: 'main',
+        worldData: partition.storedWorldData,
+        manifest,
+        savedAt: now,
+        partitionedCells: true,
+        cellCount: partition.cellCount,
+      });
+      projects.delete('tempSave');
+      tx.oncomplete = () => {
+        db.close();
+        pruneUnreferencedProjectCells().catch(() => {});
+        resolve({
+          ok: true,
+          worldData,
+          manifest,
+          savedAt: now,
+          writtenCellCount: partition.changedCells.length,
+          reusedCellCount: partition.reusedCellCount,
+        });
+      };
+      tx.onerror = () => {
+        db.close();
+        reject(tx.error || new Error('Atomic Cell Save transaction failed'));
+      };
+      tx.onabort = () => {
+        db.close();
+        reject(tx.error || new Error('Atomic Cell Save transaction aborted'));
+      };
+    });
+  }
   await writeProjectSlot('tempSave', {
     worldData,
     manifest,
@@ -695,6 +1135,32 @@ export async function writeAutoSave(worldState) {
   }
   const manifest = await buildManifest(worldData);
   const now = Date.now();
+  if (worldData.schemaVersion === 2) {
+    const previous = await readProjectSlot('autosave');
+    const partition = makePartitionedRecord(worldData, previous, `autosave_${now.toString(36)}`);
+    const db = await openProjectDB();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction([STORE_PROJECTS, STORE_PROJECT_CELLS], 'readwrite');
+      writePartitionCells(tx.objectStore(STORE_PROJECT_CELLS), partition.changedCells);
+      tx.objectStore(STORE_PROJECTS).put({
+        id: 'autosave',
+        worldData: partition.storedWorldData,
+        manifest,
+        updatedAt: now,
+        partitionedCells: true,
+        cellCount: partition.cellCount,
+      });
+      tx.oncomplete = () => {
+        db.close();
+        pruneUnreferencedProjectCells().catch(() => {});
+        resolve({ ok: true, manifest, updatedAt: now, writtenCellCount: partition.changedCells.length, reusedCellCount: partition.reusedCellCount });
+      };
+      tx.onerror = () => {
+        db.close();
+        reject(tx.error || new Error('Auto Save theo Cell thất bại.'));
+      };
+    });
+  }
   await writeProjectSlot('autosave', {
     worldData,
     manifest,
@@ -709,12 +1175,16 @@ export async function listCheckpoints() {
   return new Promise((resolve, reject) => {
     const tx = db.transaction(STORE_CHECKPOINTS, 'readonly');
     const req = tx.objectStore(STORE_CHECKPOINTS).getAll();
-    req.onsuccess = () => {
+    req.onsuccess = async () => {
       db.close();
       const items = (req.result || []).sort(
         (a, b) => (a.orderKey || a.createdAt) - (b.orderKey || b.createdAt)
       );
-      resolve(items);
+      try {
+        resolve(await Promise.all(items.map((item) => hydratePartitionedRecord(item))));
+      } catch (error) {
+        reject(error);
+      }
     };
     req.onerror = () => {
       db.close();
@@ -754,6 +1224,34 @@ export async function saveCheckpoint(worldState, name = null) {
   };
 
   const existing = await listCheckpoints();
+  if (worldData.schemaVersion === 2) {
+    const previous = existing.at(-1) || null;
+    const partition = makePartitionedRecord(worldData, previous, checkpointId);
+    const db = await openProjectDB();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction([STORE_CHECKPOINTS, STORE_PROJECT_CELLS], 'readwrite');
+      const store = tx.objectStore(STORE_CHECKPOINTS);
+      writePartitionCells(tx.objectStore(STORE_PROJECT_CELLS), partition.changedCells);
+      store.put({ ...record, worldData: partition.storedWorldData, partitionedCells: true, cellCount: partition.cellCount });
+      const totalAfterPut = existing.length + 1;
+      if (totalAfterPut > MAX_CHECKPOINTS) {
+        const toDeleteCount = totalAfterPut - MAX_CHECKPOINTS;
+        for (let i = 0; i < toDeleteCount; i += 1) store.delete(existing[i].checkpointId);
+      }
+      tx.oncomplete = () => {
+        db.close();
+        pruneUnreferencedProjectCells().catch(() => {});
+        resolve({
+          ok: true,
+          checkpoint: { ...record, writtenCellCount: partition.changedCells.length, reusedCellCount: partition.reusedCellCount },
+        });
+      };
+      tx.onerror = () => {
+        db.close();
+        reject(tx.error || new Error('Lưu Checkpoint theo Cell thất bại.'));
+      };
+    });
+  }
   const db = await openProjectDB();
   return new Promise((resolve, reject) => {
     const tx = db.transaction(STORE_CHECKPOINTS, 'readwrite');
@@ -787,6 +1285,7 @@ export async function deleteCheckpoint(checkpointId) {
     tx.objectStore(STORE_CHECKPOINTS).delete(checkpointId);
     tx.oncomplete = () => {
       db.close();
+      pruneUnreferencedProjectCells().catch(() => {});
       resolve(true);
     };
     tx.onerror = () => {
@@ -804,6 +1303,7 @@ export async function clearAllCheckpoints() {
     tx.objectStore(STORE_CHECKPOINTS).clear();
     tx.oncomplete = () => {
       db.close();
+      pruneUnreferencedProjectCells().catch(() => {});
       resolve(true);
     };
     tx.onerror = () => {

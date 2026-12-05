@@ -15,7 +15,7 @@ export const BUILD_PLAN_SCHEMA = {
       type: 'object',
       required: ['mode'],
       properties: {
-        mode: { type: 'string', enum: ['new_zone', 'add_to_zone', 'replace_zone'] },
+        mode: { type: 'string', enum: ['new_zone', 'add_to_zone', 'replace_zone', 'add_to_area', 'replace_area'] },
         zoneId: { type: 'string' },
         zoneName: { type: 'string' },
         bounds: {
@@ -218,6 +218,100 @@ export const BUILD_PLAN_SCHEMA = {
       type: 'array',
       items: { type: 'string' },
     },
+  },
+};
+
+export const WORLD_BLUEPRINT_SCHEMA = {
+  type: 'object',
+  required: ['blueprintId', 'name', 'summary', 'worldSeed', 'grid', 'settlements', 'roads', 'rivers', 'regions'],
+  properties: {
+    blueprintId: { type: 'string' },
+    name: { type: 'string' },
+    summary: { type: 'string' },
+    worldSeed: { type: 'integer' },
+    grid: {
+      type: 'object',
+      required: ['cols', 'rows', 'cells'],
+      properties: {
+        cols: { type: 'integer' },
+        rows: { type: 'integer' },
+        cells: { type: 'array', items: { type: 'string', enum: ['ocean', 'plains', 'forest', 'hills', 'mountains', 'desert', 'wetlands', 'snow', 'urban'] } },
+      },
+    },
+    settlements: {
+      type: 'array',
+      items: {
+        type: 'object',
+        required: ['name', 'pos', 'size'],
+        properties: {
+          name: { type: 'string' },
+          pos: { type: 'array', items: { type: 'number' } },
+          size: { type: 'string', enum: ['small', 'medium', 'large'] },
+        },
+      },
+    },
+    roads: {
+      type: 'array',
+      items: {
+        type: 'object',
+        required: ['from', 'to', 'type'],
+        properties: {
+          from: { type: 'string' },
+          to: { type: 'string' },
+          type: { type: 'string', enum: ['dirt', 'stone', 'paved'] },
+        },
+      },
+    },
+    rivers: {
+      type: 'array',
+      items: {
+        type: 'object',
+        required: ['name', 'points', 'width'],
+        properties: {
+          name: { type: 'string' },
+          points: { type: 'array', items: { type: 'array', items: { type: 'number' } } },
+          width: { type: 'number' },
+        },
+      },
+    },
+    regions: {
+      type: 'array',
+      items: {
+        type: 'object',
+        required: ['name', 'biome', 'polygon'],
+        properties: {
+          name: { type: 'string' },
+          biome: { type: 'string', enum: ['ocean', 'plains', 'forest', 'hills', 'mountains', 'desert', 'wetlands', 'snow', 'urban'] },
+          polygon: { type: 'array', items: { type: 'array', items: { type: 'number' } } },
+          priority: { type: 'number' },
+          blend: { type: 'number' },
+        },
+      },
+    },
+  },
+};
+
+export const SIMPLIFIED_WORLD_BLUEPRINT_SCHEMA = {
+  type: 'object',
+  required: ['worldSeed', 'grid'],
+  properties: {
+    blueprintId: { type: 'string' },
+    name: { type: 'string' },
+    summary: { type: 'string' },
+    worldSeed: { type: 'integer' },
+    grid: {
+      type: 'object',
+      required: ['cols', 'rows', 'cells'],
+      properties: {
+        cols: { type: 'integer' },
+        rows: { type: 'integer' },
+        cells: { type: 'array', items: { type: 'string' } },
+      },
+    },
+    settlements: { type: 'array', items: { type: 'object' } },
+    roads: { type: 'array', items: { type: 'object' } },
+    rivers: { type: 'array', items: { type: 'object' } },
+    regions: { type: 'array', items: { type: 'object' } },
   },
 };
 

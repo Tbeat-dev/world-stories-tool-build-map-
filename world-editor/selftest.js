@@ -5,11 +5,17 @@
 
 import {
   AddAssetCommand,
+  AddFoliageInstancesCommand,
   ArrayPlacementCommand,
+  CommandManager,
   ChangeObjectZoneCommand,
   CreateObjectCommand,
   CreateZoneCommand,
+  CreateLayerCommand,
+  CreateRegionCommand,
   DeleteObjectsCommand,
+  DeleteFoliageInstanceCommand,
+  DeleteRegionCommand,
   DeleteZoneCommand,
   DuplicateObjectCommand,
   DuplicateZoneCommand,
@@ -20,6 +26,9 @@ import {
   RestoreCheckpointCommand,
   UngroupObjectCommand,
   UpdateObjectCommand,
+  UpdateLayerCommand,
+  PromoteFoliageInstanceCommand,
+  DemoteObjectToFoliageCommand,
   getWorldPositionForObject,
   CreateMaterialCommand,
   UpdateMaterialCommand,
@@ -41,8 +50,11 @@ import {
   UpdatePrefabCommand,
   DeletePrefabCommand,
   CreateTerrainCommand,
+  CreateTerrainTileSetCommand,
+  ConvertLegacyTerrainToTilesCommand,
   DeleteTerrainCommand,
   TerrainBrushCommand,
+  TerrainTileBrushCommand,
   SnapToTerrainCommand,
   UpdateAssetCatalogCommand,
   ApplyBuildPlanCommand,
@@ -60,6 +72,7 @@ import {
   validateBuildPlan,
 } from './ai/buildPlan.js';
 import { expandBuildPlan } from './ai/scatter.js';
+import { validateWorldBlueprint } from './ai/worldBlueprint.js';
 import {
   DEFAULT_SMART_GENERATE_CONFIG,
   GENERATOR_REGISTRY,
@@ -76,7 +89,17 @@ import {
   zoneHasGroundOrTerrain,
 } from './ai/generators/heightQuery.js';
 import { checksumFloatArray } from './ai/generators/noise.js';
+import zoneWorldV1Fixture from './fixtures/zone-world-v1.json';
 import { isProceduralObject } from './state.js';
+import { dryRunZoneWorldMigration, getCellKey, migrateZoneWorldToV2 } from './migration.js';
+import { WorldState } from './state.js';
+import {
+  buildTerrainTileMeshData,
+  createTerrainTileSet,
+  generateTerrainTileHeights,
+  sampleTerrainTileSetHeight,
+} from './terrainTiles.js';
+import { exportWorldCellsZip, importWorldCellsZip } from './zipArchive.js';
 import {
   AIWorldBuilderClient,
   DEFAULT_PLAN_MODEL,
@@ -93,7 +116,9 @@ import {
   atomicSaveProject,
   buildManifest,
   clearAllCheckpoints,
+  createMigrationBackup,
   deleteAssetBundleFromIDB,
+  deleteMigrationBackup,
   deleteProjectSlot,
   deleteSharedResourceFromIDB,
   getAllSharedResourceKeysFromIDB,
@@ -101,11 +126,13 @@ import {
   listCheckpoints,
   parseAndValidateWorldJSON,
   parseAndValidateWorldJSONAsync,
+  readMigrationBackup,
   readProjectSlot,
   saveCheckpoint,
   serializeWorldForSave,
   serializeWorldForSaveAsync,
   setCleanExitFlag,
+  writeAutoSave,
 } from './storage.js';
 import { validateWorld } from './validation.js';
 import { STRINGS } from './strings.js';
@@ -115,6 +142,10 @@ function assert(condition, message) {
   if (!condition) {
     throw new Error(message || 'Assertion failed');
   }
+}
+
+function waitMs(milliseconds) {
+  return new Promise((resolve) => setTimeout(resolve, milliseconds));
 }
 
 function clickModalButton(labelText) {
@@ -259,12 +290,21 @@ export async function runPhase1SelfTests({
     ui.filterType = 'all';
     ui.filterZone = 'all';
     ui.filterAsset = 'all';
+    ui.filterLayer = 'all';
     ui.aiPreview?.clear();
     ui.setRightPanelTab?.('inspector');
     worldState.replaceWorldData(null, { resetToDefaultAssets: true });
     commandManager.clearHistory({ markClean: true });
     ui.closeModal();
 
+    globalThis.__WORLD_EDITOR_SELF_TEST_PROGRESS__ = {
+      id: String(id),
+      name,
+      stage: 'running',
+      completed: results.length,
+      total: null,
+      at: Date.now(),
+    };
     try {
       const detail = await fn();
       results.push({ id, name, pass: true, detail: detail || '' });
@@ -1352,6 +1392,552 @@ export async function runPhase1SelfTests({
         return 'Migrated v1 -> v2 (Zone_001)';
       }
     );
+
+    // OW-5 Phase 0: dry-run is read-only and backups require explicit confirmation.
+    await runCase(
+      'OW-5-P0',
+      'Migration safety: dry-run không đổi world; backup yêu cầu xác nhận và round-trip IndexedDB',
+      async () => {
+        const snapshot = worldState.serializeWorld();
+        const before = JSON.stringify(snapshot);
+        const dryRun = dryRunZoneWorldMigration(snapshot);
+        assert(dryRun.ok && dryRun.readOnly && !dryRun.converted, 'Dry-run không ở chế độ chỉ đọc');
+        assert(JSON.stringify(snapshot) === before, 'Dry-run đã sửa dữ liệu nguồn');
+
+        const refused = await createMigrationBackup(snapshot, { sourceName: 'selftest-world.json' });
+        assert(!refused.ok && refused.requiresConfirmation, 'Backup không yêu cầu xác nhận');
+
+        let backupId = null;
+        try {
+          const backup = await createMigrationBackup(snapshot, {
+            confirmed: true,
+            sourceName: 'selftest-world.json',
+          });
+          assert(backup.ok, `Không tạo được backup: ${backup.errors?.join(', ')}`);
+          backupId = backup.backupId;
+          const restored = await readMigrationBackup(backupId);
+          assert(restored?.ok, `Không xác minh được backup: ${restored?.errors?.join(', ')}`);
+          assert(restored.checksum === backup.checksum, 'Checksum backup thay đổi sau round-trip');
+          const backupPayload = JSON.parse(backup.json);
+          const { manifest: backupManifest, ...backupWorld } = backupPayload;
+          assert(JSON.stringify(backupWorld) === before, 'JSON backup khác snapshot gốc');
+          assert(backupManifest?.checksum, 'JSON backup thiếu manifest checksum');
+          assert(JSON.stringify(worldState.serializeWorld()) === before, 'Backup đã thay đổi WorldState');
+          return `Backup ${backupId} lưu/xác minh được; dry-run giữ nguyên nguồn`;
+        } finally {
+          if (backupId) await deleteMigrationBackup(backupId);
+        }
+      }
+    );
+
+    await runCase('OW-1-P1', 'Open World Cell: negative coordinates and boundary movement refresh cellKey', () => {
+      commandManager.execute(new CreateObjectCommand({ assetId: 'asset_tree_001' }));
+      const migrated = migrateZoneWorldToV2(worldState.serializeWorld());
+      assert(migrated.ok, migrated.errors?.join('; '));
+      worldState.replaceWorldData(migrated.data);
+      commandManager.clearHistory({ markClean: true });
+      const object = worldState.getObjects()[0];
+      assert(getCellKey(-0.01, -256, 256) === '-1,-1', 'Negative Cell did not use floor()');
+      commandManager.execute(new UpdateObjectCommand({
+        objectId: object.objectId,
+        patch: { transform: { position: [256, 0, -1] } },
+      }));
+      const moved = worldState.serializeWorld().objects.find((item) => item.objectId === object.objectId);
+      assert(moved.cellKey === '1,-1', `cellKey did not update across boundary: ${moved.cellKey}`);
+      assert(validateWorld(worldState.serializeWorld()).valid, 'World v2 invalid after Cell movement');
+      return `${object.objectId}: ${moved.cellKey}`;
+    });
+
+    await runCase('OW-11-P1', 'Region overlap priority, Layer visibility/lock, and safe Region deletion', () => {
+      commandManager.execute(new CreateObjectCommand({ assetId: 'asset_tree_001' }));
+      const migrated = migrateZoneWorldToV2(worldState.serializeWorld());
+      assert(migrated.ok, migrated.errors?.join('; '));
+      worldState.replaceWorldData(migrated.data);
+      commandManager.clearHistory({ markClean: true });
+      const regionA = commandManager.execute(new CreateRegionCommand({
+        name: 'Self Test Region A',
+        priority: 1,
+        shape: { type: 'polygon', points: [[-10, -10], [10, -10], [10, 10], [-10, 10]] },
+      }));
+      const regionB = commandManager.execute(new CreateRegionCommand({
+        name: 'Self Test Region B',
+        priority: 5,
+        shape: { type: 'circle', center: [0, 0], radius: 8 },
+      }));
+      const overlapOrder = worldState.getRegionIdsAt([0, 0, 0]);
+      assert(overlapOrder.includes(regionB.regionId) && overlapOrder.includes(regionA.regionId) &&
+        overlapOrder.indexOf(regionB.regionId) < overlapOrder.indexOf(regionA.regionId), 'Region overlap priority is incorrect');
+      const object = worldState.getObjects()[0];
+      const layer = commandManager.execute(new CreateLayerCommand({ name: 'Self Test Layer' }));
+      commandManager.execute(new UpdateObjectCommand({ objectId: object.objectId, patch: { layerId: layer.layerId } }));
+      commandManager.execute(new UpdateLayerCommand({ layerId: layer.layerId, patch: { visible: false, locked: true } }));
+      assert(!worldState.isLayerVisible(layer.layerId) && worldState.isLayerLocked(layer.layerId), 'Layer visibility/lock state was not saved');
+      let blocked = false;
+      try {
+        commandManager.execute(new UpdateObjectCommand({ objectId: object.objectId, patch: { name: 'Locked edit' } }));
+      } catch { blocked = true; }
+      assert(blocked, 'Locked Layer allowed object editing');
+      commandManager.execute(new DeleteRegionCommand({ regionId: regionA.regionId }));
+      assert(worldState.hasObject(object.objectId), 'Deleting a Region removed an Object');
+      assert(validateWorld(worldState.serializeWorld()).valid, 'World v2 invalid after Region deletion');
+      return `${regionB.regionId} resolves first; object ${object.objectId} remains`;
+    });
+
+    await runCase('OW-10-P1', 'AI Target Area clips placement and Replace preserves user objects', () => {
+      commandManager.execute(new CreateObjectCommand({ assetId: 'asset_tree_001' }));
+      const migrated = migrateZoneWorldToV2(worldState.serializeWorld());
+      assert(migrated.ok, migrated.errors?.join('; '));
+      worldState.replaceWorldData(migrated.data);
+      commandManager.clearHistory({ markClean: true });
+      const area = { type: 'selection', shape: { type: 'rectangle', min: [-50, -50], max: [50, 50] } };
+      const bounds = { min: [-100, -100, -100], max: [100, 100, 100] };
+      const userObject = worldState.getObjects()[0];
+      worldState._patchObject(userObject.objectId, { transform: { position: [0, 0, 0] } });
+      worldState._insertObject({
+        objectId: 'ai_area_seed', type: 'object', name: 'AI Area Seed', assetId: 'asset_tree_001',
+        zoneId: 'zone_0001', parentId: null,
+        transform: { position: [10, 0, 10], rotation: [0, 0, 0], scale: [1, 1, 1] },
+        visible: true, metadata: { generatedBy: { source: 'ai_builder', edited: false } },
+      });
+      const expanded = expandBuildPlan({
+        seed: 98,
+        target: { mode: 'replace_area' },
+        ops: [
+          { op: 'place', assetId: 'asset_tree_001', name: 'Inside', position: [20, 0, 20], snapTo: 'none' },
+          { op: 'place', assetId: 'asset_tree_001', name: 'Outside', position: [80, 0, 80], snapTo: 'none' },
+        ],
+      }, { worldState, targetMode: 'replace_area', targetArea: area, targetBounds: bounds });
+      assert(expanded.ok, expanded.errors?.join('; '));
+      assert(expanded.objects.every((item) => Math.abs(item.position[0]) <= 50 && Math.abs(item.position[2]) <= 50), 'AI preview escaped its target shape');
+      new ApplyBuildPlanCommand({ expandedPlan: expanded, mode: 'replace_area' }).execute(worldState);
+      assert(worldState.hasObject(userObject.objectId), 'Replace Area deleted a user object');
+      assert(!worldState.hasObject('ai_area_seed'), 'Replace Area did not remove AI content inside the area');
+      assert(worldState.getObjects().some((object) => object.name === 'Inside'), 'Target Area did not create the inside object');
+      assert(!worldState.getObjects().some((object) => object.name === 'Outside'), 'Target Area created an outside object');
+      assert(validateWorld(worldState.serializeWorld()).valid, 'World v2 invalid after AI Target Area Apply');
+      return 'AI Apply stayed within the selected shape and preserved user content';
+    });
+
+    await runCase('OW-12-P1', 'Outliner virtualization and indexed search handle 100,000 objects', () => {
+      commandManager.execute(new CreateObjectCommand({ assetId: 'asset_tree_001' }));
+      const source = worldState.serializeWorld();
+      const base = source.objects[0];
+      source.objects = Array.from({ length: 100000 }, (_, index) => ({
+        ...structuredClone(base),
+        objectId: `virtual_${String(index).padStart(6, '0')}`,
+        name: `Needle-${String(index).padStart(6, '0')}`,
+        parentId: null,
+        transform: { position: [(index % 400) * 4, 0, Math.floor(index / 400) * 4], rotation: [0, 0, 0], scale: [1, 1, 1] },
+      }));
+      const migrated = migrateZoneWorldToV2(source);
+      assert(migrated.ok, migrated.errors?.join('; '));
+      const largeState = new WorldState();
+      largeState.replaceWorldData(migrated.data);
+      const previousState = ui.worldState;
+      try {
+        ui.worldState = largeState;
+        ui.searchQuery = '';
+        ui.filterType = 'all';
+        ui.filterZone = 'all';
+        ui.filterAsset = 'all';
+        ui.filterLayer = 'all';
+        ui.outliner.render();
+        const rowCount = document.querySelectorAll('#hierarchy-list .tree-item').length;
+        assert(rowCount <= 200, `Outliner rendered ${rowCount} DOM rows for 100,000 objects`);
+        const start = performance.now();
+        const found = largeState.searchObjects('Needle-099999');
+        const elapsed = performance.now() - start;
+        assert(found.length === 1 && found[0].objectId === 'virtual_099999', 'Indexed search missed the target object');
+        assert(elapsed < 100, `Indexed search took ${elapsed.toFixed(1)} ms`);
+        return `100,000 objects; ${rowCount} rows; search ${elapsed.toFixed(1)} ms`;
+      } finally {
+        ui.worldState = previousState;
+      }
+    });
+
+    await runCase('OW-4-P2', 'Open World persistence writes changed Cells atomically and hydrates checksums', async () => {
+      const seedState = new WorldState();
+      const baseObject = (objectId, name, x) => ({
+        objectId,
+        type: 'object',
+        name,
+        assetId: 'asset_tree_001',
+        zoneId: 'zone_0001',
+        parentId: null,
+        transform: { position: [x, 0, 0], rotation: [0, 0, 0], scale: [1, 1, 1] },
+        visible: true,
+        metadata: {},
+      });
+      seedState._insertObject(baseObject('cell_save_a', 'Cell A', 12));
+      seedState._insertObject(baseObject('cell_save_b', 'Cell B', 300));
+      const migration = migrateZoneWorldToV2(seedState.serializeWorld());
+      assert(migration.ok, migration.errors?.join('; '));
+      const partitionedState = new WorldState();
+      partitionedState.replaceWorldData(migration.data);
+
+      await deleteProjectSlot('main');
+      await deleteProjectSlot('autosave');
+      await clearAllCheckpoints();
+      try {
+        const first = await atomicSaveProject(partitionedState);
+        assert(first.ok && first.writtenCellCount === 2, `Lần Save đầu ghi ${first.writtenCellCount} Cell thay vì 2`);
+        const second = await readProjectSlot('main');
+        assert(second?.worldData?.objects?.length === 2, 'Không hydrate được Object từ Cell store');
+        assert(second.worldData.objects.some((object) => object.objectId === 'cell_save_a'), 'Thiếu Object Cell A');
+
+        partitionedState._patchObject('cell_save_a', { name: 'Cell A Updated' });
+        const incremental = await atomicSaveProject(partitionedState);
+        assert(incremental.ok && incremental.writtenCellCount === 1 && incremental.reusedCellCount === 1,
+          `Incremental Save ghi ${incremental.writtenCellCount}, reuse ${incremental.reusedCellCount}`);
+        const restored = await readProjectSlot('main');
+        assert(restored.worldData.objects.find((object) => object.objectId === 'cell_save_a').name === 'Cell A Updated',
+          'Cell mới không được commit');
+        assert(restored.worldData.objects.find((object) => object.objectId === 'cell_save_b').name === 'Cell B',
+          'Cell không đổi bị thay đổi');
+
+        const autosave = await writeAutoSave(partitionedState);
+        assert(autosave.ok && autosave.writtenCellCount === 2, 'Auto Save lần đầu không ghi Cell');
+        const autosaveAgain = await writeAutoSave(partitionedState);
+        assert(autosaveAgain.ok && autosaveAgain.writtenCellCount === 0 && autosaveAgain.reusedCellCount === 2,
+          'Auto Save không bỏ qua Cell không đổi');
+
+        const checkpointA = await saveCheckpoint(partitionedState, 'Cell checkpoint A');
+        assert(checkpointA.ok && checkpointA.checkpoint.writtenCellCount === 2, 'Checkpoint đầu không ghi đủ Cell');
+        partitionedState._patchObject('cell_save_b', { name: 'Cell B Updated' });
+        const checkpointB = await saveCheckpoint(partitionedState, 'Cell checkpoint B');
+        assert(checkpointB.ok && checkpointB.checkpoint.writtenCellCount === 1 && checkpointB.checkpoint.reusedCellCount === 1,
+          'Checkpoint không chỉ ghi Cell đã đổi');
+        const checkpoints = await listCheckpoints();
+        assert(checkpoints.length === 2 && checkpoints.at(-1).worldData.objects.length === 2,
+          'Checkpoint Cell không hydrate đúng');
+        return 'Atomic Save wrote 2 then 1 Cell; Auto Save skipped 2 unchanged Cells; checkpoints restored both Cells';
+      } finally {
+        await deleteProjectSlot('main');
+        await deleteProjectSlot('autosave');
+        await clearAllCheckpoints();
+      }
+    });
+
+    await runCase('OW-2-P2', 'Viewport streams Cells with hysteresis and keeps unloaded data in WorldState', async () => {
+      const created = commandManager.execute(new CreateObjectCommand({ assetId: 'asset_tree_001' }));
+      const migration = migrateZoneWorldToV2(worldState.serializeWorld());
+      assert(migration.ok, migration.errors?.join('; '));
+      worldState.replaceWorldData(migration.data);
+      commandManager.clearHistory({ markClean: true });
+      const previousPosition = viewport.getCameraWorldPosition().toArray();
+      const previousTarget = viewport.getOrbitTargetWorldPosition().toArray();
+      const object = worldState.getObject(created.objectId);
+      try {
+        viewport.setCameraWorldPosition([25, 100, 35]);
+        viewport.setOrbitTargetWorldPosition([0, 0, 0]);
+        viewport.orbitControls.update();
+        await waitMs(250);
+        assert(viewport.getLoadedCellKeys().length > 0, 'Không có Cell nào được nạp quanh camera');
+        assert(viewport.object3DMap.has(object.objectId), 'Object trong Cell gần camera chưa vào scene');
+        assert(viewport.getStreamStats().elapsedMs <= 4.1, `Scheduler vượt ngân sách: ${viewport.getStreamStats().elapsedMs.toFixed(2)} ms`);
+
+        viewport.setCameraWorldPosition([4096, 100, 35]);
+        viewport.setOrbitTargetWorldPosition([4096, 0, 0]);
+        viewport.orbitControls.update();
+        await waitMs(450);
+        assert(!viewport.object3DMap.has(object.objectId), 'Cell xa camera vẫn còn render');
+        assert(worldState.hasObject(object.objectId), 'Giải phóng Cell đã xóa dữ liệu khỏi WorldState');
+        return `Cell ${object.cellKey} released; ${viewport.getLoadedCellKeys().length}/${worldState.getWorldCellKeys().length} Cells loaded`;
+      } finally {
+        viewport.setCameraWorldPosition(previousPosition);
+        viewport.setOrbitTargetWorldPosition(previousTarget);
+        viewport.orbitControls.update();
+        viewport._updateFloatingOrigin();
+        viewport.syncFromWorldState();
+      }
+    });
+
+    await runCase('OW-7-P2', 'Floating origin preserves world-space picking at 12 km', async () => {
+      commandManager.execute(new CreateObjectCommand({ assetId: 'asset_tree_001' }));
+      const migration = migrateZoneWorldToV2(worldState.serializeWorld());
+      assert(migration.ok, migration.errors?.join('; '));
+      worldState.replaceWorldData(migration.data);
+      const previousPosition = viewport.getCameraWorldPosition().toArray();
+      const previousTarget = viewport.getOrbitTargetWorldPosition().toArray();
+      try {
+        viewport.setCameraWorldPosition([12_020, 100, 40]);
+        viewport.setOrbitTargetWorldPosition([12_000, 0, 0]);
+        viewport.orbitControls.update();
+        await waitMs(120);
+        assert(Math.abs(viewport.renderOrigin[0]) > 2_000, `Render origin không dời: ${viewport.renderOrigin}`);
+        assert(Math.abs(viewport.getCameraWorldPosition().x - 12_020) < 1e-9, 'Camera World position bị đổi khi rebase');
+        assert(Math.abs(viewport.camera.position.x + viewport.renderOrigin[0] - 12_020) < 1e-9, 'Camera render position không bù Render Origin');
+        const worldPoint = [12_345.678, 11, -11_876.543];
+        const rendered = viewport.toRenderPosition(worldPoint);
+        const roundTrip = viewport.toWorldPosition({ x: rendered[0], y: rendered[1], z: rendered[2] });
+        assert(Math.hypot(roundTrip.x - worldPoint[0], roundTrip.y - worldPoint[1], roundTrip.z - worldPoint[2]) < 0.001,
+          'World→Render→World vượt sai số 1 mm');
+        const rect = viewport.renderer.domElement.getBoundingClientRect();
+        const drop = viewport.getDropWorldPosition(rect.left + rect.width / 2, rect.top + rect.height / 2);
+        assert(Math.abs(drop[0] - 12_000) < 0.01 && Math.abs(drop[2]) < 0.01, `Raycast sai tọa độ World: ${drop}`);
+        assert(viewport.camera.far >= 5000 && viewport.camera.near >= 0.1, 'Camera near/far chưa thích ứng');
+        return `origin=${viewport.renderOrigin.join(',')}; pick=(${drop[0]}, ${drop[2]}); round-trip <1 mm`;
+      } finally {
+        viewport.setCameraWorldPosition(previousPosition);
+        viewport.setOrbitTargetWorldPosition(previousTarget);
+        viewport.orbitControls.update();
+        viewport._updateFloatingOrigin();
+        viewport.syncFromWorldState();
+      }
+    });
+
+    await runCase('OW-13-P2', 'World Map shows Cell status and click moves the camera in world space', () => {
+      const migration = migrateZoneWorldToV2(worldState.serializeWorld());
+      assert(migration.ok, migration.errors?.join('; '));
+      worldState.replaceWorldData(migration.data);
+      const previousPosition = viewport.getCameraWorldPosition().toArray();
+      const previousTarget = viewport.getOrbitTargetWorldPosition().toArray();
+      try {
+        assert(ui.openWorldMapModal(), 'Không mở được World Map');
+        const canvas = document.getElementById('world-map-canvas');
+        assert(canvas && canvas.getContext('2d'), 'World Map canvas không render được');
+        const rect = canvas.getBoundingClientRect();
+        canvas.dispatchEvent(new MouseEvent('click', {
+          bubbles: true,
+          clientX: rect.left + rect.width * 0.75,
+          clientY: rect.top + rect.height * 0.5,
+        }));
+        assert(Math.abs(viewport.getOrbitTargetWorldPosition().x) > 500, 'Click map không di chuyển camera tới tọa độ đã chọn');
+        assert((document.getElementById('world-map-status')?.textContent || '').includes('Cell loaded'), 'World Map thiếu trạng thái Cell/FPS/memory');
+        return `${worldState.getWorldCellKeys().length} Cells; target x=${viewport.orbitControls.target.x.toFixed(0)}`;
+      } finally {
+        ui.closeModal();
+        viewport.setCameraWorldPosition(previousPosition);
+        viewport.setOrbitTargetWorldPosition(previousTarget);
+        viewport.orbitControls.update();
+        viewport._updateFloatingOrigin();
+        viewport.syncFromWorldState();
+      }
+    });
+
+    await runCase('OW-15-P2', 'Undo and Redo restore object transforms across an unloaded Cell', async () => {
+      const created = commandManager.execute(new CreateObjectCommand({ assetId: 'asset_tree_001' }));
+      const migration = migrateZoneWorldToV2(worldState.serializeWorld());
+      assert(migration.ok, migration.errors?.join('; '));
+      worldState.replaceWorldData(migration.data);
+      commandManager.clearHistory({ markClean: true });
+      const previousPosition = viewport.getCameraWorldPosition().toArray();
+      const previousTarget = viewport.getOrbitTargetWorldPosition().toArray();
+      try {
+        commandManager.execute(new UpdateObjectCommand({ objectId: created.objectId, patch: { transform: { position: [300, 0, 0] } } }));
+        // A selected object pins its Cell in the streaming controller. Deselect it
+        // so this test actually exercises unloading before Undo/Redo.
+        worldState.setSelection([]);
+        worldState.setSelectedInstance(null);
+        viewport.setCameraWorldPosition([5000, 100, 0]);
+        viewport.setOrbitTargetWorldPosition([5000, 0, 0]);
+        viewport.orbitControls.update();
+        const objectCellKey = worldState.getObjectAnchorCellKey(created.objectId);
+        const unloadDeadline = performance.now() + 1500;
+        while (viewport.object3DMap.has(created.objectId) && performance.now() < unloadDeadline) {
+          await waitMs(25);
+        }
+        assert(!viewport.getLoadedCellKeys().includes(objectCellKey), `Object Cell ${objectCellKey} should be unloaded before Undo`);
+        assert(!viewport.object3DMap.has(created.objectId), 'Test Cell should be unloaded before Undo');
+        commandManager.undo();
+        assert(JSON.stringify(worldState.getObject(created.objectId).transform.position) === JSON.stringify([0, 0, 0]), 'Undo did not restore prior Cell transform');
+        commandManager.redo();
+        assert(JSON.stringify(worldState.getObject(created.objectId).transform.position) === JSON.stringify([300, 0, 0]), 'Redo did not restore moved Cell transform');
+        assert(validateWorld(worldState.serializeWorld()).valid, 'World invalid after cross-Cell Undo/Redo');
+        return 'Undo restored Cell 0,0; Redo restored Cell 1,0 while the rendered Cell stayed unloaded';
+      } finally {
+        viewport.setCameraWorldPosition(previousPosition);
+        viewport.setOrbitTargetWorldPosition(previousTarget);
+        viewport.orbitControls.update();
+        viewport._updateFloatingOrigin();
+        viewport.syncFromWorldState();
+      }
+    });
+
+    await runCase('OW-17-P2', 'Single-Cell World keeps every Cell loaded for legacy editor behavior', () => {
+      const migration = migrateZoneWorldToV2(worldState.serializeWorld());
+      assert(migration.ok, migration.errors?.join('; '));
+      migration.data.worldSettings.worldSize = [256, 256];
+      worldState.replaceWorldData(migration.data);
+      const loaded = new Set(viewport.getLoadedCellKeys());
+      const all = new Set(worldState.getWorldCellKeys());
+      assert(!worldState.isStreamingEnabled, 'World một Cell vẫn bật streaming');
+      assert(loaded.size === all.size, `Chế độ một Cell nạp ${loaded.size}/${all.size}`);
+      assert([...all].every((cellKey) => loaded.has(cellKey)), 'Chế độ một Cell giải phóng Cell');
+      return `single-cell compatibility loaded ${loaded.size}/${all.size} derived Cells`;
+    });
+
+    await runCase('OW-6-P3', 'World-space Terrain Tiles match boundary heights and normals in either build order', () => {
+      const terrainSet = createTerrainTileSet({ seed: 90210, heightScale: 48 });
+      const leftHeights = generateTerrainTileHeights(terrainSet, '-1,0');
+      const rightHeights = generateTerrainTileHeights(terrainSet, '0,0');
+      const resolution = terrainSet.resolution;
+      for (let z = 0; z < resolution; z += 1) {
+        assert(leftHeights[z * resolution + resolution - 1] === rightHeights[z * resolution], `Height seam at row ${z}`);
+      }
+      const left = buildTerrainTileMeshData(terrainSet, '-1,0', 2);
+      const right = buildTerrainTileMeshData(terrainSet, '0,0', 2);
+      const edge = left.cells + 1;
+      for (let row = 0; row <= left.cells; row += 1) {
+        const a = row * edge + left.cells;
+        const b = row * edge;
+        assert(left.positions[a * 3 + 1] === right.positions[b * 3 + 1], `LOD seam at row ${row}`);
+        for (let axis = 0; axis < 3; axis += 1) {
+          assert(left.normals[a * 3 + axis] === right.normals[b * 3 + axis], `Normal seam at row ${row}, axis ${axis}`);
+        }
+      }
+      const coarse = buildTerrainTileMeshData(terrainSet, '-1,0', 4);
+      assert(left.cells === 128 && coarse.cells === 64, 'Terrain LOD sampling factors are wrong');
+      assert(left.positions.length / 3 > left.topVertexCount, 'Terrain tile has no skirt vertices');
+      return `257 grid; shared edge and normals exact; LOD steps 2/4; ${left.indices.length.toLocaleString()} indices with skirts`;
+    });
+
+    await runCase('OW-8-P3', 'Terrain brush edits four Cells as one Undo and preserves the world-space height field', () => {
+      const terrainState = new WorldState();
+      const migrated = migrateZoneWorldToV2(terrainState.serializeWorld());
+      assert(migrated.ok, migrated.errors?.join('; '));
+      terrainState.replaceWorldData(migrated.data);
+      const terrainCommands = new CommandManager(terrainState);
+      const set = terrainCommands.execute(new CreateTerrainTileSetCommand({ heightScale: 40, seed: 19 }));
+      const before = sampleTerrainTileSetHeight(terrainState.getTerrainTileSet(set.terrainSetId), 0, 0);
+      terrainCommands.execute(new TerrainTileBrushCommand({
+        terrainSetId: set.terrainSetId,
+        samples: [{ x: 0, z: 0, radius: 2.5, strength: 2 }],
+      }));
+      const after = sampleTerrainTileSetHeight(terrainState.getTerrainTileSet(set.terrainSetId), 0, 0);
+      assert(after !== before, 'Terrain brush did not update the surface');
+      terrainCommands.undo();
+      assert(sampleTerrainTileSetHeight(terrainState.getTerrainTileSet(set.terrainSetId), 0, 0) === before, 'Undo did not restore the original height');
+      terrainCommands.redo();
+      assert(sampleTerrainTileSetHeight(terrainState.getTerrainTileSet(set.terrainSetId), 0, 0) === after, 'Redo did not restore the edited height');
+      assert(validateWorld(terrainState.serializeWorld()).valid, 'World failed terrain tile validation');
+      return `One brush command crossed the four-tile corner; height ${before.toFixed(3)} → ${after.toFixed(3)} → undo → redo`;
+    });
+
+    await runCase('OW-4-P3', 'Terrain tile edits save incrementally per Cell and ZIP round-trips checksums', async () => {
+      const source = new WorldState();
+      const migrated = migrateZoneWorldToV2(source.serializeWorld());
+      assert(migrated.ok, migrated.errors?.join('; '));
+      const terrainState = new WorldState();
+      terrainState.replaceWorldData(migrated.data);
+      const terrainCommands = new CommandManager(terrainState);
+      const set = terrainCommands.execute(new CreateTerrainTileSetCommand({
+        heightScale: 32,
+        worldBounds: { minX: -512, minZ: -512, maxX: 512, maxZ: 512 },
+      }));
+      terrainCommands.execute(new TerrainTileBrushCommand({ terrainSetId: set.terrainSetId, samples: [{ x: 10, z: 10, radius: 2, strength: 2 }] }));
+      await deleteProjectSlot('main');
+      try {
+        const first = await atomicSaveProject(terrainState);
+        assert(first.ok && first.writtenCellCount === 1, `First terrain save wrote ${first.writtenCellCount} Cells`);
+        terrainCommands.execute(new TerrainTileBrushCommand({ terrainSetId: set.terrainSetId, samples: [{ x: 300, z: 10, radius: 2, strength: 2 }] }));
+        const second = await atomicSaveProject(terrainState);
+        assert(second.ok && second.writtenCellCount === 1 && second.reusedCellCount === 1, 'Incremental terrain save did not write only the changed Cell');
+        const restored = await readProjectSlot('main');
+        const restoredSet = restored.worldData.terrainTileSets.find((entry) => entry.terrainSetId === set.terrainSetId);
+        assert(Object.keys(restoredSet.heightOverrides).length > 0, 'Terrain override Cells did not hydrate');
+        const archive = await exportWorldCellsZip(terrainState);
+        assert(archive.ok, archive.errors?.join('; '));
+        const imported = await importWorldCellsZip(archive.bytes);
+        assert(imported.ok, imported.errors?.join('; '));
+        const importedSet = imported.data.terrainTileSets.find((entry) => entry.terrainSetId === set.terrainSetId);
+        const canonicalOverrides = (values) => JSON.stringify(Object.fromEntries(Object.entries(values).sort(([a], [b]) => a.localeCompare(b))));
+        assert(canonicalOverrides(importedSet.heightOverrides) === canonicalOverrides(terrainState.getTerrainTileSet(set.terrainSetId).heightOverrides), 'ZIP terrain checksums did not round-trip');
+        return `Saved first terrain Cell, then 1 changed/1 reused; ZIP restored ${Object.keys(importedSet.heightOverrides).length} vertex edits`;
+      } finally {
+        await deleteProjectSlot('main');
+      }
+    });
+
+    await runCase('OW-5-P3', 'Convert Terrain to Tiles preserves data and supports Undo/Redo', () => {
+      const terrainState = new WorldState();
+      const migrated = migrateZoneWorldToV2(terrainState.serializeWorld());
+      assert(migrated.ok, migrated.errors?.join('; '));
+      terrainState.replaceWorldData(migrated.data);
+      for (const existing of terrainState.getTerrains()) terrainState._removeTerrainById(existing.terrainId);
+      const sourceTerrain = {
+        terrainId: 'terrain_convert_selftest', name: 'Self-Test Terrain', zoneId: 'zone_0001',
+        width: 64, depth: 64, resolution: 3, position: [0, 7, 0],
+        heights: encodeHeightmapRLE([0, 1, 2, 3, 4, 5, 6, 7, 8]),
+      };
+      terrainState._insertTerrain(sourceTerrain);
+      const original = terrainState.getTerrain(sourceTerrain.terrainId);
+      const terrainCommands = new CommandManager(terrainState);
+      terrainCommands.execute(new ConvertLegacyTerrainToTilesCommand({ seed: 7 }));
+      const converted = terrainState.getTerrainTileSets().find((tileSet) => tileSet.legacySource?.sourceTerrainId === sourceTerrain.terrainId);
+      assert(converted && sampleTerrainTileSetHeight(converted, -32, -32) === 7, 'Converted tile did not preserve the legacy grid height');
+      terrainCommands.undo();
+      assert(JSON.stringify(terrainState.getTerrain(sourceTerrain.terrainId)) === JSON.stringify(original), 'Undo did not restore source terrain data');
+      terrainCommands.redo();
+      assert(!terrainState.getTerrain(sourceTerrain.terrainId) && terrainState.getTerrainTileSets().length === 1, 'Redo did not restore converted tile terrain');
+      return 'Legacy heightmap source preserved; convert, Undo, and Redo passed';
+    });
+
+    await runCase('OW-9-P4', 'Foliage paint, picking, erase, Promote and Demote preserve instances', async () => {
+      const migrated = migrateZoneWorldToV2(worldState.serializeWorld());
+      assert(migrated.ok, migrated.errors?.join('; '));
+      worldState.replaceWorldData(migrated.data);
+      commandManager.clearHistory({ markClean: true });
+      const originalCamera = viewport.getCameraWorldPosition().toArray();
+      const originalTarget = viewport.getOrbitTargetWorldPosition().toArray();
+      try {
+        viewport.setCameraWorldPosition([32, 100, 32]);
+        viewport.setOrbitTargetWorldPosition([0, 0, 0]);
+        viewport.orbitControls.update();
+        const painted = commandManager.execute(new AddFoliageInstancesCommand({
+          drawDistance: 10,
+          instances: [
+            { assetId: 'asset_tree_001', layerId: 'layer_default', cellKey: '0,0', position: [4, 2, 4], rotationY: 0.4, scale: [1, 1, 1] },
+            { assetId: 'asset_tree_001', layerId: 'layer_default', cellKey: '0,0', position: [6, 3, 6], rotationY: 0.8, scale: [1.2, 1.2, 1.2] },
+          ],
+        }));
+        const groupId = painted.groupIds[0];
+        const renderDeadline = Date.now() + 20_000;
+        while (Date.now() < renderDeadline) {
+          const stats = viewport.getFoliageRenderStats();
+          if (stats.loadedInstances >= 2 && stats.queuedBatches === 0) break;
+          await waitMs(16);
+        }
+        let meshes = viewport.getInstanceGroupMeshes(groupId);
+        assert(meshes.length > 0, 'Painted foliage group did not produce an InstancedMesh');
+        assert(meshes[0].count === 2, `InstancedMesh has ${meshes[0].count} instances, expected 2`);
+        const selected = viewport.resolveInstanceFromHit({ object: meshes[0], instanceId: 0 });
+        assert(selected?.groupId === groupId && selected.instanceId === worldState.getInstanceGroupSummary(groupId).firstInstanceId,
+          'InstancedMesh hit did not resolve to the persistent instance ID');
+        worldState.setSelectedInstance(selected);
+        assert(worldState.getSelectedInstance()?.instanceId === selected.instanceId, 'Viewport instance selection was not stored');
+
+        viewport.setCameraWorldPosition([500, 100, 500]);
+        assert(viewport._updateFoliageDrawDistanceCulling(), 'Foliage culling did not refresh after camera movement');
+        assert(meshes.every((mesh) => !mesh.visible), 'Group beyond drawDistance remained visible');
+        viewport.setCameraWorldPosition([32, 100, 32]);
+        viewport.orbitControls.update();
+        viewport._updateFoliageDrawDistanceCulling();
+
+        commandManager.execute(new DeleteFoliageInstanceCommand({ groupId, instanceId: selected.instanceId }));
+        assert(worldState.getInstanceGroupSummary(groupId).count === 1, 'Erase did not remove one foliage instance');
+        commandManager.undo();
+        assert(worldState.getInstanceGroupSummary(groupId).count === 2, 'Undo did not restore erased foliage');
+
+        const position = [...worldState.getInstanceData(groupId, selected.instanceId).transform.slice(0, 3)];
+        const object = commandManager.execute(new PromoteFoliageInstanceCommand(selected));
+        assert(!worldState.getInstanceData(groupId, selected.instanceId), 'Promote kept the source instance in its group');
+        assert(object.transform.position.every((value, index) => Math.abs(value - position[index]) < 1e-5), 'Promote changed the instance position');
+        commandManager.execute(new DemoteObjectToFoliageCommand({ objectId: object.objectId }));
+        assert(!worldState.hasObject(object.objectId), 'Demote left the promoted Object behind');
+        assert(worldState.getFoliageInstanceCount() === 2, 'Demote did not restore the foliage instance count');
+        commandManager.undo();
+        assert(worldState.hasObject(object.objectId), 'Undo Demote did not restore its Object');
+        commandManager.undo();
+        assert(!worldState.hasObject(object.objectId) && worldState.getFoliageInstanceCount() === 2,
+          'Undo Promote did not restore the original foliage instance');
+        return 'Instanced picking mapped to stable IDs; culling, erase Undo, and Promote/Demote round-trip passed';
+      } finally {
+        viewport.setCameraWorldPosition(originalCamera);
+        viewport.setOrbitTargetWorldPosition(originalTarget);
+        viewport.orbitControls.update();
+      }
+    });
 
     // P2-19: Filter theo Zone + assetId → kết quả đúng
     await runCase(
@@ -3432,7 +4018,7 @@ export async function runPhase1SelfTests({
 
         const footerText = document.getElementById('outliner-footer')?.textContent || '';
         assert(
-          footerText.includes(`${worldState.getObjects().length} objects (1 selected)`),
+          footerText.includes(`${worldState.getObjects().length} objects`) && footerText.includes('(1 selected)'),
           `Footer Outliner sai: "${footerText}"`
         );
 
@@ -5475,6 +6061,160 @@ export async function runPhase1SelfTests({
       }
     );
 
+    await runCase('OW-9-P4-STRESS', 'A 200,000-instance Cell streams within the configured frame budget', async () => {
+      const migrated = migrateZoneWorldToV2(worldState.serializeWorld());
+      assert(migrated.ok, migrated.errors?.join('; '));
+      worldState.replaceWorldData(migrated.data);
+      commandManager.clearHistory({ markClean: true });
+      const layer = commandManager.execute(new CreateLayerCommand({ name: 'Foliage Stress Layer' }));
+      viewport.setCameraWorldPosition([32, 100, 32]);
+      viewport.setOrbitTargetWorldPosition([0, 0, 0]);
+      viewport.orbitControls.update();
+      const createGroup = (groupId, layerId, firstInstanceId) => ({
+        groupId,
+        cellKey: '0,0',
+        assetId: 'asset_tree_001',
+        layerId,
+        drawDistance: 1500,
+        windSway: false,
+        source: 'manual',
+        count: 100_000,
+        transforms: new Float32Array(100_000 * 8).fill(1),
+        instanceIds: Uint32Array.from({ length: 100_000 }, (_, index) => firstInstanceId + index),
+        provenance: Array(100_000).fill(null),
+      });
+      const heapBefore = performance.memory?.usedJSHeapSize ?? null;
+      const buildStarted = performance.now();
+      worldState._insertInstanceGroup(createGroup('igroup_stress_a', 'layer_default', 1));
+      worldState._insertInstanceGroup(createGroup('igroup_stress_b', layer.layerId, 100_001));
+      worldState.emit('world:changed', { reason: 'self-test-foliage-stress' });
+      const budgetMs = worldState.getWorldSettings().streamBudgetMs;
+      const deadline = Date.now() + 90_000;
+      let stats = viewport.getFoliageRenderStats();
+      while (Date.now() < deadline && (stats.loadedInstances < 200_000 || stats.queuedBatches > 0)) {
+        await waitMs(16);
+        stats = viewport.getFoliageRenderStats();
+      }
+      const buildWallMs = performance.now() - buildStarted;
+      const heapAfter = performance.memory?.usedJSHeapSize ?? null;
+      assert(stats.loadedInstances === 200_000,
+        `Rendered ${stats.loadedInstances.toLocaleString()} of 200,000 instances; ${stats.queuedBatches} batches remain after ${stats.buildFrames} build frames (peak ${stats.buildPeakFrameMs.toFixed(2)} ms)`);
+      assert(stats.queuedBatches === 0, `Foliage build left ${stats.queuedBatches} batches queued`);
+      assert(stats.buildPeakFrameMs <= budgetMs + 0.1,
+        `Foliage build frame peaked at ${stats.buildPeakFrameMs.toFixed(2)} ms (budget ${budgetMs} ms; setup ${stats.buildPeakSetupMs.toFixed(2)}, fill ${stats.buildPeakFillMs.toFixed(2)}, finalize ${stats.buildPeakFinalizeMs.toFixed(2)})`);
+      assert(worldState.getFoliageInstanceCount() === 200_000, 'WorldState did not retain the complete Cell data');
+      const heapDeltaMB = heapBefore !== null && heapAfter !== null
+        ? `; JS heap delta ${((heapAfter - heapBefore) / (1024 * 1024)).toFixed(1)} MB`
+        : '';
+      return `200,000 instances; ${stats.buildFrames} build frames; peak ${stats.buildPeakFrameMs.toFixed(2)} ms/${budgetMs} ms budget (setup ${stats.buildPeakSetupMs.toFixed(2)}, fill ${stats.buildPeakFillMs.toFixed(2)}, finalize ${stats.buildPeakFinalizeMs.toFixed(2)}); wall ${buildWallMs.toFixed(0)} ms${heapDeltaMB}`;
+    });
+
+    await runCase('OW-10-P5', 'WorldBlueprint plans offline and generates an atomic bounded Cell batch', async () => {
+      const migrated = migrateZoneWorldToV2(worldState.serializeWorld(), { cellSize: 256, worldSeed: 90010 });
+      assert(migrated.ok, migrated.errors?.join('; '));
+      worldState.replaceWorldData(migrated.data);
+      commandManager.clearHistory({ markClean: true });
+      ui._worldBlueprintQueue = null;
+      ui._worldBlueprintPreview = null;
+      const previousProvider = ui.aiClient.provider;
+      const previousSmartConfig = ui.getSmartGenerateConfig();
+      try {
+        ui.aiClient.provider = 'mock';
+        ui.setSmartGenerateConfig({
+          enabled: true,
+          groups: { terrain_ground: true, environment: false, water: false, path: false, primitive: false },
+        });
+        const blueprint = await ui.generateWorldBlueprint({ offline: true, seedOverride: 90010 });
+        assert(blueprint && validateWorldBlueprint(blueprint, { worldSettings: worldState.getWorldSettings() }).valid,
+          'Offline sample blueprint was not valid');
+        assert(document.querySelector('#ai-world-blueprint-preview .ai-blueprint-canvas'), 'Blueprint preview canvas is missing');
+
+        const blueprintSummary = ui.applyWorldBlueprint();
+        assert(blueprintSummary && worldState.getWorldBlueprint()?.blueprintId === blueprint.blueprintId,
+          'Applying the blueprint did not persist it');
+        assert(worldState.getTerrainTileSets().length > 0, 'Applying the blueprint did not create its terrain tile set');
+        assert(viewport.blueprintRoot?.children?.length > 0, 'Viewport did not render blueprint features');
+        assert(validateWorld(worldState.serializeWorld()).valid, 'World failed validation after applying the blueprint');
+
+        const blueprintQueue = ui._worldBlueprintQueue;
+        assert(blueprintQueue?.jobs?.length > 4, 'Blueprint queue did not create per-Cell jobs');
+        const beforeBatch = {
+          objects: worldState.getObjects().length,
+          terrainSets: worldState.getTerrainTileSets().length,
+          foliage: worldState.getFoliageInstanceCount(),
+        };
+        const summary = await ui.generateNextWorldBlueprintBatch();
+        assert(summary, `Cell batch failed: ${ui._aiLastError || 'no summary returned'}`);
+        assert(summary.cellKeys.length >= 1 && summary.cellKeys.length <= 4,
+          `Batch included ${summary.cellKeys.length} Cells`);
+        assert(summary.objectCount > 0 && summary.objectCount <= 2000,
+          `Batch included ${summary.objectCount} Objects`);
+        assert(blueprintQueue.getProgress().completedCells === summary.cellKeys.length,
+          'Queue progress did not advance by the committed Cells');
+        assert(validateWorld(worldState.serializeWorld()).valid, 'World failed validation after Cell generation');
+        const afterBatch = {
+          objects: worldState.getObjects().length,
+          terrainSets: worldState.getTerrainTileSets().length,
+          foliage: worldState.getFoliageInstanceCount(),
+        };
+
+        commandManager.undo();
+        assert(worldState.getObjects().length === beforeBatch.objects, 'Batch Undo did not restore Objects');
+        assert(worldState.getTerrainTileSets().length === beforeBatch.terrainSets, 'Batch Undo did not restore terrain sets');
+        assert(worldState.getFoliageInstanceCount() === beforeBatch.foliage, 'Batch Undo did not restore foliage');
+        commandManager.redo();
+        assert(worldState.getObjects().length === afterBatch.objects, 'Batch Redo did not restore Objects');
+        assert(worldState.getTerrainTileSets().length === afterBatch.terrainSets, 'Batch Redo did not restore terrain sets');
+        assert(worldState.getFoliageInstanceCount() === afterBatch.foliage, 'Batch Redo did not restore foliage');
+        assert(validateWorld(worldState.serializeWorld()).valid, 'World failed validation after batch Redo');
+        return `${blueprint.grid.cols}x${blueprint.grid.rows} blueprint; ${summary.cellKeys.length} Cells / ${summary.objectCount} Objects in one Undo/Redo batch`;
+      } finally {
+        ui.aiClient.provider = previousProvider;
+        ui.setSmartGenerateConfig(previousSmartConfig);
+      }
+    });
+
+    await runCase('OW-18-P6', 'Phase 9 regression: migrated Zone fixture preserves data and remains editable', () => {
+      const fixture = structuredClone(zoneWorldV1Fixture);
+      const fixtureBefore = JSON.stringify(fixture);
+      const dryRun = dryRunZoneWorldMigration(fixture, { cellSize: 256 });
+      assert(dryRun.ok && dryRun.readOnly && !dryRun.converted, 'Fixture dry-run did not remain read-only');
+      assert(dryRun.counts.zones === 2 && dryRun.counts.objects === 3, 'Fixture dry-run reported wrong source counts');
+      assert(dryRun.counts.objectsOutsideZones === 1 && dryRun.counts.overlappingZonePairs === 1,
+        'Fixture dry-run did not report the known outside Object and overlapping Zones');
+
+      const migrated = migrateZoneWorldToV2(fixture, { cellSize: 256, worldSeed: 90018 });
+      assert(migrated.ok, migrated.errors?.join('; '));
+      const migratedById = new Map(migrated.data.objects.map((object) => [object.objectId, object]));
+      assert(migrated.data.objects.length === fixture.objects.length, 'Migration changed the fixture Object count');
+      for (const source of fixture.objects) {
+        const result = migratedById.get(source.objectId);
+        assert(result, `Migration lost Object ${source.objectId}`);
+        assert(result.assetId === source.assetId, `Migration changed ${source.objectId} assetId`);
+        assert(JSON.stringify(result.transform) === JSON.stringify(source.transform), `Migration changed ${source.objectId} transform`);
+      }
+      assert(JSON.stringify(fixture) === fixtureBefore, 'Migration mutated the v1 source fixture');
+
+      worldState.replaceWorldData(migrated.data);
+      commandManager.clearHistory({ markClean: true });
+      assert(validateWorld(worldState.serializeWorld()).valid, 'Migrated fixture failed validateWorld()');
+      const object = worldState.getObject('obj_negative_cell');
+      assert(object?.cellKey === '-1,-1', `Migrated fixture derived the wrong negative Cell: ${object?.cellKey}`);
+      commandManager.execute(new UpdateObjectCommand({
+        objectId: object.objectId,
+        patch: { transform: { position: [300, 0, 300] } },
+      }));
+      assert(worldState.getObject(object.objectId).cellKey === '1,1', 'Editing the migrated fixture did not rehome its Cell');
+      commandManager.undo();
+      assert(JSON.stringify(worldState.getObject(object.objectId).transform) === JSON.stringify(object.transform),
+        'Undo did not restore the migrated fixture transform');
+      commandManager.redo();
+      assert(worldState.getObject(object.objectId).cellKey === '1,1', 'Redo did not reapply the migrated Cell change');
+      commandManager.undo();
+      assert(validateWorld(worldState.serializeWorld()).valid, 'Migrated fixture failed validation after Undo/Redo');
+      return `${dryRun.counts.zones} Zones / ${dryRun.counts.objects} Objects preserved; Cell edit, Undo, and Redo validated`;
+    });
+
     // SG-17: Smart Generate Full Suite Integration Check
     await runCase(
       'SG-17',
@@ -5490,7 +6230,7 @@ export async function runPhase1SelfTests({
     // GEM-11: Full Regression Check (all prior suites + GEM-1..GEM-10 passed)
     await runCase(
       'GEM-11',
-      'Gemini Integration: Toàn bộ regression Phase 1–5 + UI + LAY + GEM-1..10 đạt 100%',
+      'Phase 9 Regression: Phase 0-6, UI, LAY, GEM, GEM2, SG, and OW-18 coverage',
       () => {
         const failed = results.filter((r) => r.pass === false);
         assert(
@@ -5507,6 +6247,12 @@ export async function runPhase1SelfTests({
       }
     );
   } finally {
+    globalThis.__WORLD_EDITOR_SELF_TEST_PROGRESS__ = {
+      ...globalThis.__WORLD_EDITOR_SELF_TEST_PROGRESS__,
+      stage: 'cleanup',
+      completed: results.length,
+      at: Date.now(),
+    };
     // Clean up test asset bundles, shared resources, project IDB slots, and restore original state
     for (const id of createdTestAssetIds) {
       viewport.releaseAssetBundle(id);
@@ -5536,6 +6282,13 @@ export async function runPhase1SelfTests({
   }
 
   const passed = results.filter((r) => r.pass).length;
+  globalThis.__WORLD_EDITOR_SELF_TEST_PROGRESS__ = {
+    stage: 'complete',
+    completed: results.length,
+    total: results.length,
+    passed,
+    at: Date.now(),
+  };
   console.log(`[Self-Test Summary] ${passed}/${results.length} PASS`);
   return {
     passed,

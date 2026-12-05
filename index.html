@@ -110,6 +110,7 @@
         </div>
         <div class="ue-tb-sep"></div>
         <button id="btn-run-game" class="ue-tb-btn icon-only" type="button" data-tooltip="Validate World" aria-label="Validate World"></button>
+        <button id="btn-world-map" class="ue-tb-btn icon-only" type="button" data-tooltip="World Map" aria-label="World Map">⌖</button>
         <button id="btn-open-ai-builder" class="ue-tb-btn icon-only primary" type="button" data-tooltip="AI Builder" aria-label="AI Builder"></button>
       </div>
 
@@ -126,6 +127,7 @@
 
       <!-- Hidden utility inputs for file dialogs -->
       <input id="input-load-json" type="file" accept=".json,application/json" hidden />
+      <input id="input-load-zip" type="file" accept=".zip,application/zip" hidden />
     </section>
 
     <!-- Dockview Workbench Host (replaces static splitters when dockview-active is enabled) -->
@@ -247,6 +249,9 @@
               <div class="field-row">
                 <textarea id="ai-prompt-input" rows="2" placeholder="Describe 3D scene..." aria-label="Scene Prompt"></textarea>
                 <div id="ai-sample-chips" class="ai-sample-chips"></div>
+                <div class="ai-hint-text" id="ai-art-direction-hint">
+                  Gemini Art Direction mặc định: Stylized Storybook Fantasy · bố cục có điểm nhấn · giữ phong cách xuyên Cell. Phong cách ghi trong prompt sẽ được ưu tiên; Mock dùng bố cục mẫu cố định.
+                </div>
               </div>
 
               <div class="ai-smart-gen-box">
@@ -304,9 +309,19 @@
               <div id="ai-target-zone-row" class="field-row" style="display:none;">
                 <select id="ai-target-zone" aria-label="Target Zone" data-tooltip="Target Zone"></select>
               </div>
+              <div id="ai-target-area-row" class="field-row" style="display:none;">
+                <select id="ai-target-area" aria-label="Target Area" data-tooltip="Target Area">
+                  <option value="camera">Around Camera</option>
+                  <option value="selection">Selected Objects</option>
+                  <option value="region">Current Region</option>
+                  <option value="world">Whole World</option>
+                </select>
+                <input id="ai-target-radius" type="number" min="1" step="1" value="512" aria-label="Target radius in meters" title="Radius in meters" />
+              </div>
             </div>
 
             <div id="ai-plan-preview"></div>
+            <div id="ai-world-blueprint-preview"></div>
 
             <div class="ai-section-card">
               <div class="ai-section-title">
@@ -321,6 +336,8 @@
             <div id="ai-provider-notice" class="ai-provider-notice"></div>
             <div class="ai-btn-row">
               <button id="btn-ai-generate" class="primary" type="button" data-tooltip="Generate Build Plan">Generate</button>
+              <button id="btn-ai-world-blueprint" type="button" data-tooltip="Generate a macro World Blueprint">Plan World</button>
+              <button id="btn-ai-world-blueprint-sample" type="button" data-tooltip="Create an offline sample World Blueprint">Sample World</button>
               <button id="btn-ai-cancel" class="icon-btn danger" type="button" hidden data-tooltip="Cancel Request" aria-label="Cancel Request"></button>
               <button id="btn-ai-mock-plan" type="button" data-tooltip="Generate Offline Sample Plan">Sample</button>
             </div>
@@ -372,6 +389,7 @@
               </div>
 
               <button id="btn-toggle-collision" class="vp-chip-btn icon-only" type="button" data-tooltip="Toggle Collisions" aria-label="Toggle Collisions"></button>
+              <button id="btn-foliage-brush" class="vp-chip-btn" type="button" data-tooltip="Paint or erase instanced foliage" hidden>Foliage</button>
 
               <div id="terrain-brush-bar" class="vp-chip-bar" style="display:none;">
                 <select id="brush-mode-select" aria-label="Brush Mode" data-tooltip="Brush Mode">
@@ -386,6 +404,21 @@
                 <div class="input-prefix-wrap vp-brush-input" data-tooltip="Brush Strength">
                   <span class="input-prefix">S</span>
                   <input id="brush-strength-input" type="number" min="0.1" max="5" step="0.1" value="0.6" placeholder="0.6" aria-label="Brush Strength" />
+                </div>
+              </div>
+              <div id="foliage-brush-bar" class="vp-chip-bar" style="display:none;">
+                <select id="foliage-brush-mode" aria-label="Foliage Brush Mode" data-tooltip="Foliage Brush Mode">
+                  <option value="paint">Paint</option>
+                  <option value="erase">Erase</option>
+                </select>
+                <select id="foliage-asset-select" aria-label="Foliage Asset" data-tooltip="Foliage Asset"></select>
+                <div class="input-prefix-wrap vp-brush-input" data-tooltip="Brush Radius">
+                  <span class="input-prefix">R</span>
+                  <input id="foliage-radius-input" type="number" min="1" max="100" step="1" value="12" aria-label="Foliage Brush Radius" />
+                </div>
+                <div class="input-prefix-wrap vp-brush-input" data-tooltip="Density per square meter">
+                  <span class="input-prefix">D</span>
+                  <input id="foliage-density-input" type="number" min="0.001" max="4" step="0.01" value="0.1" aria-label="Foliage Density" />
                 </div>
               </div>
             </div>
@@ -511,9 +544,22 @@
               <select id="filter-zone" data-tooltip="Filter by Zone" aria-label="Filter by Zone">
                 <option value="all">Zones</option>
               </select>
+              <select id="filter-layer" data-tooltip="Filter by Layer" aria-label="Filter by Layer" hidden>
+                <option value="all">Layers</option>
+              </select>
               <select id="filter-asset" data-tooltip="Filter by Asset" aria-label="Filter by Asset">
                 <option value="all">Assets</option>
               </select>
+              <select id="outliner-group-by" data-tooltip="Group by" aria-label="Group by" hidden>
+                <option value="layer">Layer</option>
+                <option value="region">Region</option>
+                <option value="cell">Cell</option>
+                <option value="flat">Flat</option>
+              </select>
+              <button id="btn-add-layer" class="icon-btn" type="button" title="Create Layer" aria-label="Create Layer" hidden>+</button>
+              <select id="active-layer-select" title="New objects go to this Layer" aria-label="Active Layer" hidden></select>
+              <button id="btn-add-region" class="icon-btn" type="button" title="Draw Region" aria-label="Draw Region" hidden>◇</button>
+              <button id="btn-delete-region" class="icon-btn danger" type="button" title="Delete selected Region" aria-label="Delete selected Region" hidden>×</button>
             </div>
           </div>
 

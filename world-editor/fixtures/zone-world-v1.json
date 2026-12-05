@@ -1,0 +1,87 @@
+{
+  "schemaVersion": 1,
+  "version": 4,
+  "zones": [
+    {
+      "zoneId": "zone_north",
+      "name": "North",
+      "bounds": { "min": [-512, -20, -512], "max": [256, 100, 256] },
+      "metadata": {}
+    },
+    {
+      "zoneId": "zone_river",
+      "name": "River",
+      "bounds": { "min": [0, -20, 0], "max": [512, 100, 512] },
+      "metadata": {}
+    }
+  ],
+  "assets": [
+    {
+      "assetId": "asset_tree",
+      "name": "Tree",
+      "path": "assets/tree.glb"
+    }
+  ],
+  "materials": [],
+  "lights": [],
+  "spawnPoints": [],
+  "triggers": [],
+  "prefabs": [],
+  "terrains": [
+    {
+      "terrainId": "terrain_large",
+      "name": "Legacy Terrain",
+      "zoneId": "zone_north",
+      "width": 300,
+      "depth": 300,
+      "resolution": 3,
+      "position": [128, 0, 128],
+      "heights": [0, 0, 0, 0, 0, 0, 0, 0, 0]
+    }
+  ],
+  "promptHistory": [],
+  "objects": [
+    {
+      "objectId": "obj_negative_cell",
+      "type": "object",
+      "name": "Negative Cell Tree",
+      "assetId": "asset_tree",
+      "zoneId": "zone_north",
+      "parentId": null,
+      "transform": { "position": [-1, 0, -1], "rotation": [0, 0, 0], "scale": [1, 1, 1] },
+      "visible": true,
+      "materialRef": null,
+      "collision": { "type": "box", "size": [1, 1, 1] },
+      "prefabRef": null,
+      "metadata": {}
+    },
+    {
+      "objectId": "obj_river_cell",
+      "type": "object",
+      "name": "River Tree",
+      "assetId": "asset_tree",
+      "zoneId": "zone_river",
+      "parentId": null,
+      "transform": { "position": [300, 0, 300], "rotation": [0, 0, 0], "scale": [1, 1, 1] },
+      "visible": true,
+      "materialRef": null,
+      "collision": { "type": "box", "size": [1, 1, 1] },
+      "prefabRef": null,
+      "metadata": {}
+    },
+    {
+      "objectId": "obj_outside_zones",
+      "type": "object",
+      "name": "Outside Zones",
+      "assetId": "asset_tree",
+      "zoneId": "zone_river",
+      "parentId": null,
+      "transform": { "position": [1024, 0, 1024], "rotation": [0, 0, 0], "scale": [1, 1, 1] },
+      "visible": true,
+      "materialRef": null,
+      "collision": { "type": "box", "size": [1, 1, 1] },
+      "prefabRef": null,
+      "metadata": {}
+    }
+  ]
+}

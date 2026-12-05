@@ -35,7 +35,7 @@ export const SUPPORTED_OPS = new Set([
 
 export const OBJECT_OPS = new Set(['place', 'scatter', 'line', 'grid', 'ring']);
 export const ENTITY_OPS = new Set(['add_light', 'add_spawn', 'add_trigger']);
-export const TARGET_MODES = new Set(['new_zone', 'add_to_zone', 'replace_zone']);
+export const TARGET_MODES = new Set(['new_zone', 'add_to_zone', 'replace_zone', 'add_to_area', 'replace_area']);
 
 const SUSPICIOUS_PATTERNS = [
   /<script[\s>]/i,
@@ -135,6 +135,8 @@ export function validateBuildPlan(
     assets = null,
     targetMode = null,
     targetZoneId = null,
+    targetBounds = null,
+    targetArea = null,
     smartGenerate = null,
   } = {}
 ) {
@@ -182,7 +184,11 @@ export function validateBuildPlan(
     errors.push(`Chế độ target.mode không hợp lệ: "${resolvedMode}".`);
   }
 
-  let resolvedBounds = rawTarget.bounds;
+  let resolvedBounds = targetBounds || rawTarget.bounds;
+  if ((resolvedMode === 'add_to_area' || resolvedMode === 'replace_area') &&
+      (!worldState?.isOpenWorld || !targetArea && !rawTarget.area)) {
+    errors.push('AI Target Area requires a schema v2 world and a selected target area.');
+  }
   if (worldState && (resolvedMode === 'add_to_zone' || resolvedMode === 'replace_zone')) {
     const zId = targetZoneId || rawTarget.zoneId || worldState.getActiveZoneId();
     const z = worldState.getZone(zId);
@@ -570,6 +576,11 @@ export function validateBuildPlan(
     );
   }
 
+  if ((resolvedMode === 'add_to_area' || resolvedMode === 'replace_area') &&
+      validOps.some((op) => op.op === 'generate' && op.generator === 'environment')) {
+    errors.push('AI Target Area cannot apply a world-wide Environment operation. Use a Region override instead.');
+  }
+
   const rawMissing = Array.isArray(rawPlan.missing) ? rawPlan.missing : [];
   const missing = rawMissing
     .map((m) => {
@@ -593,6 +604,7 @@ export function validateBuildPlan(
     target: {
       mode: resolvedMode,
       zoneId: targetZoneId || rawTarget.zoneId || null,
+      area: targetArea || rawTarget.area || null,
       zoneName: sanitizeObjectName(rawTarget.zoneName || 'AI_Zone_01', 'AI_Zone_01'),
       bounds: {
         min: [...resolvedBounds.min],

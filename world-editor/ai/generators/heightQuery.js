@@ -9,6 +9,7 @@
 
 import { clampNumber } from './noise.js';
 import { sampleProceduralTerrainGridAt, sampleProceduralTerrainNormalAt } from './terrain.js';
+import { sampleTerrainTileSetHeight } from '../../terrainTiles.js';
 
 function resolveZoneObjects(source, zoneId = null) {
   if (!source) return [];
@@ -35,6 +36,12 @@ function resolveLegacyTerrains(source, zoneId = null) {
     return zoneId ? source.terrains.filter((t) => t.zoneId === zoneId) : source.terrains;
   }
   return [];
+}
+
+function resolveTerrainTileSets(source) {
+  if (!source) return [];
+  if (typeof source.getTerrainTileSets === 'function') return source.getTerrainTileSets();
+  return Array.isArray(source.terrainTileSets) ? source.terrainTileSets : [];
 }
 
 function isPointInProceduralFootprint(x, z, obj) {
@@ -154,6 +161,12 @@ export function getHeightAt(x, z, source, zoneId = null) {
     if (Number.isFinite(h)) return posY + h;
   }
 
+  const tileSets = resolveTerrainTileSets(source);
+  for (let i = tileSets.length - 1; i >= 0; i -= 1) {
+    const height = sampleTerrainTileSetHeight(tileSets[i], x, z);
+    if (Number.isFinite(height)) return height;
+  }
+
   // 2. Legacy Phase 4C terrains
   const legacyTerrains = resolveLegacyTerrains(source, zoneId);
   for (let i = legacyTerrains.length - 1; i >= 0; i -= 1) {
@@ -198,7 +211,9 @@ export function getNormalAt(x, z, source, zoneId = null) {
 
   // Finite difference fallback over legacy terrain or flat ground
   const legacyTerrains = resolveLegacyTerrains(source, zoneId);
-  if (legacyTerrains.length > 0) {
+  const tileSets = resolveTerrainTileSets(source);
+  const hasTileSurface = tileSets.some((set) => Number.isFinite(sampleTerrainTileSetHeight(set, x, z)));
+  if (legacyTerrains.length > 0 || hasTileSurface) {
     const eps = 0.5;
     const hL = getHeightAt(x - eps, z, source, zoneId);
     const hR = getHeightAt(x + eps, z, source, zoneId);
@@ -248,7 +263,7 @@ export function zoneHasGroundOrTerrain(source, zoneId = null) {
     return true;
   }
   const legacyTerrains = resolveLegacyTerrains(resolvedSource, resolvedZoneId);
-  return legacyTerrains.length > 0;
+  return legacyTerrains.length > 0 || resolveTerrainTileSets(resolvedSource).length > 0;
 }
 
 /**

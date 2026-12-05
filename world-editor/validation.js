@@ -306,6 +306,40 @@ export function validateWorld(worldSnapshot) {
     ) {
       errors.push('environment phải là một object hợp lệ.');
     }
+    const environment = worldSnapshot.environment;
+    if (environment && typeof environment === 'object' && !Array.isArray(environment)) {
+      const checkRange = (value, min, max, label) => {
+        if (value !== undefined && (!Number.isFinite(value) || value < min || value > max)) {
+          errors.push(`environment.${label} phải nằm trong [${min}, ${max}].`);
+        }
+      };
+      if (environment.timeOfDayHours !== undefined) checkRange(environment.timeOfDayHours, 0, 24, 'timeOfDayHours');
+      if (environment.timeOfDayHours === 24) errors.push('environment.timeOfDayHours phải nhỏ hơn 24.');
+      if (environment.quality !== undefined && !['auto', 'low', 'medium', 'high', 'ultra'].includes(environment.quality)) {
+        errors.push('environment.quality không hợp lệ.');
+      }
+      if (environment.look !== undefined && !['stylized_forest_day', 'golden_hour', 'overcast', 'foggy_morning', 'dusk', 'night_moon', 'desert_noon', 'snow_day'].includes(environment.look)) {
+        errors.push('environment.look không hợp lệ.');
+      }
+      const sky = environment.sky;
+      if (sky && typeof sky === 'object') {
+        if (sky.mode !== undefined && !['procedural', 'gradient', 'hdri'].includes(sky.mode)) errors.push('environment.sky.mode không hợp lệ.');
+        checkRange(sky.sunElevation, -90, 90, 'sky.sunElevation');
+        checkRange(sky.sunAzimuth, 0, 360, 'sky.sunAzimuth');
+        checkRange(sky.turbidity, 1, 20, 'sky.turbidity');
+        checkRange(sky.rayleigh, 0, 4, 'sky.rayleigh');
+        if (sky.hdriAssetId && !assetMap.has(sky.hdriAssetId)) errors.push(`environment.sky.hdriAssetId không tồn tại: "${sky.hdriAssetId}".`);
+      }
+      if (environment.fog && typeof environment.fog === 'object') {
+        if (environment.fog.mode !== undefined && !['none', 'exp2', 'height'].includes(environment.fog.mode)) errors.push('environment.fog.mode không hợp lệ.');
+        checkRange(environment.fog.density, 0, 0.05, 'fog.density');
+      }
+      if (environment.renderer && typeof environment.renderer === 'object') {
+        if (environment.renderer.toneMapping !== undefined && !['ACES', 'Neutral', 'Reinhard', 'Off'].includes(environment.renderer.toneMapping)) errors.push('environment.renderer.toneMapping không hợp lệ.');
+        checkRange(environment.renderer.exposure, 0.1, 3, 'renderer.exposure');
+        checkRange(environment.renderer.pixelRatioCap, 1, 2, 'renderer.pixelRatioCap');
+      }
+    }
   }
 
   // 4. Objects / Groups / Buildings / Procedural Objects

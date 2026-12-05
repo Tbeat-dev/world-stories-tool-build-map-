@@ -28,6 +28,7 @@ import { getHeightAt } from './ai/generators/heightQuery.js';
 import { resolveRelativePath } from './folderImport.js';
 import { isProceduralType } from './state.js';
 import { getAssetBundleFromIDB } from './storage.js';
+import { EnvironmentRenderer } from './render/environment.js';
 
 const INSTANCING_THRESHOLD = 50;
 
@@ -354,6 +355,12 @@ export class Viewport {
     this.container.appendChild(this.renderer.domElement);
 
     this._setupLightsAndGrid();
+    this.environmentRenderer = new EnvironmentRenderer(
+      this.scene,
+      this.renderer,
+      this._dirLight,
+      this._hemiLight
+    );
     this._setupControls();
 
     this.gltfLoader = new GLTFLoader();
@@ -990,60 +997,12 @@ export class Viewport {
   _syncEnvironment() {
     const env = this.worldState.getEnvironment ? this.worldState.getEnvironment() : null;
     const isUnlit = this._shadingMode === 'unlit';
-
-    if (!env) {
-      this.scene.background = new THREE.Color(0x0b1936);
-      this.scene.fog = new THREE.FogExp2(0x0b1936, 0.019);
-      if (this._ambientLight) {
-        this._ambientLight.color.set(0xdbeafe);
-        this._ambientLight.intensity = isUnlit ? 2.15 : 0.75;
-      }
-      if (this._hemiLight) {
-        this._hemiLight.color.set(0x93c5fd);
-        this._hemiLight.groundColor.set(0x1e293b);
-        this._hemiLight.intensity = isUnlit ? 0.95 : 0.72;
-      }
-      if (this._dirLight) {
-        this._dirLight.color.set(0xfff7ed);
-        this._dirLight.intensity = isUnlit ? 0 : 1.45;
-        this._dirLight.position.set(16, 28, 18);
-      }
-      if (this._rimLight) {
-        this._rimLight.intensity = isUnlit ? 0 : 0.45;
-      }
-      return;
-    }
-
-    const skyCol = env.skyColor || '#87b8de';
-    this.scene.background = new THREE.Color(skyCol);
-    const fogDensity = Number(env.fog?.density ?? 0);
-    if (fogDensity > 0) {
-      this.scene.fog = new THREE.FogExp2(env.fog?.color || skyCol, fogDensity);
-    } else {
-      this.scene.fog = null;
-    }
+    this.environmentRenderer?.sync(env, isUnlit);
     if (this._ambientLight) {
-      this._ambientLight.color.set(env.ambientColor || '#dbeafe');
-      this._ambientLight.intensity = isUnlit ? 2.15 : Number(env.ambient ?? 0.75);
+      this._ambientLight.color.set(env?.ambientColor || '#dbeafe');
+      this._ambientLight.intensity = isUnlit ? 2.15 : Number(env?.ambient ?? 0.25);
     }
-    if (this._hemiLight) {
-      this._hemiLight.color.set(skyCol);
-      this._hemiLight.intensity = isUnlit ? 0.95 : Math.max(0.2, Number(env.ambient ?? 0.75) * 0.75);
-    }
-    if (this._dirLight) {
-      this._dirLight.color.set(env.sunColor || '#fff6e0');
-      this._dirLight.intensity = isUnlit ? 0 : Number(env.sunIntensity ?? 2.0);
-      if (Array.isArray(env.sunDirection) && env.sunDirection.length === 3) {
-        this._dirLight.position.set(
-          Number(env.sunDirection[0]) || 24,
-          Number(env.sunDirection[1]) || 38,
-          Number(env.sunDirection[2]) || 18
-        );
-      }
-    }
-    if (this._rimLight) {
-      this._rimLight.intensity = isUnlit ? 0 : 0.25;
-    }
+    if (this._rimLight) this._rimLight.intensity = isUnlit ? 0 : 0.25;
   }
 
   setShadingMode(mode) {
@@ -3058,17 +3017,39 @@ export class Viewport {
     };
   }
 
-  async waitForObjectLoaded(objectId, timeoutMs = 6000) {
+  async waitForObjectLoaded(objectId, timeoutMs = 15000) {
     const start = performance.now();
-    while (performance.now() - start < timeoutMs) {
+    const getLoadedStats = () => {
       const group = this.object3DMap.get(objectId);
       const modelRoot = group?.userData?.modelRoot;
       if (modelRoot && !modelRoot.userData?.isPlaceholder) {
         return this.getObjectGeometryStats(objectId);
       }
+      return null;
+    };
+    while (performance.now() - start < timeoutMs) {
+      const stats = getLoadedStats();
+      if (stats) return stats;
       await new Promise((r) => setTimeout(r, 30));
     }
-    throw new Error(`Hết thời gian chờ model cho "${objectId}" tải xong.`);
+    // The load promise can settle between the final timer wakeup and deadline check.
+    const finalStats = getLoadedStats();
+    if (finalStats) return finalStats;
+    const object = this.worldState.getObject(objectId);
+    const group = this.object3DMap.get(objectId);
+    const modelRoot = group?.userData?.modelRoot;
+    const cached = object?.assetId ? this.assetTemplateCache.get(object.assetId) : null;
+    const state = modelRoot?.userData?.isErrorPlaceholder
+      ? 'error-placeholder'
+      : modelRoot?.userData?.isPlaceholder
+        ? 'loading-placeholder'
+        : modelRoot
+          ? 'loaded-model'
+          : 'missing-model-root';
+    throw new Error(
+      `Hết thời gian chờ model cho "${objectId}" tải xong ` +
+      `(asset=${object?.assetId || 'missing'}, state=${state}, cache=${cached ? (cached.template ? 'loaded' : 'pending') : 'missing'}).`
+    );
   }
 
   getSceneStats() {
@@ -3118,6 +3099,7 @@ export class Viewport {
     }
     this.sharedResourceBlobUrls.clear();
     this._aiGhostMaterial.dispose();
+    this.environmentRenderer?.dispose();
     this._aiFallbackBoxGeo.dispose();
     this.transformControls.dispose();
     this.orbitControls.dispose();

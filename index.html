@@ -17,10 +17,10 @@
     rel="stylesheet"
   />
 
-  <link rel="stylesheet" href="./world-editor/styles/tokens.css" />
-  <link rel="stylesheet" href="./world-editor/styles/dockview.css" />
-  <link rel="stylesheet" href="./world-editor/styles/layout.css" />
-  <link rel="stylesheet" href="./world-editor/styles/components.css" />
+  <link rel="stylesheet" href="/world-editor/styles/tokens.css" />
+  <link rel="stylesheet" href="/world-editor/styles/dockview.css" />
+  <link rel="stylesheet" href="/world-editor/styles/layout.css" />
+  <link rel="stylesheet" href="/world-editor/styles/components.css" />
 </head>
 <body>
   <div id="app-shell" class="app-shell">
@@ -782,7 +782,6 @@
     import { CommandManager } from './world-editor/commands.js';
     import { Viewport } from './world-editor/viewport.js';
     import { EditorUI } from './world-editor/ui.js';
-    import { runPhase1SelfTests } from './world-editor/selftest.js';
 
     const worldState = new WorldState();
     const commandManager = new CommandManager(worldState);
@@ -802,12 +801,12 @@
       commandManager,
       viewport,
       runSelfTests: () =>
-        runPhase1SelfTests({
+        import('./world-editor/selftest.js').then(({ runPhase1SelfTests }) => runPhase1SelfTests({
           worldState,
           commandManager,
           viewport,
           ui,
-        }),
+        })),
     });
 
     // Load Starter GLB Environment Pack cleanly on fresh session
@@ -819,12 +818,12 @@
       viewport,
       ui,
       runSelfTests: () =>
-        runPhase1SelfTests({
+        import('./world-editor/selftest.js').then(({ runPhase1SelfTests }) => runPhase1SelfTests({
           worldState,
           commandManager,
           viewport,
           ui,
-        }),
+        })),
     };
   </script>
 </body>

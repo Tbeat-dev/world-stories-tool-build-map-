@@ -1016,6 +1016,14 @@ export class DetailsController {
       <div class="accordion-header"><span>Environment</span></div>
       <div class="accordion-body">
         <div class="field-row">
+          <div class="input-prefix-wrap" data-tooltip="Look preset">
+            <span class="input-prefix">Look</span>
+            <select id="env-look" aria-label="Look preset">
+              ${['stylized_forest_day', 'golden_hour', 'overcast', 'foggy_morning', 'dusk', 'night_moon', 'desert_noon', 'snow_day'].map((look) => `<option value="${look}"${(env.look || 'stylized_forest_day') === look ? ' selected' : ''}>${look.replaceAll('_', ' ')}</option>`).join('')}
+            </select>
+          </div>
+        </div>
+        <div class="field-row">
           <div class="input-prefix-wrap" data-tooltip="Time of Day">
             <span class="input-prefix">Time</span>
             <select id="env-time-of-day" aria-label="Time of Day">
@@ -1038,6 +1046,40 @@ export class DetailsController {
             <input id="env-ambient" type="number" min="0" max="4" step="0.05" value="${Number(env.ambient ?? 0.75)}" placeholder="0.75" aria-label="Ambient" />
           </div>
         </div>
+        <div class="form-grid-2 field-row">
+          <label class="checkbox-field"><input id="env-ibl" type="checkbox"${env.ambientSettings?.ibl ? ' checked' : ''} /> Sky IBL</label>
+          <label class="checkbox-field"><input id="env-clouds-on" type="checkbox"${env.clouds?.on ? ' checked' : ''} /> Clouds</label>
+        </div>
+        <div class="field-row">
+          <div class="input-prefix-wrap" data-tooltip="Procedural cloud coverage">
+            <span class="input-prefix">Clouds</span>
+            <input id="env-cloud-coverage" type="number" min="0" max="1" step="0.05" value="${Number(env.clouds?.coverage ?? 0.45)}" aria-label="Cloud coverage" />
+          </div>
+        </div>
+        <div class="form-grid-2 field-row">
+          <div class="input-prefix-wrap" data-tooltip="Sun elevation in degrees">
+            <span class="input-prefix">Elev°</span>
+            <input id="env-sun-elevation" type="number" min="-90" max="90" step="1" value="${Number(env.sky?.sunElevation ?? 28)}" aria-label="Sun elevation" />
+          </div>
+          <div class="input-prefix-wrap" data-tooltip="Sun azimuth in degrees">
+            <span class="input-prefix">Az°</span>
+            <input id="env-sun-azimuth" type="number" min="0" max="360" step="1" value="${Number(env.sky?.sunAzimuth ?? 140)}" aria-label="Sun azimuth" />
+          </div>
+        </div>
+        <div class="form-grid-2 field-row">
+          <div class="input-prefix-wrap" data-tooltip="Fog mode">
+            <span class="input-prefix">Fog</span>
+            <select id="env-fog-mode" aria-label="Fog mode">
+              ${['none', 'exp2', 'height'].map((mode) => `<option value="${mode}"${(env.fog?.mode || 'exp2') === mode ? ' selected' : ''}>${mode}</option>`).join('')}
+            </select>
+          </div>
+          <div class="input-prefix-wrap" data-tooltip="Quality preset">
+            <span class="input-prefix">Quality</span>
+            <select id="env-quality" aria-label="Quality">
+              ${['auto', 'low', 'medium', 'high', 'ultra'].map((q) => `<option value="${q}"${(env.quality || 'auto') === q ? ' selected' : ''}>${q}</option>`).join('')}
+            </select>
+          </div>
+        </div>
         <div class="field-row">
           <div class="input-prefix-wrap" data-tooltip="Fog Density">
             <span class="input-prefix">Fog</span>
@@ -1051,17 +1093,52 @@ export class DetailsController {
       </div>
     `;
 
+    const lookValues = {
+      stylized_forest_day: { elevation: 28, azimuth: 140, sun: 3, ambient: 0.75, fog: 0.008, mode: 'height', color: '#ffd89a' },
+      golden_hour: { elevation: 8, azimuth: 115, sun: 2.4, ambient: 0.55, fog: 0.004, mode: 'exp2', color: '#ffad70' },
+      overcast: { elevation: 55, azimuth: 140, sun: 1.1, ambient: 0.9, fog: 0.006, mode: 'exp2', color: '#dce3eb' },
+      foggy_morning: { elevation: 5, azimuth: 90, sun: 1.5, ambient: 0.65, fog: 0.012, mode: 'height', color: '#ffd8b0' },
+      dusk: { elevation: -3, azimuth: 260, sun: 0.7, ambient: 0.45, fog: 0.006, mode: 'exp2', color: '#ff805f' },
+      night_moon: { elevation: -18, azimuth: 180, sun: 0.15, ambient: 0.3, fog: 0.003, mode: 'exp2', color: '#a8c6ff' },
+      desert_noon: { elevation: 72, azimuth: 175, sun: 3.2, ambient: 0.8, fog: 0.001, mode: 'none', color: '#fff2d1' },
+      snow_day: { elevation: 35, azimuth: 145, sun: 2.1, ambient: 0.95, fog: 0.002, mode: 'exp2', color: '#fff9eb' },
+    };
+    card.querySelector('#env-look')?.addEventListener('change', (event) => {
+      const values = lookValues[event.target.value];
+      if (!values) return;
+      card.querySelector('#env-sun-elevation').value = values.elevation;
+      card.querySelector('#env-sun-azimuth').value = values.azimuth;
+      card.querySelector('#env-sun-intensity').value = values.sun;
+      card.querySelector('#env-ambient').value = values.ambient;
+      card.querySelector('#env-fog-density').value = values.fog;
+      card.querySelector('#env-fog-mode').value = values.mode;
+    });
+
     card.querySelector('#env-apply-btn')?.addEventListener('click', () => {
       const timeOfDay = card.querySelector('#env-time-of-day')?.value || env.timeOfDay;
       const sunIntensity = Number(card.querySelector('#env-sun-intensity')?.value);
       const ambient = Number(card.querySelector('#env-ambient')?.value);
       const density = Number(card.querySelector('#env-fog-density')?.value);
+      const look = card.querySelector('#env-look')?.value;
+      const sunElevation = Number(card.querySelector('#env-sun-elevation')?.value);
+      const sunAzimuth = Number(card.querySelector('#env-sun-azimuth')?.value);
+      const fogMode = card.querySelector('#env-fog-mode')?.value;
+      const quality = card.querySelector('#env-quality')?.value;
+      const ibl = card.querySelector('#env-ibl')?.checked;
+      const cloudsOn = card.querySelector('#env-clouds-on')?.checked;
+      const cloudCoverage = Number(card.querySelector('#env-cloud-coverage')?.value);
       const { params } = entry.validate({
         ...env,
         timeOfDay,
+        look,
+        quality,
+        sunColor: lookValues[look]?.color || env.sunColor,
+        ambientSettings: { ...(env.ambientSettings || {}), ibl },
+        clouds: { ...(env.clouds || {}), on: cloudsOn, coverage: cloudCoverage },
+        sky: { ...(env.sky || {}), sunElevation, sunAzimuth },
         sunIntensity,
         ambient,
-        fog: { ...(env.fog || {}), density },
+        fog: { ...(env.fog || {}), mode: fogMode, density },
       });
       ui.commandManager.execute(
         new SetEnvironmentCommand({ environment: params, label: 'Update World Environment' })

@@ -8,6 +8,8 @@ import * as THREE from 'three';
 import { clampNumber, round4 } from './noise.js';
 
 export const TIME_OF_DAY_PRESETS = ['dawn', 'day', 'dusk', 'night', 'overcast'];
+export const LOOK_PRESETS = ['stylized_forest_day', 'golden_hour', 'overcast', 'foggy_morning', 'dusk', 'night_moon', 'desert_noon', 'snow_day'];
+const QUALITY_LEVELS = ['auto', 'low', 'medium', 'high', 'ultra'];
 
 const ENV_DEFAULTS = {
   dawn: {
@@ -129,6 +131,33 @@ export function validate(rawParams = {}, rawSeed = null) {
 
   const seed = Math.floor(Math.abs(Number(rawSeed ?? p.seed ?? 12345))) || 12345;
 
+  const clamp = (value, min, max, fallback) => round4(clampNumber(value, min, max, fallback));
+  const sourceSky = p.sky && typeof p.sky === 'object' ? p.sky : {};
+  const sourceFog = p.fog && typeof p.fog === 'object' ? p.fog : {};
+  const sourceSun = p.sun && typeof p.sun === 'object' ? p.sun : {};
+  const sourceAmbient = p.ambientSettings && typeof p.ambientSettings === 'object'
+    ? p.ambientSettings
+    : (p.ambient && typeof p.ambient === 'object' ? p.ambient : {});
+  const sourceHemi = sourceAmbient.hemi && typeof sourceAmbient.hemi === 'object' ? sourceAmbient.hemi : {};
+  const sourcePost = p.post && typeof p.post === 'object' ? p.post : {};
+  const enumValue = (value, allowed, fallback) => allowed.includes(value) ? value : fallback;
+  const vector3 = (value, fallback, min, max) => fallback.map((v, i) => clamp(value?.[i], min, max, v));
+  const look = enumValue(p.look, LOOK_PRESETS, 'stylized_forest_day');
+  const rawHours = Number(p.timeOfDayHours ?? (typeof p.timeOfDay === 'number' ? p.timeOfDay : NaN));
+  const timeOfDayHours = Number.isFinite(rawHours) ? ((rawHours % 24) + 24) % 24 : ({ dawn: 6, day: 12, dusk: 18, night: 0, overcast: 12 })[timeOfDay];
+  const quality = enumValue(String(p.quality || 'auto').toLowerCase(), QUALITY_LEVELS, 'auto');
+  const skyMode = enumValue(sourceSky.mode, ['procedural', 'gradient', 'hdri'], 'procedural');
+  const fogMode = enumValue(sourceFog.mode, ['none', 'exp2', 'height'], fogDensity > 0 ? 'exp2' : 'none');
+  const post = {
+    aa: enumValue(sourcePost.aa, ['none', 'smaa', 'fxaa', 'msaa'], 'smaa'),
+    ssao: { on: Boolean(sourcePost.ssao?.on), radius: clamp(sourcePost.ssao?.radius, 0, 3, 0.6), intensity: clamp(sourcePost.ssao?.intensity, 0, 3, 1) },
+    bloom: { on: Boolean(sourcePost.bloom?.on), threshold: clamp(sourcePost.bloom?.threshold, 0, 2, 0.85), strength: clamp(sourcePost.bloom?.strength, 0, 2, 0.35), radius: clamp(sourcePost.bloom?.radius, 0, 1, 0.6) },
+    godrays: { on: Boolean(sourcePost.godrays?.on), density: clamp(sourcePost.godrays?.density, 0, 1, 0.8), weight: clamp(sourcePost.godrays?.weight, 0, 1, 0.35), decay: clamp(sourcePost.godrays?.decay, 0, 1, 0.95) },
+    vignette: { on: Boolean(sourcePost.vignette?.on), offset: clamp(sourcePost.vignette?.offset, 0, 1, 0.3), darkness: clamp(sourcePost.vignette?.darkness, 0, 1, 0.35) },
+    grade: { saturation: clamp(sourcePost.grade?.saturation, 0, 2, 1.15), contrast: clamp(sourcePost.grade?.contrast, 0, 2, 1.05), temperature: clamp(sourcePost.grade?.temperature, -1, 1, 0.08), tint: clamp(sourcePost.grade?.tint, -1, 1, 0), lift: vector3(sourcePost.grade?.lift, [0, 0, 0], -1, 1), gamma: vector3(sourcePost.grade?.gamma, [1, 1, 1], 0, 2), gain: vector3(sourcePost.grade?.gain, [1, 1, 1], 0, 2) },
+    dof: { on: Boolean(sourcePost.dof?.on), focus: clamp(sourcePost.dof?.focus, 0, 1000, 25), aperture: clamp(sourcePost.dof?.aperture, 0, 0.01, 0.0004), maxBlur: clamp(sourcePost.dof?.maxBlur, 0, 0.1, 0.01) },
+  };
+
   return {
     params: {
       timeOfDay,
@@ -140,6 +169,34 @@ export function validate(rawParams = {}, rawSeed = null) {
       ambient,
       ambientColor,
       seed,
+      version: 1,
+      look,
+      timeOfDayHours,
+      renderer: {
+        toneMapping: enumValue(p.renderer?.toneMapping, ['ACES', 'Neutral', 'Reinhard', 'Off'], 'ACES'),
+        exposure: clamp(p.renderer?.exposure, 0.1, 3, 1),
+        shadowType: enumValue(p.renderer?.shadowType, ['PCFSoft', 'VSM'], 'PCFSoft'),
+        pixelRatioCap: clamp(p.renderer?.pixelRatioCap, 1, 2, 2),
+      },
+      sky: {
+        mode: skyMode,
+        sunElevation: clamp(sourceSky.sunElevation, -90, 90, 28),
+        sunAzimuth: clamp(sourceSky.sunAzimuth, 0, 360, 140),
+        turbidity: clamp(sourceSky.turbidity, 1, 20, 4),
+        rayleigh: clamp(sourceSky.rayleigh, 0, 4, 1.5),
+        mieCoefficient: clamp(sourceSky.mieCoefficient, 0, 0.1, 0.005),
+        mieDirectionalG: clamp(sourceSky.mieDirectionalG, 0, 0.99, 0.8),
+        hdriAssetId: typeof sourceSky.hdriAssetId === 'string' ? sourceSky.hdriAssetId : null,
+        horizonColor: sanitizeHexColor(sourceSky.horizonColor, skyColor),
+      },
+      clouds: { on: Boolean(p.clouds?.on), coverage: clamp(p.clouds?.coverage, 0, 1, 0.45), softness: clamp(p.clouds?.softness, 0, 1, 0.6), speed: clamp(p.clouds?.speed, 0, 1, 0.02), height: clamp(p.clouds?.height, 1, 10000, 400), color: sanitizeHexColor(p.clouds?.color, '#ffffff') },
+      sun: { color: typeof sourceSun.color === 'string' ? sourceSun.color : 'auto', kelvin: clamp(sourceSun.kelvin, 1000, 20000, 5200), intensity: clamp(sourceSun.intensity ?? sunIntensity, 0, 10, sunIntensity), castShadow: sourceSun.castShadow !== false, shadow: { mapSize: Math.round(clamp(sourceSun.shadow?.mapSize, 512, 4096, 2048)), distance: clamp(sourceSun.shadow?.distance, 1, 1000, 120), bias: clamp(sourceSun.shadow?.bias, -0.01, 0.01, -0.0004), normalBias: clamp(sourceSun.shadow?.normalBias, 0, 1, 0.05), cascades: Math.round(clamp(sourceSun.shadow?.cascades, 1, 4, 1)) } },
+      ambient,
+      ambientSettings: { ibl: Boolean(sourceAmbient.ibl), iblIntensity: clamp(sourceAmbient.iblIntensity, 0, 3, 0.9), hemi: { sky: sanitizeHexColor(sourceHemi.sky, '#9ec8ff'), ground: sanitizeHexColor(sourceHemi.ground, '#6b5a3a'), intensity: clamp(sourceHemi.intensity, 0, 3, ambient * 0.75) } },
+      fog: { color: typeof sourceFog.color === 'string' ? sourceFog.color : fogColor, mode: fogMode, density: clamp(sourceFog.density ?? fogDensity, 0, 0.05, fogDensity), heightFalloff: clamp(sourceFog.heightFalloff, 0, 2, 0.05), baseHeight: clamp(sourceFog.baseHeight, -10000, 10000, 0) },
+      post,
+      wind: { direction: vector3(p.wind?.direction, [1, 0, 0.3], -1, 1), strength: clamp(p.wind?.strength, 0, 10, 1), gustiness: clamp(p.wind?.gustiness, 0, 1, 0.4) },
+      quality,
     },
     warnings,
   };

@@ -88,6 +88,11 @@ export async function computeWorldChecksum(worldData) {
 
 export function computeWorldCounts(worldData) {
   const objects = Array.isArray(worldData.objects) ? worldData.objects : [];
+  const assetsByType = (worldData.assets || []).reduce((counts, asset) => {
+    const type = asset.type || 'model';
+    counts[type] = (counts[type] || 0) + 1;
+    return counts;
+  }, {});
   return {
     objects: objects.filter((o) => o.type !== 'group' && o.type !== 'building').length,
     groups: objects.filter((o) => o.type === 'group').length,
@@ -99,6 +104,7 @@ export function computeWorldCounts(worldData) {
       ? Object.keys(worldData.cellIndex).length
       : 0,
     assets: Array.isArray(worldData.assets) ? worldData.assets.length : 0,
+    assetsByType,
     materials: Array.isArray(worldData.materials) ? worldData.materials.length : 0,
     lights: Array.isArray(worldData.lights) ? worldData.lights.length : 0,
     spawnPoints: Array.isArray(worldData.spawnPoints) ? worldData.spawnPoints.length : 0,
@@ -121,6 +127,10 @@ export async function buildManifest(worldData) {
     assets: (worldData.assets || []).map((a) => ({
       assetId: a.assetId,
       path: a.path,
+      ...(a.type ? { type: a.type } : {}),
+      ...(a.hash ? { hash: a.hash } : {}),
+      ...(a.mimeType ? { mimeType: a.mimeType } : {}),
+      ...(Number.isFinite(a.byteLength) ? { byteLength: a.byteLength } : {}),
     })),
     checksum,
   };
@@ -148,7 +158,12 @@ export async function verifyManifest(worldData, manifest) {
   const actualCounts = computeWorldCounts(worldData);
   const mCounts = manifest.counts || {};
   for (const key of Object.keys(actualCounts)) {
-    const expectedVal = mCounts[key] ?? 0;
+    if (!Object.hasOwn(mCounts, key)) continue;
+    const expectedVal = mCounts[key];
+    if (key === 'assetsByType') {
+      if (JSON.stringify(expectedVal) !== JSON.stringify(actualCounts[key])) errors.push('Sai counts.assetsByType trong Manifest.');
+      continue;
+    }
     if (expectedVal !== actualCounts[key]) {
       errors.push(
         `Sai counts.${key} trong Manifest: ${expectedVal} ≠ thực tế ${actualCounts[key]}.`
@@ -296,9 +311,10 @@ export async function parseAndValidateWorldJSONAsync(jsonText) {
 }
 
 const ASSET_DB_NAME = 'world-editor-assets-db';
-const ASSET_DB_VERSION = 2;
+const ASSET_DB_VERSION = 3;
 const ASSET_STORE_NAME = 'assetBundles';
 const SHARED_RESOURCE_STORE = 'sharedResources';
+const CONTENT_BLOB_STORE = 'contentBlobs';
 
 function openAssetDB() {
   return new Promise((resolve, reject) => {
@@ -315,9 +331,50 @@ function openAssetDB() {
       if (!db.objectStoreNames.contains(SHARED_RESOURCE_STORE)) {
         db.createObjectStore(SHARED_RESOURCE_STORE, { keyPath: 'resourceKey' });
       }
+      if (!db.objectStoreNames.contains(CONTENT_BLOB_STORE)) {
+        db.createObjectStore(CONTENT_BLOB_STORE, { keyPath: 'hash' });
+      }
     };
     req.onsuccess = () => resolve(req.result);
     req.onerror = () => reject(req.error || new Error('Không mở được IndexedDB.'));
+  });
+}
+
+export async function saveContentBlobToIDB({ hash, buffer, mimeType = 'application/octet-stream', name = '' }) {
+  if (typeof indexedDB === 'undefined') throw new Error('IndexedDB không khả dụng; không thể lưu nội dung Asset nhị phân.');
+  if (!/^[a-f0-9]{64}$/i.test(hash || '')) throw new Error('Hash SHA-256 của blob không hợp lệ.');
+  const db = await openAssetDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(CONTENT_BLOB_STORE, 'readwrite');
+    tx.objectStore(CONTENT_BLOB_STORE).put({ hash: hash.toLowerCase(), buffer, mimeType, name, savedAt: Date.now() });
+    tx.oncomplete = () => { db.close(); resolve(true); };
+    tx.onerror = () => { db.close(); reject(tx.error || new Error('Không lưu được blob Asset.')); };
+  });
+}
+
+export async function getContentBlobFromIDB(hash) {
+  if (typeof indexedDB === 'undefined' || !hash) return null;
+  const db = await openAssetDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(CONTENT_BLOB_STORE, 'readonly');
+    const req = tx.objectStore(CONTENT_BLOB_STORE).get(String(hash).toLowerCase());
+    req.onsuccess = () => {
+      const record = req.result;
+      db.close();
+      resolve(record ? { ...record, blob: new Blob([record.buffer], { type: record.mimeType }) } : null);
+    };
+    req.onerror = () => { db.close(); reject(req.error || new Error('Không đọc được blob Asset.')); };
+  });
+}
+
+export async function deleteContentBlobFromIDB(hash) {
+  if (typeof indexedDB === 'undefined' || !hash) return false;
+  const db = await openAssetDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(CONTENT_BLOB_STORE, 'readwrite');
+    tx.objectStore(CONTENT_BLOB_STORE).delete(String(hash).toLowerCase());
+    tx.oncomplete = () => { db.close(); resolve(true); };
+    tx.onerror = () => { db.close(); reject(tx.error || new Error('Không xóa được blob Asset.')); };
   });
 }
 
@@ -1407,6 +1464,58 @@ export function isPhysicalDeleteSupported() {
     typeof window !== 'undefined' &&
     typeof window.showDirectoryPicker === 'function'
   );
+}
+
+const LOCAL_ASSET_FOLDER_DB = 'world-editor-local-asset-folder-db';
+const LOCAL_ASSET_FOLDER_STORE = 'directoryHandles';
+const LOCAL_ASSET_FOLDER_KEY = 'primary-assets-folder';
+
+function openLocalAssetFolderDB() {
+  return new Promise((resolve, reject) => {
+    if (typeof indexedDB === 'undefined') {
+      reject(new Error('IndexedDB không khả dụng để lưu quyền thư mục.'));
+      return;
+    }
+    const request = indexedDB.open(LOCAL_ASSET_FOLDER_DB, 1);
+    request.onupgradeneeded = () => {
+      if (!request.result.objectStoreNames.contains(LOCAL_ASSET_FOLDER_STORE)) {
+        request.result.createObjectStore(LOCAL_ASSET_FOLDER_STORE);
+      }
+    };
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error || new Error('Không mở được kho quyền thư mục.'));
+  });
+}
+
+export async function saveLocalAssetsFolderHandle(handle) {
+  if (!handle) throw new Error('Folder handle không hợp lệ.');
+  const db = await openLocalAssetFolderDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(LOCAL_ASSET_FOLDER_STORE, 'readwrite');
+    tx.objectStore(LOCAL_ASSET_FOLDER_STORE).put(handle, LOCAL_ASSET_FOLDER_KEY);
+    tx.oncomplete = () => { db.close(); resolve(true); };
+    tx.onerror = () => { db.close(); reject(tx.error || new Error('Không lưu được quyền thư mục.')); };
+  });
+}
+
+export async function getLocalAssetsFolderHandle() {
+  const db = await openLocalAssetFolderDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(LOCAL_ASSET_FOLDER_STORE, 'readonly');
+    const request = tx.objectStore(LOCAL_ASSET_FOLDER_STORE).get(LOCAL_ASSET_FOLDER_KEY);
+    request.onsuccess = () => { db.close(); resolve(request.result || null); };
+    request.onerror = () => { db.close(); reject(request.error || new Error('Không đọc được quyền thư mục.')); };
+  });
+}
+
+export async function clearLocalAssetsFolderHandle() {
+  const db = await openLocalAssetFolderDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(LOCAL_ASSET_FOLDER_STORE, 'readwrite');
+    tx.objectStore(LOCAL_ASSET_FOLDER_STORE).delete(LOCAL_ASSET_FOLDER_KEY);
+    tx.oncomplete = () => { db.close(); resolve(true); };
+    tx.onerror = () => { db.close(); reject(tx.error || new Error('Không xóa được quyền thư mục.')); };
+  });
 }
 
 export async function deletePhysicalFileFromDirectoryHandle(

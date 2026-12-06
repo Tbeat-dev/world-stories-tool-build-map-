@@ -7,6 +7,7 @@
  */
 
 import * as THREE from 'three';
+import { getContentBlobFromIDB } from './storage.js';
 
 const THUMB_DB_NAME = 'world-editor-thumbnails-db';
 const THUMB_DB_VERSION = 1;
@@ -202,6 +203,27 @@ export class ThumbnailManager {
   }
 
   async _renderAssetThumbnail(asset) {
+    if (asset.type === 'texture') {
+      const record = await getContentBlobFromIDB(asset.hash);
+      if (!record?.blob) return null;
+      let bitmap;
+      try {
+        bitmap = await createImageBitmap(record.blob);
+        const canvas = document.createElement('canvas');
+        canvas.width = 128;
+        canvas.height = 128;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) return null;
+        const scale = Math.min(128 / bitmap.width, 128 / bitmap.height);
+        const width = Math.max(1, Math.round(bitmap.width * scale));
+        const height = Math.max(1, Math.round(bitmap.height * scale));
+        ctx.drawImage(bitmap, (128 - width) / 2, (128 - height) / 2, width, height);
+        return canvas.toDataURL('image/png');
+      } finally {
+        bitmap?.close?.();
+      }
+    }
+
     const modelClone = await this.viewport.acquireTempModelForThumbnail(asset);
     if (!modelClone) return null;
 

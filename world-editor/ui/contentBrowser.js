@@ -4,17 +4,29 @@
  * the slide-up #content-drawer overlay so thumbnail cache & listeners stay 100% intact.
  */
 
-import { CreateObjectCommand } from '../commands.js';
+import { CreateObjectCommand, SetEnvironmentCommand, UpdateObjectCommand } from '../commands.js';
 import { validateWorld } from '../validation.js';
 import { ICONS, STRINGS } from '../strings.js';
+import { getLocalAssetsFolderHandle } from '../storage.js';
 
 const CB_THUMB_SIZE_KEY = 'tbeat_ue5_cb_thumb_v1';
 
 function dirnameOfPath(pathStr) {
   if (!pathStr || typeof pathStr !== 'string') return '';
+  // Content-addressed blobs use an asset:// URI, not a user-visible folder.
+  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(pathStr)) return '';
   const clean = pathStr.replace(/\\/g, '/').replace(/^\/+/, '');
   const idx = clean.lastIndexOf('/');
   return idx > 0 ? clean.slice(0, idx) : '';
+}
+
+function assetFolder(asset) {
+  return dirnameOfPath(asset?.metadata?.sourcePath || asset?.source?.path || asset?.path);
+}
+
+function isAssetDraggable(asset) {
+  return !asset?.type || asset.type === 'model' || asset.type === 'audio' ||
+    (asset.type === 'texture' && asset.usage === 'Panorama (bầu trời)');
 }
 
 export class ContentBrowserController {
@@ -28,6 +40,8 @@ export class ContentBrowserController {
     this.logLevelFilter = 'all';
     this.logSearchQuery = '';
     this.logEntries = [];
+    this.localAssetsFolderHandle = null;
+    this.localAssetsFolderPermission = 'prompt';
 
     try {
       const savedSize = Number(localStorage.getItem(CB_THUMB_SIZE_KEY));
@@ -45,6 +59,9 @@ export class ContentBrowserController {
       panelAssets: document.getElementById('panel-assets'),
       btnCbImport: document.getElementById('btn-cb-import'),
       menuCbImport: document.getElementById('menu-cb-import'),
+      btnCbLocalFolder: document.getElementById('btn-cb-local-folder'),
+      menuCbLocalFolder: document.getElementById('menu-cb-local-folder'),
+      localFolderStatus: document.getElementById('cb-local-folder-status'),
       btnCbSaveAll: document.getElementById('btn-cb-save-all'),
       btnCbBack: document.getElementById('btn-cb-back'),
       btnCbForward: document.getElementById('btn-cb-forward'),
@@ -75,6 +92,33 @@ export class ContentBrowserController {
     this._bindDrawer();
     this._bindOutputLog();
     this._bindStatusBarCmd();
+    this._restoreLocalAssetsFolder();
+  }
+
+  async _restoreLocalAssetsFolder() {
+    try {
+      const handle = await getLocalAssetsFolderHandle();
+      if (!handle) return;
+      const permission = await handle.queryPermission({ mode: 'readwrite' });
+      this.ui._grantedDirHandle = permission === 'granted' ? handle : null;
+      this.setLocalAssetsFolder(handle, permission);
+    } catch (error) {
+      this.ui.logConsole('warn', `Không khôi phục được thư mục Assets cục bộ: ${error.message}`);
+    }
+  }
+
+  setLocalAssetsFolder(handle, permission = 'prompt') {
+    this.localAssetsFolderHandle = handle || null;
+    this.localAssetsFolderPermission = permission;
+    if (this.el?.localFolderStatus) {
+      this.el.localFolderStatus.textContent = handle
+        ? `${handle.name}${permission === 'granted' ? '' : ' · cần cấp quyền'}`
+        : 'Chưa kết nối thư mục';
+      this.el.localFolderStatus.title = handle
+        ? `Thư mục local: ${handle.name}; quyền: ${permission}`
+        : 'Chọn thư mục Assets trên máy để import hoặc xuất gói project.';
+    }
+    this.el?.btnCbLocalFolder?.classList.toggle('active', Boolean(handle));
   }
 
   _applyThumbSize() {
@@ -98,6 +142,10 @@ export class ContentBrowserController {
           action: () => this.ui.el.btnImportGlb?.click(),
         },
         {
+          label: 'Import Texture / Image...',
+          action: () => this.ui.el.btnImportTexture?.click(),
+        },
+        {
           label: 'Import Folder...',
           action: () => this.ui.el.btnImportFolder?.click(),
         },
@@ -112,6 +160,32 @@ export class ContentBrowserController {
                 : 'Tất cả Asset GLB mẫu đã có sẵn.'
             );
           },
+        },
+      ]);
+    });
+
+    this.el.btnCbLocalFolder?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      this.ui.menuBar?.togglePopover(this.el.btnCbLocalFolder, this.el.menuCbLocalFolder, () => [
+        {
+          label: this.localAssetsFolderHandle ? 'Change Local Assets Folder…' : 'Connect Local Assets Folder…',
+          action: () => this.ui.connectLocalAssetsFolder(),
+        },
+        {
+          label: 'Import from Connected Folder…',
+          disabled: !this.localAssetsFolderHandle,
+          action: () => this.ui.importFromLocalAssetsFolder(),
+        },
+        {
+          label: 'Export Project ZIP to Connected Folder',
+          disabled: !this.localAssetsFolderHandle,
+          action: () => this.ui.exportProjectPackageToLocalAssetsFolder(),
+        },
+        { sep: true },
+        {
+          label: 'Disconnect Local Folder',
+          disabled: !this.localAssetsFolderHandle,
+          action: () => this.ui.disconnectLocalAssetsFolder(),
         },
       ]);
     });
@@ -262,7 +336,7 @@ export class ContentBrowserController {
   _collectFolders(assets) {
     const folderCounts = new Map();
     for (const a of assets) {
-      const dir = dirnameOfPath(a.metadata?.sourcePath || a.path);
+      const dir = assetFolder(a);
       if (!dir) continue;
       const parts = dir.split('/');
       let acc = '';
@@ -341,7 +415,7 @@ export class ContentBrowserController {
 
     if (ui.el.assetCount) ui.el.assetCount.textContent = String(assets.length);
     if (ui.el.catCountAll) ui.el.catCountAll.textContent = String(assets.length);
-    if (ui.el.catCountModels) ui.el.catCountModels.textContent = String(assets.length);
+    if (ui.el.catCountModels) ui.el.catCountModels.textContent = String(assets.filter((asset) => !asset.type || asset.type === 'model').length);
 
     this._renderBreadcrumb();
     this._renderFolderTree(assets);
@@ -352,7 +426,7 @@ export class ContentBrowserController {
     const query = ui.assetSearchQuery;
     let filtered = assets.filter((a) => {
       if (this.currentFolder && this.currentFolder !== 'models') {
-        const dir = dirnameOfPath(a.metadata?.sourcePath || a.path);
+        const dir = assetFolder(a);
         if (!(dir === this.currentFolder || dir.startsWith(`${this.currentFolder}/`))) {
           return false;
         }
@@ -369,8 +443,10 @@ export class ContentBrowserController {
           tagMatch;
         if (!match) return false;
       }
-      if (ui.assetTypeFilter === 'gltf') return /\.gltf$/i.test(a.path);
-      if (ui.assetTypeFilter === 'glb') return /\.glb$/i.test(a.path);
+      if (ui.assetTypeFilter === 'gltf') return (!a.type || a.type === 'model') && /\.gltf$/i.test(a.path);
+      if (ui.assetTypeFilter === 'glb') return (!a.type || a.type === 'model') && /\.glb$/i.test(a.path);
+      if (ui.assetTypeFilter === 'model') return !a.type || a.type === 'model';
+      if (['texture', 'audio', 'hdr', 'material', 'heightmap', 'data'].includes(ui.assetTypeFilter)) return a.type === ui.assetTypeFilter;
       return true;
     });
 
@@ -403,12 +479,13 @@ export class ContentBrowserController {
 
     for (const asset of filtered) {
       const usageCount = ui.worldState.getAssetUsageCount(asset.assetId);
-      const loadState = ui.viewport.getAssetLoadState(asset.assetId);
+      const isModel = !asset.type || asset.type === 'model';
+      const loadState = isModel ? ui.viewport.getAssetLoadState(asset.assetId) : 'media';
 
       const card = document.createElement('div');
       card.className = 'asset-card';
       card.dataset.assetId = asset.assetId;
-      card.draggable = true;
+      card.draggable = isAssetDraggable(asset);
       const roleLabel = asset.role || 'prop';
       card.dataset.tooltip = `${asset.name} (${roleLabel} · ${asset.style || 'standard'})`;
       if (asset.assetId === ui.selectedAssetId) {
@@ -436,8 +513,15 @@ export class ContentBrowserController {
       countBadge.textContent = `${usageCount}`;
 
       const stateBadge = document.createElement('span');
-      stateBadge.className = `badge ${loadState} asset-state-chip`;
-      stateBadge.textContent = loadStateLabels[loadState] || 'Unloaded';
+      stateBadge.className = `badge ${isModel ? loadState : 'media-kind'} asset-state-chip`;
+      if (isModel) {
+        stateBadge.textContent = loadStateLabels[loadState] || 'Unloaded';
+      } else if (asset.type === 'texture') {
+        const [width, height] = asset.importMetadata?.dimensions || [];
+        stateBadge.textContent = width && height ? `${width} × ${height}` : 'Texture';
+      } else {
+        stateBadge.textContent = asset.type === 'audio' ? 'Audio' : asset.type;
+      }
 
       const overlayActions = document.createElement('div');
       overlayActions.className = 'asset-card-overlay-actions';
@@ -456,15 +540,30 @@ export class ContentBrowserController {
       const addBtn = document.createElement('button');
       addBtn.type = 'button';
       addBtn.innerHTML = ICONS.plus;
-      addBtn.dataset.tooltip = `Place ${asset.name}`;
-      addBtn.setAttribute('aria-label', `Place ${asset.name}`);
+
+      const isPanorama = asset.type === 'texture' && asset.usage === 'Panorama (bầu trời)';
+      addBtn.dataset.tooltip = isModel ? `Place ${asset.name}` : isPanorama ? `Use ${asset.name} as sky` : asset.type === 'audio' ? `Assign ${asset.name} to selected object` : `${asset.type} asset`;
+      addBtn.setAttribute('aria-label', addBtn.dataset.tooltip);
+      if (!isModel && !isPanorama && asset.type !== 'audio') addBtn.disabled = true;
       addBtn.addEventListener('click', (e) => {
         e.stopPropagation();
         ui.selectedAssetId = asset.assetId;
-        ui.commandManager.execute(
-          new CreateObjectCommand({ assetId: asset.assetId })
-        );
-        ui.menuBar?.recordRecentAsset(asset.assetId);
+        if (isModel) {
+          ui.commandManager.execute(new CreateObjectCommand({ assetId: asset.assetId }));
+          ui.menuBar?.recordRecentAsset(asset.assetId);
+        } else if (isPanorama) {
+          const current = ui.worldState.getEnvironment() || {};
+          ui.commandManager.execute(new SetEnvironmentCommand({ environment: { ...current, sky: { ...(current.sky || {}), mode: 'panorama', textureAssetId: asset.assetId, textureHash: asset.hash, rotation: 0, exposure: 1 }, ambientSettings: { ...(current.ambientSettings || {}), ibl: true } }, label: 'Assign Panorama Sky' }));
+          ui.showToast(`Đã gán ${asset.name} làm bầu trời.`);
+        } else if (asset.type === 'audio') {
+          const objectId = ui.worldState.getSelection()[0];
+          const object = objectId && ui.worldState.getObject(objectId);
+          if (!object || object.type !== 'object') { ui.showToast('Hãy chọn một Object để gán âm thanh.', true); return; }
+          const audioClass = asset.importSettings?.class || 'SFX';
+          if (audioClass === 'Music') { ui.showToast('Music được gán ở cấp World/Region, không phát như nguồn 3D.', true); return; }
+          ui.commandManager.execute(new UpdateObjectCommand({ objectId, patch: { audio: { assetId: asset.assetId, bus: ['SFX', 'Ambient', 'UI'].includes(audioClass) ? audioClass : 'SFX', class: audioClass, volume: 1, pitch: 1, loop: false, autoplay: false, spatial: true, distanceModel: 'inverse', refDistance: 5, maxDistance: 80, rolloff: 1, cullBeyondMax: true, cone: { inner: 360, outer: 360, outerGain: 0 }, trigger: { mode: 'manual', radius: 0, event: '', cooldown: 0.5, oneShot: true }, randomPitch: 0, randomVolume: 0, priority: 50 } } }));
+          ui.showToast(`Đã gán ${asset.name} cho ${object.name}.`);
+        }
       });
 
       const delBtn = document.createElement('button');
@@ -508,6 +607,7 @@ export class ContentBrowserController {
 
       card.addEventListener('dblclick', (e) => {
         if (e.target?.closest('.asset-card-overlay-actions')) return;
+        if (!isModel) { ui.showToast('Asset media không thể được đặt như model.', true); return; }
         ui.selectedAssetId = asset.assetId;
         const pos = ui.viewport.getViewCenterGroundPos?.() || [0, 0, 0];
         ui.commandManager.execute(

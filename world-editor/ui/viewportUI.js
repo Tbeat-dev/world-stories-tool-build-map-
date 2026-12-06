@@ -6,7 +6,7 @@
  * Stats Overlay chip, Empty Viewport Hint, and Content Browser -> Viewport Drag & Drop.
  */
 
-import { CreateObjectCommand } from '../commands.js';
+import { CreateObjectCommand, UpdateObjectCommand } from '../commands.js';
 import { ICONS } from '../strings.js';
 
 export class ViewportUIController {
@@ -229,7 +229,8 @@ export class ViewportUIController {
       surface.classList.add('drop-active');
       const assetId =
         this.ui._draggedAssetId || e.dataTransfer?.getData('application/x-tbeat-asset');
-      if (assetId) {
+      const asset = assetId && this.ui.worldState.getAsset(assetId);
+      if (asset?.type === 'model' || !asset?.type) {
         this.ui.viewport.previewAssetDropAtClientPos?.(assetId, e.clientX, e.clientY);
       }
     });
@@ -250,6 +251,29 @@ export class ViewportUIController {
       if (!assetId || !this.ui.worldState.hasAsset(assetId)) return;
 
       e.preventDefault();
+      const asset = this.ui.worldState.getAsset(assetId);
+      if (asset?.type === 'audio') {
+        const objectId = this.ui.viewport._pickObjectAt?.(e.clientX, e.clientY);
+        const object = objectId && this.ui.worldState.getObject(objectId);
+        const audioClass = asset.importSettings?.class || 'SFX';
+        if (!object || object.type !== 'object') {
+          this.ui.showToast('Thả Audio lên một Object trong Viewport để gán.', true);
+          return;
+        }
+        if (audioClass === 'Music') {
+          this.ui.showToast('Music được gán ở cấp World/Region, không phát như nguồn 3D.', true);
+          return;
+        }
+        try {
+          this.ui.commandManager.execute(new UpdateObjectCommand({ objectId, patch: { audio: { assetId, bus: ['SFX', 'Ambient', 'UI'].includes(audioClass) ? audioClass : 'SFX', class: audioClass, volume: 1, pitch: 1, loop: false, autoplay: false, spatial: true, distanceModel: 'inverse', refDistance: 5, maxDistance: 80, rolloff: 1, cullBeyondMax: true, cone: { inner: 360, outer: 360, outerGain: 0 }, trigger: { mode: 'manual', radius: 0, event: '', cooldown: 0.5, oneShot: true }, randomPitch: 0, randomVolume: 0, priority: 50 } } }));
+          this.ui.showToast(`Đã gán ${asset.name} cho ${object.name}.`);
+        } catch (error) { this.ui.showToast(error.message, true); }
+        return;
+      }
+      if (asset?.type && asset.type !== 'model') {
+        this.ui.showToast('Asset này không thể đặt trong Viewport. Dùng Details hoặc panel Environment để gán.', true);
+        return;
+      }
       const pos =
         this.ui.viewport.getDropWorldPosition?.(e.clientX, e.clientY) || [0, 0, 0];
       try {

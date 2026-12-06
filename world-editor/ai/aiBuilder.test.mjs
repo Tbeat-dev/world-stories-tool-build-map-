@@ -76,6 +76,15 @@ test('Asset Catalog excludes file paths and World Summary omits objects array', 
   assert.notEqual(ws.getAsset('asset_tree_001').footprintRadius, 2.5);
 });
 
+test('AI Builder does not receive imported PNG/Cubemap textures as placement assets', () => {
+  const catalog = buildAssetCatalogForLLM([
+    { assetId: 'model_tree', name: 'tree_001', type: 'model', path: 'models/tree.glb' },
+    { assetId: 'texture_cubemap', name: 'Cubemap_Sky.png', type: 'texture', usage: 'Cubemap', path: 'asset://sha256/abc123' },
+  ]);
+  assert.deepEqual(catalog.map((asset) => asset.assetId), ['model_tree']);
+  assert.equal(catalog.some((asset) => asset.type === 'texture' || asset.name.includes('Cubemap')), false);
+});
+
 test('validateBuildPlan enforces op limit, scale > 0, finite numbers, unknown assets, and XSS guards', () => {
   const { ws } = createSeededState();
 

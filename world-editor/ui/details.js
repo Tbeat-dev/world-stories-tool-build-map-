@@ -31,6 +31,7 @@ import { GENERATOR_REGISTRY, getDefaultGeneratorParams } from '../ai/generators/
 import { isAiObject, isEditedAiObject } from '../ai/provenance.js';
 import { isProceduralObject } from '../state.js';
 import { ICONS, STRINGS, resolveCssVarHex } from '../strings.js';
+import { getContentBlobFromIDB } from '../storage.js';
 
 const DETAILS_ACCORDION_KEY = 'tbeat_ue5_details_acc_v1';
 
@@ -484,6 +485,67 @@ export class DetailsController {
     if (isProc) {
       const procAcc = this._buildProceduralSection(obj);
       if (procAcc) body.appendChild(procAcc);
+    }
+
+    if (obj.type === 'object') {
+      const audioAcc = this._buildAccordion('audio', 'Audio Source', (accBody) => {
+        const audioAssets = ws.getAssets().filter((asset) => asset.type === 'audio');
+        if (!audioAssets.length) {
+          const hint = document.createElement('div');
+          hint.className = 'inspector-empty';
+          hint.textContent = 'Import an audio asset to add a source.';
+          accBody.appendChild(hint);
+          return;
+        }
+        const current = obj.audio || {};
+        const row = document.createElement('div');
+        row.className = 'field-row';
+        const select = document.createElement('select');
+        select.setAttribute('aria-label', 'Audio asset');
+        select.innerHTML = `<option value="">No audio source</option>${audioAssets.map((asset) => `<option value="${ui._escape(asset.assetId)}"${asset.assetId === current.assetId ? ' selected' : ''}>${ui._escape(asset.name)}</option>`).join('')}`;
+        const commit = (patch) => ui.commandManager.execute(new UpdateObjectCommand({ objectId: obj.objectId, patch: { audio: { assetId: current.assetId, class: current.class || 'SFX', volume: current.volume ?? 1, loop: Boolean(current.loop), spatial: current.spatial !== false, refDistance: current.refDistance ?? 1, maxDistance: current.maxDistance ?? 40, ...patch } } }));
+        select.addEventListener('change', () => {
+          if (!select.value) ui.commandManager.execute(new UpdateObjectCommand({ objectId: obj.objectId, patch: { audio: null } }));
+          else ui.commandManager.execute(new UpdateObjectCommand({ objectId: obj.objectId, patch: { audio: { assetId: select.value, class: current.class || 'SFX', volume: current.volume ?? 1, loop: Boolean(current.loop), spatial: current.spatial !== false, refDistance: current.refDistance ?? 1, maxDistance: current.maxDistance ?? 40 } } }));
+        });
+        row.appendChild(select);
+        accBody.appendChild(row);
+        if (!current.assetId) return;
+        const previewRow = document.createElement('div');
+        previewRow.className = 'field-row';
+        const previewButton = document.createElement('button');
+        previewButton.type = 'button';
+        previewButton.textContent = 'Preview Audio';
+        previewButton.addEventListener('click', async () => {
+          const audioAsset = ws.getAsset(current.assetId);
+          if (!audioAsset?.hash) { ui.showToast('Audio blob không có trong thư viện.', true); return; }
+          try {
+            ui._audioPreview?.pause?.();
+            if (ui._audioPreviewUrl) URL.revokeObjectURL(ui._audioPreviewUrl);
+            const record = await getContentBlobFromIDB(audioAsset.hash);
+            if (!record?.blob) throw new Error('Không tìm thấy audio blob.');
+            const url = URL.createObjectURL(record.blob);
+            const player = new Audio(url);
+            ui._audioPreview = player;
+            ui._audioPreviewUrl = url;
+            player.addEventListener('ended', () => { if (ui._audioPreview === player) { URL.revokeObjectURL(url); ui._audioPreview = null; ui._audioPreviewUrl = null; } }, { once: true });
+            await player.play();
+          } catch (error) { ui.showToast(`Không phát được audio preview: ${error.message}`, true); }
+        });
+        previewRow.appendChild(previewButton);
+        accBody.appendChild(previewRow);
+        const controls = document.createElement('div');
+        controls.className = 'form-grid-2 field-row';
+        controls.innerHTML = `<label>Volume<input type="number" min="0" max="2" step="0.05" value="${Number(current.volume ?? 1)}" aria-label="Audio volume" /></label><label>Class<select aria-label="Audio class"><option>SFX</option><option>Ambient</option><option>Music</option><option>UI</option><option>Voice</option></select></label><label class="checkbox-field"><input type="checkbox" ${current.loop ? 'checked' : ''}/> Loop</label><label class="checkbox-field"><input type="checkbox" ${current.spatial !== false ? 'checked' : ''}/> Spatial</label>`;
+        const [volume, audioClass, loop, spatial] = [controls.querySelector('input[type=number]'), controls.querySelector('select'), ...controls.querySelectorAll('input[type=checkbox]')];
+        audioClass.value = current.class || 'SFX';
+        volume.addEventListener('change', () => commit({ volume: Math.max(0, Math.min(2, Number(volume.value) || 0)) }));
+        audioClass.addEventListener('change', () => commit({ class: audioClass.value }));
+        loop.addEventListener('change', () => commit({ loop: loop.checked }));
+        spatial.addEventListener('change', () => commit({ spatial: spatial.checked }));
+        accBody.appendChild(controls);
+      }, { searchTerms: 'audio sound source volume loop spatial ambient music' });
+      if (audioAcc) body.appendChild(audioAcc);
     }
 
     // 2. Rendering Section
@@ -1119,6 +1181,7 @@ export class DetailsController {
     card.innerHTML = `
       <div class="accordion-header"><span>Environment</span></div>
       <div class="accordion-body">
+        <div id="env-sky-drop" class="field-row" tabindex="0" aria-label="Drop panorama texture here" style="border:1px dashed var(--border-color);padding:8px;border-radius:4px;">Sky: ${ui._escape(env.sky?.textureAssetId ? (ui.worldState.getAsset(env.sky.textureAssetId)?.name || 'Missing asset') : env.sky?.mode || 'Procedural')} · Drop panorama here</div>
         <div class="field-row">
           <div class="input-prefix-wrap" data-tooltip="Look preset">
             <span class="input-prefix">Look</span>
@@ -1196,6 +1259,29 @@ export class DetailsController {
         </div>
       </div>
     `;
+
+    const skyDrop = card.querySelector('#env-sky-drop');
+    skyDrop?.addEventListener('dragover', (event) => {
+      const assetId = event.dataTransfer?.getData('application/x-tbeat-asset') || ui._draggedAssetId;
+      const asset = assetId && ui.worldState.getAsset(assetId);
+      if (asset?.type === 'texture' && asset.usage === 'Panorama (bầu trời)') {
+        event.preventDefault();
+        skyDrop.classList.add('drop-active');
+      }
+    });
+    skyDrop?.addEventListener('dragleave', () => skyDrop.classList.remove('drop-active'));
+    skyDrop?.addEventListener('drop', (event) => {
+      event.preventDefault();
+      skyDrop.classList.remove('drop-active');
+      const assetId = event.dataTransfer?.getData('application/x-tbeat-asset') || ui._draggedAssetId;
+      const asset = assetId && ui.worldState.getAsset(assetId);
+      if (!asset || asset.type !== 'texture' || asset.usage !== 'Panorama (bầu trời)') {
+        ui.showToast('Sky chỉ nhận texture Panorama (bầu trời).', true);
+        return;
+      }
+      const current = ui.worldState.getEnvironment() || {};
+      ui.commandManager.execute(new SetEnvironmentCommand({ environment: { ...current, sky: { ...(current.sky || {}), mode: 'panorama', textureAssetId: asset.assetId, textureHash: asset.hash, rotation: 0, exposure: 1 }, ambientSettings: { ...(current.ambientSettings || {}), ibl: true } }, label: 'Assign Panorama Sky' }));
+    });
 
     const lookValues = {
       stylized_forest_day: { elevation: 28, azimuth: 140, sun: 3, ambient: 0.75, fog: 0.008, mode: 'height', color: '#ffd89a' },

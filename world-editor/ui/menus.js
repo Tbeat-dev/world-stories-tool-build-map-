@@ -324,6 +324,10 @@ export class MenuBarController {
             action: () => this.ui.el.btnImportGlb?.click(),
           },
           {
+            label: 'Import Texture / Image...',
+            action: () => this.ui.el.btnImportTexture?.click(),
+          },
+          {
             label: 'Import Folder...',
             action: () => this.ui.el.btnImportFolder?.click(),
           },
@@ -336,6 +340,10 @@ export class MenuBarController {
             label: 'Export Open World .zip',
             disabled: !this.ui.worldState.isOpenWorld,
             action: () => this.ui.exportWorldZip(),
+          },
+          {
+            label: 'Export Project Package (.zip)',
+            action: () => this.ui.exportWorldProjectPackage(),
           },
           {
             label: 'Load world.json...',
@@ -763,6 +771,7 @@ export class MenuBarController {
       { label: 'Checkpoints...', action: () => this.ui.openCheckpointsModal() },
       { label: 'Export world.json', action: () => this.ui.exportWorldJson() },
       { label: 'Export Open World .zip', disabled: !this.ui.worldState.isOpenWorld, action: () => this.ui.exportWorldZip() },
+      { label: 'Export Project Package (.zip)', action: () => this.ui.exportWorldProjectPackage() },
       { sep: true },
       { label: 'Reset Layout', action: () => this.ui.layoutManager?.resetLayout() },
       { label: 'Editor Preferences...', disabled: true, tooltip: 'Sắp có' },

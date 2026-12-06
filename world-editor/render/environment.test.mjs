@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as THREE from 'three';
-import { applyRendererLook, sunDirection } from './environment.js';
+import { applyRendererLook, EnvironmentRenderer, sunDirection } from './environment.js';
 import { validate } from '../ai/generators/environment.js';
 
 test('environment generator preserves legacy fields and clamps Look Dev settings', () => {
@@ -46,4 +46,28 @@ test('renderer look applies sRGB, bounded pixel ratio, and supported tone mappin
   assert.equal(renderer.toneMapping, THREE.NeutralToneMapping);
   assert.equal(renderer.toneMappingExposure, 1.3);
   assert.deepEqual(calls, [1]);
+});
+
+test('world sync after adding an object preserves the loaded panorama background', () => {
+  const scene = new THREE.Scene();
+  const renderer = {
+    setPixelRatio() {},
+    shadowMap: {},
+  };
+  const sun = new THREE.DirectionalLight();
+  const hemi = new THREE.HemisphereLight();
+  const environmentRenderer = new EnvironmentRenderer(scene, renderer, sun, hemi);
+  const panorama = new THREE.Texture();
+  environmentRenderer._panoramaTexture = panorama;
+  environmentRenderer._skyLoadKey = 'sky-hash:0:1:false';
+  scene.background = panorama;
+
+  environmentRenderer.sync({
+    sky: { mode: 'panorama', textureHash: 'sky-hash', rotation: 0, exposure: 1 },
+    ambientSettings: { ibl: false },
+  });
+
+  assert.equal(scene.background, panorama);
+  environmentRenderer.dispose();
+  panorama.dispose();
 });

@@ -388,7 +388,8 @@ export class Viewport {
       this.scene,
       this.renderer,
       this._dirLight,
-      this._hemiLight
+      this._hemiLight,
+      this.worldState
     );
     this._setupControls();
 

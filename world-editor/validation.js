@@ -430,6 +430,9 @@ export function validateWorld(worldSnapshot) {
     if (typeof asset.path !== 'string' || !asset.path.trim()) {
       errors.push(`Asset "${asset.assetId}" thiếu path.`);
     }
+    if (asset.type !== undefined && !['model', 'texture', 'audio', 'hdr', 'material', 'heightmap', 'data'].includes(asset.type)) errors.push(`Asset "${asset.assetId}" có type không hợp lệ.`);
+    if (asset.hash !== undefined && (typeof asset.hash !== 'string' || !/^[a-f0-9]{64}$/i.test(asset.hash))) errors.push(`Asset "${asset.assetId}" có hash SHA-256 không hợp lệ.`);
+    if (asset.byteLength !== undefined && (!Number.isSafeInteger(asset.byteLength) || asset.byteLength < 0)) errors.push(`Asset "${asset.assetId}" có byteLength không hợp lệ.`);
     if (asset.tags !== undefined && (!Array.isArray(asset.tags) || asset.tags.some((t) => typeof t !== 'string'))) {
       errors.push(`Asset "${asset.assetId}" có tags không hợp lệ.`);
     }
@@ -613,12 +616,20 @@ export function validateWorld(worldSnapshot) {
       }
       const sky = environment.sky;
       if (sky && typeof sky === 'object') {
-        if (sky.mode !== undefined && !['procedural', 'gradient', 'hdri'].includes(sky.mode)) errors.push('environment.sky.mode không hợp lệ.');
+        if (sky.mode !== undefined && !['procedural', 'gradient', 'hdri', 'panorama', 'cubemap'].includes(sky.mode)) errors.push('environment.sky.mode không hợp lệ.');
         checkRange(sky.sunElevation, -90, 90, 'sky.sunElevation');
         checkRange(sky.sunAzimuth, 0, 360, 'sky.sunAzimuth');
         checkRange(sky.turbidity, 1, 20, 'sky.turbidity');
         checkRange(sky.rayleigh, 0, 4, 'sky.rayleigh');
         if (sky.hdriAssetId && !assetMap.has(sky.hdriAssetId)) errors.push(`environment.sky.hdriAssetId không tồn tại: "${sky.hdriAssetId}".`);
+        if (sky.textureAssetId && (!assetMap.has(sky.textureAssetId) || !['texture', 'hdr'].includes(assetMap.get(sky.textureAssetId).type))) errors.push(`environment.sky.textureAssetId phải tham chiếu Asset texture/HDR hợp lệ: "${sky.textureAssetId}".`);
+        if (sky.mode === 'panorama' && !sky.textureAssetId) errors.push('environment.sky.panorama cần textureAssetId.');
+        if (sky.mode === 'panorama' && assetMap.get(sky.textureAssetId)?.usage && assetMap.get(sky.textureAssetId).usage !== 'Panorama (bầu trời)') errors.push('Sky panorama chỉ nhận texture có usage Panorama (bầu trời).');
+        if (sky.textureHash !== undefined && sky.textureHash !== null && (typeof sky.textureHash !== 'string' || !/^[a-f0-9]{64}$/i.test(sky.textureHash))) errors.push('environment.sky.textureHash phải là SHA-256 hợp lệ.');
+        if (sky.textureHash && sky.textureAssetId && assetMap.get(sky.textureAssetId)?.hash !== sky.textureHash) errors.push('environment.sky.textureHash không khớp Asset được gán.');
+        if (sky.mode === 'hdri' && sky.hdriAssetId && assetMap.get(sky.hdriAssetId)?.type !== 'hdr') errors.push('environment.sky.hdriAssetId phải tham chiếu Asset HDR.');
+        checkRange(sky.rotation, -360, 360, 'sky.rotation');
+        checkRange(sky.exposure, 0, 5, 'sky.exposure');
       }
       if (environment.fog && typeof environment.fog === 'object') {
         if (environment.fog.mode !== undefined && !['none', 'exp2', 'height'].includes(environment.fog.mode)) errors.push('environment.fog.mode không hợp lệ.');
@@ -682,6 +693,8 @@ export function validateWorld(worldSnapshot) {
       errors.push(
         `Object "${objectId}" (${obj.name || 'unnamed'}) tham chiếu assetId không tồn tại: "${obj.assetId}".`
       );
+    } else if (assetMap.get(obj.assetId)?.type && assetMap.get(obj.assetId).type !== 'model') {
+      errors.push(`Object "${objectId}" chỉ có thể tham chiếu Asset model.`);
     }
 
     if (isPhase2OrAbove) {
@@ -736,6 +749,18 @@ export function validateWorld(worldSnapshot) {
 
     if (typeof obj.visible !== 'boolean') {
       errors.push(`Object "${objectId}" có trường visible không phải boolean.`);
+    }
+    if (obj.audio !== undefined && obj.audio !== null) {
+      const audio = obj.audio;
+      const asset = assetMap.get(audio.assetId);
+      if (!asset || asset.type !== 'audio') errors.push(`Object "${objectId}" audio.assetId phải tham chiếu Asset audio tồn tại.`);
+      if (audio.bus !== undefined && !['Master', 'Music', 'SFX', 'Ambient', 'UI'].includes(audio.bus)) errors.push(`Object "${objectId}" audio.bus không hợp lệ.`);
+      if (audio.volume !== undefined && (!Number.isFinite(audio.volume) || audio.volume < 0 || audio.volume > 2)) errors.push(`Object "${objectId}" audio.volume phải nằm trong [0, 2].`);
+      if (audio.pitch !== undefined && (!Number.isFinite(audio.pitch) || audio.pitch < 0.1 || audio.pitch > 4)) errors.push(`Object "${objectId}" audio.pitch phải nằm trong [0.1, 4].`);
+      if (audio.refDistance !== undefined && (!Number.isFinite(audio.refDistance) || audio.refDistance <= 0)) errors.push(`Object "${objectId}" audio.refDistance phải lớn hơn 0.`);
+      if (audio.maxDistance !== undefined && (!Number.isFinite(audio.maxDistance) || audio.maxDistance <= 0)) errors.push(`Object "${objectId}" audio.maxDistance phải lớn hơn 0.`);
+      if (Number.isFinite(audio.refDistance) && Number.isFinite(audio.maxDistance) && audio.refDistance >= audio.maxDistance) errors.push(`Object "${objectId}" audio.refDistance phải nhỏ hơn maxDistance.`);
+      if (audio.spatial === true && (audio.class === 'Music' || audio.bus === 'Music' || asset?.importSettings?.class === 'Music')) errors.push(`Object "${objectId}" Music không thể được gán làm audio 3D.`);
     }
     if (
       obj.metadata !== undefined &&

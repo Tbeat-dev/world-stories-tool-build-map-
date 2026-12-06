@@ -1,4 +1,4 @@
-import { buildManifest, verifyManifest } from './storage.js';
+import { buildManifest, getAssetBundleFromIDB, getContentBlobFromIDB, verifyManifest } from './storage.js';
 import { validateWorld } from './validation.js';
 import { getTerrainTileBounds, getTerrainTileKeys } from './terrainTiles.js';
 
@@ -25,9 +25,13 @@ function createStoredZip(files) {
   const localParts = [];
   const centralParts = [];
   let offset = 0;
-  for (const [name, text] of files) {
+  for (const [name, content] of files) {
     const nameBytes = encoder.encode(name);
-    const data = encoder.encode(text);
+    const data = typeof content === 'string'
+      ? encoder.encode(content)
+      : content instanceof Uint8Array
+      ? content
+      : new Uint8Array(content);
     const crc = crc32(data);
     const local = new Uint8Array(30 + nameBytes.length + data.length);
     const localView = new DataView(local.buffer);
@@ -76,7 +80,7 @@ function createStoredZip(files) {
   return output;
 }
 
-function readStoredZip(input) {
+export function readStoredZipEntries(input) {
   const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const decoder = new TextDecoder();
@@ -101,11 +105,175 @@ function readStoredZip(input) {
     if (name.startsWith('/') || name.split('/').includes('..')) throw new Error('Đường dẫn entry ZIP không an toàn.');
     const data = bytes.slice(dataStart, dataEnd);
     if (crc32(data) !== expectedCrc) throw new Error(`CRC32 không khớp cho ${name}.`);
-    files.set(name, decoder.decode(data));
+    files.set(name, data);
     offset = dataEnd;
   }
   if (!files.size) throw new Error('ZIP không có file Cell hợp lệ.');
   return files;
+}
+
+function readStoredZip(input) {
+  const decoder = new TextDecoder();
+  return new Map([...readStoredZipEntries(input)].map(([name, data]) => [name, decoder.decode(data)]));
+}
+
+function safeArchivePath(value) {
+  const normalized = String(value || '').replace(/\\/g, '/');
+  if (!normalized || normalized.startsWith('/') || /^[a-z]:/i.test(normalized)) {
+    throw new Error(`Đường dẫn Asset không an toàn: ${value || '(trống)'}.`);
+  }
+  const parts = normalized.split('/').filter((part) => part && part !== '.');
+  if (!parts.length || parts.some((part) => part === '..')) {
+    throw new Error(`Đường dẫn Asset không an toàn: ${value}.`);
+  }
+  return parts.join('/');
+}
+
+function safeAssetFolder(assetId) {
+  return String(assetId || 'asset').replace(/[^a-zA-Z0-9_.-]/g, '_');
+}
+
+function basename(value) {
+  return String(value || '').replace(/\\/g, '/').split('/').filter(Boolean).pop() || 'asset.bin';
+}
+
+function toUint8Array(buffer) {
+  if (buffer instanceof Uint8Array) return buffer;
+  if (buffer instanceof ArrayBuffer) return new Uint8Array(buffer);
+  if (ArrayBuffer.isView(buffer)) return new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength);
+  throw new Error('Dữ liệu Asset trong IndexedDB không phải dạng nhị phân hợp lệ.');
+}
+
+export async function exportWorldProjectZip(worldState) {
+  const worldData = typeof worldState?.serializeWorld === 'function' ? worldState.serializeWorld() : worldState;
+  const validation = validateWorld(worldData);
+  if (!validation.valid) return { ok: false, errors: validation.errors };
+
+  const files = new Map();
+  const packageAssets = [];
+  const addFile = (path, bytes, assetId, mimeType = 'application/octet-stream') => {
+    const safePath = safeArchivePath(path);
+    const data = toUint8Array(bytes);
+    const existing = files.get(safePath);
+    if (existing && (existing.byteLength !== data.byteLength || crc32(existing) !== crc32(data))) {
+      throw new Error(`Trùng đường dẫn Asset trong gói: ${safePath}.`);
+    }
+    if (!existing) files.set(safePath, data);
+    const record = packageAssets.find((item) => item.path === safePath);
+    if (record) {
+      if (!record.assetIds.includes(assetId)) record.assetIds.push(assetId);
+    } else {
+      packageAssets.push({ path: safePath, assetIds: [assetId], byteLength: data.byteLength, mimeType });
+    }
+    return safePath;
+  };
+  const setPackagedPath = (asset, path) => {
+    const record = packageAssets.find((item) => item.path === path);
+    if (record) {
+      record.name = asset.name;
+      record.originalPath = asset.path;
+    }
+    asset.path = path;
+  };
+
+  try {
+    for (const asset of worldData.assets || []) {
+      if (['texture', 'audio', 'data', 'heightmap', 'hdr'].includes(asset.type) && asset.hash) {
+        const blobRecord = await getContentBlobFromIDB(asset.hash);
+        if (!blobRecord?.blob) throw new Error(`Thiếu dữ liệu Asset ${asset.name} (${asset.assetId}) trong IndexedDB.`);
+        const fileName = basename(asset.source?.name || blobRecord.name || asset.name);
+        const path = addFile(`Assets/Media/${safeAssetFolder(asset.assetId)}/${fileName}`, await blobRecord.blob.arrayBuffer(), asset.assetId, blobRecord.mimeType || asset.mimeType);
+        setPackagedPath(asset, path);
+        continue;
+      }
+
+      if (!asset.type || asset.type === 'model') {
+        const bundle = await getAssetBundleFromIDB(asset.assetId);
+        if (bundle?.files?.length) {
+          const root = `Assets/Models/${safeAssetFolder(asset.assetId)}`;
+          let mainPath = null;
+          for (const file of bundle.files) {
+            const relative = safeArchivePath(file.name);
+            const path = addFile(`${root}/${relative}`, await file.arrayBuffer(), asset.assetId, file.type);
+            if (file.name === bundle.mainFileName || basename(file.name) === basename(bundle.mainFileName)) mainPath ||= path;
+          }
+          if (!mainPath) throw new Error(`Không tìm thấy file chính của Asset ${asset.name} trong bundle.`);
+          setPackagedPath(asset, mainPath);
+          continue;
+        }
+        if (bundle?.mainFile) {
+          const root = `Assets/Models/${safeAssetFolder(asset.assetId)}`;
+          const originalMain = safeArchivePath(bundle.mainPath || bundle.mainFileName);
+          const mainPath = addFile(`${root}/${originalMain}`, await bundle.mainFile.arrayBuffer(), asset.assetId, bundle.mainFile.type);
+          for (const resource of bundle.resolvedResources || []) {
+            const resourcePath = safeArchivePath(resource.path || resource.name);
+            addFile(`${root}/${resourcePath}`, await resource.file.arrayBuffer(), asset.assetId, resource.file.type);
+          }
+          setPackagedPath(asset, mainPath);
+          continue;
+        }
+
+        if (asset.path && !/^[a-z][a-z0-9+.-]*:\/\//i.test(asset.path)) {
+          const response = await fetch(asset.path);
+          if (response.ok) {
+            const path = addFile(`Assets/${safeArchivePath(asset.path)}`, await response.arrayBuffer(), asset.assetId, response.headers.get('content-type') || asset.mimeType);
+            setPackagedPath(asset, path);
+            continue;
+          }
+        }
+        throw new Error(`Thiếu file model ${asset.name} (${asset.assetId}); không tạo gói ZIP thiếu Asset.`);
+      }
+
+      if (asset.hash) {
+        const blobRecord = await getContentBlobFromIDB(asset.hash);
+        if (blobRecord?.blob) {
+          const fileName = basename(blobRecord.name || asset.name);
+          const path = addFile(`Assets/${safeAssetFolder(asset.type)}/${safeAssetFolder(asset.assetId)}/${fileName}`, await blobRecord.blob.arrayBuffer(), asset.assetId, blobRecord.mimeType || asset.mimeType);
+          setPackagedPath(asset, path);
+          continue;
+        }
+      }
+    }
+
+    const projectManifest = await buildManifest(worldData);
+    const packageManifest = {
+      format: 'world-editor-project-package',
+      packageVersion: 1,
+      root: 'world.json',
+      assetRoot: 'Assets/',
+      projectManifest,
+      files: packageAssets.sort((a, b) => a.path.localeCompare(b.path)),
+    };
+    files.set('world.json', new TextEncoder().encode(JSON.stringify({ ...worldData, manifest: projectManifest }, null, 2)));
+    files.set('package-manifest.json', new TextEncoder().encode(JSON.stringify(packageManifest, null, 2)));
+    files.set('README.txt', new TextEncoder().encode('World Editor project package\n\nOpen world.json as the project manifest. Asset files are stored under Assets/ and referenced by relative path. Object, terrain, environment, and world layout data are preserved from the exported build.\n'));
+    return {
+      ok: true,
+      bytes: createStoredZip([...files.entries()]),
+      assetCount: new Set(packageAssets.flatMap((item) => item.assetIds)).size,
+      fileCount: files.size,
+      manifest: projectManifest,
+    };
+  } catch (error) {
+    return { ok: false, errors: [error.message] };
+  }
+}
+
+export async function downloadWorldProjectZip(worldState, filename = 'world-project.zip') {
+  const result = await exportWorldProjectZip(worldState);
+  if (!result.ok) return result;
+  if (typeof document === 'undefined' || typeof globalThis.URL?.createObjectURL !== 'function') {
+    return { ok: false, errors: ['Tải ZIP chỉ khả dụng trong trình duyệt.'] };
+  }
+  const url = globalThis.URL.createObjectURL(new Blob([result.bytes], { type: 'application/zip' }));
+  const anchor = document.createElement('a');
+  anchor.href = url;
+  anchor.download = filename;
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  setTimeout(() => globalThis.URL.revokeObjectURL(url), 1000);
+  return { ok: true, filename, assetCount: result.assetCount, fileCount: result.fileCount, manifest: result.manifest };
 }
 
 export async function exportWorldCellsZip(worldStateOrData) {

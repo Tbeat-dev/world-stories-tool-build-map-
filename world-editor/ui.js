@@ -47,6 +47,7 @@ import {
   ReparentObjectCommand,
   RestoreCheckpointCommand,
   SnapToTerrainCommand,
+  SmartAssignAssetsCommand,
   UngroupObjectCommand,
   UpdateAssetCatalogCommand,
   UpdateLightCommand,
@@ -97,16 +98,19 @@ import {
   deletePhysicalFileFromDirectoryHandle,
   downloadMigrationBackup,
   downloadWorldJSON,
+  clearLocalAssetsFolderHandle,
+  getLocalAssetsFolderHandle,
   isPhysicalDeleteSupported,
   listCheckpoints,
   parseAndValidateWorldJSONAsync,
   saveAssetBundleToIDB,
   saveCheckpoint,
+  saveLocalAssetsFolderHandle,
   saveFolderAssetsToIDB,
   setCleanExitFlag,
   writeAutoSave,
 } from './storage.js';
-import { downloadWorldCellsZip, importWorldCellsZip } from './zipArchive.js';
+import { downloadWorldCellsZip, downloadWorldProjectZip, exportWorldProjectZip, importWorldCellsZip } from './zipArchive.js';
 import { dryRunZoneWorldMigration, migrateZoneWorldToV2 } from './migration.js';
 import { getTerrainTileKeys } from './terrainTiles.js';
 import { ICONS, STRINGS, resolveCssVarHex } from './strings.js';
@@ -122,6 +126,8 @@ import {
 import { mergeExpandedCellPlans, WorldBlueprintCellQueue } from './ai/worldBlueprintQueue.js';
 import { ContentBrowserController } from './ui/contentBrowser.js';
 import { DetailsController } from './ui/details.js';
+import { importNonModelFiles } from './importers/pipeline.js';
+import { detectImporter, getImporter, IMPORT_PRESETS } from './importers/registry.js';
 import { LayoutManager } from './ui/layout.js';
 import { MenuBarController } from './ui/menus.js';
 import { OutlinerController } from './ui/outliner.js';
@@ -413,9 +419,12 @@ export class EditorUI {
       btnCbViewOptions: document.getElementById('btn-cb-view-options'),
       btnImportGlb: document.getElementById('btn-import-glb'),
       inputImportGlb: document.getElementById('input-import-glb'),
+      btnImportTexture: document.getElementById('btn-import-texture'),
+      inputImportTexture: document.getElementById('input-import-texture'),
       btnImportFolder: document.getElementById('btn-import-folder'),
       inputImportFolder: document.getElementById('input-import-folder'),
       btnAnalyzeAssets: document.getElementById('btn-analyze-assets'),
+      btnSmartAssign: document.getElementById('btn-smart-assign'),
       assetSearch: document.getElementById('asset-search'),
       assetTypeFilter: document.getElementById('asset-type-filter'),
       assetSortSelect: document.getElementById('asset-sort-select'),
@@ -992,6 +1001,117 @@ export class EditorUI {
     this.showToast(`Đã xuất ${result.cellCount} Cell cùng Manifest.`);
   }
 
+  async exportWorldProjectPackage() {
+    const result = await downloadWorldProjectZip(this.worldState, 'world-project.zip');
+    if (!result.ok) {
+      this.showValidationErrorsModal('Không thể Export Project ZIP', result.errors || []);
+      return;
+    }
+    this.logConsole('info', `Export Project ZIP: ${result.assetCount} Asset, ${result.fileCount} file trong archive.`);
+    this.showToast(`Đã xuất world-project.zip gồm bản đồ và ${result.assetCount} Asset.`);
+  }
+
+  async connectLocalAssetsFolder() {
+    if (!isPhysicalDeleteSupported()) {
+      this.showToast('Trình duyệt này không hỗ trợ cấp quyền thư mục. Hãy mở app bằng Edge hoặc Chrome.', true);
+      return null;
+    }
+    try {
+      const handle = await window.showDirectoryPicker({ id: 'world-editor-assets-folder', mode: 'readwrite' });
+      const permission = await handle.requestPermission({ mode: 'readwrite' });
+      if (permission !== 'granted') {
+        this.showToast('Chưa được cấp quyền đọc/ghi thư mục.', true);
+        return null;
+      }
+      await saveLocalAssetsFolderHandle(handle);
+      this._grantedDirHandle = handle;
+      this.contentBrowser?.setLocalAssetsFolder(handle, permission);
+      this.showToast(`Đã kết nối thư mục tài nguyên “${handle.name}”.`);
+      return handle;
+    } catch (error) {
+      if (error?.name !== 'AbortError') this.showToast(`Không thể kết nối thư mục: ${error.message}`, true);
+      return null;
+    }
+  }
+
+  async _getLocalAssetsFolderFor(mode = 'read') {
+    let handle = this._grantedDirHandle || await getLocalAssetsFolderHandle();
+    if (!handle) {
+      this.showToast('Hãy kết nối thư mục Assets trước.', true);
+      return null;
+    }
+    const permissionMode = mode === 'readwrite' ? 'readwrite' : 'read';
+    let permission = await handle.queryPermission({ mode: permissionMode });
+    if (permission !== 'granted') permission = await handle.requestPermission({ mode: permissionMode });
+    if (permission !== 'granted') {
+      this.contentBrowser?.setLocalAssetsFolder(handle, permission);
+      this.showToast('Trình duyệt chưa cấp quyền cho thư mục này.', true);
+      return null;
+    }
+    this._grantedDirHandle = handle;
+    this.contentBrowser?.setLocalAssetsFolder(handle, permission);
+    return handle;
+  }
+
+  async importFromLocalAssetsFolder() {
+    const directory = await this._getLocalAssetsFolderFor('read');
+    if (!directory) return;
+    const files = [];
+    const walk = async (dir, relative = '') => {
+      for await (const [name, entry] of dir.entries()) {
+        const next = relative ? `${relative}/${name}` : name;
+        if (entry.kind === 'directory') await walk(entry, next);
+        else if (entry.kind === 'file') {
+          const source = await entry.getFile();
+          const file = new File([source], source.name, { type: source.type, lastModified: source.lastModified });
+          try { Object.defineProperty(file, 'webkitRelativePath', { value: `${directory.name}/${next}` }); } catch { /* best effort for browser folder scanner */ }
+          files.push(file);
+        }
+      }
+    };
+    try {
+      await walk(directory);
+      if (!files.length) {
+        this.showToast('Thư mục được cấp quyền chưa có file.', true);
+        return;
+      }
+      const detections = await Promise.all(files.map(async (file) => ({ file, detection: await detectImporter(file) })));
+      const mediaFiles = detections.filter(({ detection }) => detection.importer && detection.type !== 'model').map(({ file }) => file);
+      if (mediaFiles.length) await this.importAssetFromFiles(mediaFiles);
+      if (detections.some(({ detection }) => detection.type === 'model')) await this.scanAndShowFolderImport(files);
+      else if (!mediaFiles.length) this.showToast('Không tìm thấy định dạng Asset được hỗ trợ.', true);
+    } catch (error) {
+      this.showToast(`Không thể đọc thư mục tài nguyên: ${error.message}`, true);
+    }
+  }
+
+  async exportProjectPackageToLocalAssetsFolder() {
+    const directory = await this._getLocalAssetsFolderFor('readwrite');
+    if (!directory) return;
+    const result = await exportWorldProjectZip(this.worldState);
+    if (!result.ok) {
+      this.showValidationErrorsModal('Không thể Export Project ZIP', result.errors || []);
+      return;
+    }
+    try {
+      const fileHandle = await directory.getFileHandle('world-project.zip', { create: true });
+      const writable = await fileHandle.createWritable();
+      await writable.write(result.bytes);
+      await writable.close();
+      this.logConsole('info', `Export Project ZIP vào thư mục ${directory.name}: ${result.assetCount} Asset.`);
+      this.showToast(`Đã lưu world-project.zip vào “${directory.name}”.`);
+    } catch (error) {
+      this.showToast(`Không ghi được ZIP vào thư mục: ${error.message}`, true);
+    }
+  }
+
+  async disconnectLocalAssetsFolder() {
+    await clearLocalAssetsFolderHandle();
+    this._grantedDirHandle = null;
+    this.contentBrowser?.setLocalAssetsFolder(null, 'denied');
+    this.showToast('Đã ngắt kết nối thư mục tài nguyên. File trong máy không bị xóa.');
+  }
+
   openWorldMapModal() {
     if (!this.worldState.isOpenWorld) return false;
     this.openModal({
@@ -1382,6 +1502,19 @@ export class EditorUI {
       this.el.inputImportGlb.click();
     });
 
+    this.el.btnImportTexture?.addEventListener('click', () => {
+      if (!this.el.inputImportTexture) return;
+      this.el.inputImportTexture.value = '';
+      this.el.inputImportTexture.click();
+    });
+
+    this.el.inputImportTexture?.addEventListener('change', async (e) => {
+      const files = e.target.files;
+      if (!files?.length) return;
+      await this.importAssetFromFiles(files);
+      e.target.value = '';
+    });
+
     this.el.inputImportGlb?.addEventListener('change', async (e) => {
       const files = e.target.files;
       if (!files || files.length === 0) return;
@@ -1619,6 +1752,7 @@ export class EditorUI {
       const res = this.analyzeAllAssets();
       this.showToast(`Đã phân tích Role/Style/Materials cho ${res.analyzedCount} Asset.`);
     });
+    this.el.btnSmartAssign?.addEventListener('click', () => this.openSmartAssignPreview());
 
     this.el.aiSmartGenEnabled?.addEventListener('change', () => {
       this.smartGenerateConfig.enabled = Boolean(this.el.aiSmartGenEnabled.checked);
@@ -3558,10 +3692,83 @@ export class EditorUI {
     this.contentBrowser?.logConsole(level, text);
   }
 
+  openSmartAssignPreview() {
+    const asset = this.worldState.getAsset(this.selectedAssetId);
+    if (!asset) { this.showToast('Chọn một Asset trước khi chạy Smart Assign.', true); return; }
+    const assignments = [];
+    if (asset.type === 'texture' && asset.usage === 'Panorama (bầu trời)') {
+      const currentSky = this.worldState.getEnvironment()?.sky;
+      assignments.push({ kind: 'sky', assetId: asset.assetId, rotation: 0, hasExisting: Boolean(currentSky?.textureAssetId), title: `Environment Sky · ${currentSky?.textureAssetId || currentSky?.mode || 'default'} → ${asset.name}`, confidence: 'High', reason: currentSky?.textureAssetId ? 'Sky đã có texture; cần bật Overwrite.' : 'Texture được nhận dạng là Panorama (bầu trời).' });
+    } else if (asset.type === 'audio') {
+      const audioClass = asset.importSettings?.class || 'SFX';
+      if (audioClass === 'Music') {
+        this.showToast('Music phù hợp với World/Region, chưa có target 3D trong Smart Assign.', true);
+        return;
+      }
+      const tags = Array.isArray(asset.tags) ? asset.tags.join(' ') : '';
+      const semanticText = `${asset.name} ${tags} ${asset.usage || ''}`.toLowerCase();
+      const rockLikeAudio = /rock|stone|boulder|scrape/.test(semanticText);
+      const targets = this.worldState.getObjects().filter((object) => object.type === 'object' && /rock|stone|boulder/i.test(object.name));
+      for (const object of targets) {
+        assignments.push({ kind: 'audio', assetId: asset.assetId, objectId: object.objectId, hasExisting: Boolean(object.audio), title: `${object.name} · ${object.audio?.assetId || '∅'} → ${asset.name}`, confidence: rockLikeAudio ? 'High' : 'Low', reason: object.audio ? 'Đã có Audio Source; cần bật Overwrite.' : rockLikeAudio ? 'Tên Asset và Object cùng thuộc nhóm đá.' : 'Object có tên nhóm đá; tên audio không khớp mạnh.' });
+      }
+    }
+    if (!assignments.length) {
+      this.showToast('Không tìm thấy mục tiêu Sky panorama hoặc Object đá tương thích.', true);
+      return;
+    }
+    const rows = assignments.map((item, index) => `<label class="field-row" style="display:flex;gap:8px;align-items:flex-start"><input type="checkbox" data-smart-assign-row="${index}" checked /><span><strong>${this._escape(item.title)}</strong><br/><small>${this._escape(item.confidence)} confidence · ${this._escape(item.reason)}</small></span></label>`).join('');
+    this.openModal({
+      title: 'Smart Assign Preview',
+      bodyHtml: `<p>Heuristic preview; no network request is made. Review the targets, then apply all checked rows as one undoable command.</p>${rows}<label class="checkbox-field"><input id="smart-assign-overwrite" type="checkbox" /> Overwrite existing assignments</label>`,
+      actions: [
+        { label: 'Apply', className: 'primary', onClick: () => {
+          const overwrite = Boolean(document.getElementById('smart-assign-overwrite')?.checked);
+          const selected = assignments.filter((item, index) => document.querySelector(`[data-smart-assign-row="${index}"]`)?.checked && (overwrite || !item.hasExisting));
+          if (!selected.length) { this.showToast('Chọn ít nhất một dòng để áp dụng.', true); return; }
+          try {
+            this.commandManager.execute(new SmartAssignAssetsCommand({ assignments: selected, overwrite }));
+            this.closeModal();
+            this.showToast(`Smart Assign đã áp dụng ${selected.length} gán.`);
+          } catch (error) { this.showToast(error.message, true); }
+        } },
+        { label: 'Cancel', onClick: () => this.closeModal() },
+      ],
+    });
+  }
+
   async importAssetFromFiles(files, { targetAssetId = null, silentModal = false } = {}) {
-    const fileList = Array.from(files || []);
+    let fileList = Array.from(files || []);
     if (fileList.length === 0) {
       return { ok: false, error: 'Không có file nào được chọn.' };
+    }
+
+    if (!targetAssetId) {
+      const detected = await Promise.all(fileList.map(async (file) => ({ file, detection: await detectImporter(file) })));
+      const modelFiles = detected.filter(({ detection }) => detection.type === 'model').map(({ file }) => file);
+      const otherFiles = detected.filter(({ detection }) => detection.type !== 'model').map(({ file }) => file);
+      if (otherFiles.length) {
+        const settingsByType = await this._showImportSettingsDialog(detected.filter(({ detection }) => detection.type !== 'model'));
+        if (settingsByType === null) return { ok: false, canceled: true };
+        const report = await importNonModelFiles(otherFiles, {
+          worldState: this.worldState,
+          commandManager: this.commandManager,
+          settingsByType,
+        });
+        this.renderAssets();
+        if (report.imported.length) {
+          this.selectedAssetId = report.imported[0].assetId;
+          this.showToast(`Đã import ${report.imported.length} asset media/data.`);
+        }
+        for (const item of report.warnings) this.logConsole('warn', item);
+        for (const item of [...report.skipped, ...report.errors]) this.logConsole('error', `${item.file}: ${item.reason}`);
+        if (modelFiles.length === 0) {
+          const ok = report.imported.length > 0 || report.deduplicated.length > 0;
+          if (!ok && report.errors.length) this.showToast(report.errors[0].reason, true);
+          return { ok, report };
+        }
+      }
+      fileList = modelFiles;
     }
 
     const mainFile =
@@ -3648,6 +3855,91 @@ export class EditorUI {
       }
       return { ok: false, error: message };
     }
+  }
+
+  _showImportSettingsDialog(detectedFiles) {
+    const grouped = new Map();
+    for (const { file, detection } of detectedFiles) {
+      if (!detection.importer) continue;
+      if (!grouped.has(detection.type)) grouped.set(detection.type, { importer: detection.importer, files: [] });
+      grouped.get(detection.type).files.push(file);
+    }
+    const settingsByType = {};
+    const controls = [];
+    for (const [type, group] of grouped) {
+      const importer = group.importer || getImporter(type);
+      const key = `world-editor.import-settings.${type}`;
+      let saved = {};
+      try { saved = JSON.parse(localStorage.getItem(key) || '{}'); } catch { /* ignore malformed preference */ }
+      settingsByType[type] = { ...importer.defaultSettings({ name: group.files[0]?.name }), ...saved };
+      const fields = Object.entries(importer.settingsSchema || {}).map(([name, schema]) => {
+        const id = `import-setting-${type}-${name}`;
+        const value = settingsByType[type][name] ?? schema.default ?? '';
+        controls.push({ type, name, id });
+        if (schema.type === 'select') return `<label class="field-row">${this._escape(name)}<select id="${id}">${(schema.options || []).map((option) => `<option value="${this._escape(option)}"${String(option) === String(value) ? ' selected' : ''}>${this._escape(option)}</option>`).join('')}</select></label>`;
+        if (schema.type === 'boolean') return `<label class="checkbox-field"><input id="${id}" type="checkbox"${value ? ' checked' : ''}/>${this._escape(name)}</label>`;
+        return `<label class="field-row">${this._escape(name)}<input id="${id}" type="${schema.type === 'number' ? 'number' : 'text'}"${schema.min !== undefined ? ` min="${schema.min}"` : ''}${schema.max !== undefined ? ` max="${schema.max}"` : ''} value="${this._escape(value)}" /></label>`;
+      }).join('');
+      settingsByType[type]._storageKey = key;
+      settingsByType[type]._fieldIds = Object.fromEntries((importer.settingsSchema ? Object.keys(importer.settingsSchema) : []).map((name) => [name, `import-setting-${type}-${name}`]));
+      settingsByType[type]._presetSelectId = `import-preset-${type}`;
+      const presets = Object.entries(IMPORT_PRESETS).filter(([, preset]) => type === 'texture' ? ['usage', 'maxSize'].some((field) => field in preset) : type === 'audio' ? ['class', 'forceMono', 'loop', 'loadType'].some((field) => field in preset) : false);
+      const presetControl = presets.length ? `<label class="field-row">Preset<select id="import-preset-${type}"><option value="">Custom / Default</option>${presets.map(([name]) => `<option value="${this._escape(name)}">${this._escape(name)}</option>`).join('')}</select></label>` : '';
+      controls.push({ type, presetOptions: Object.fromEntries(presets) });
+      settingsByType[type]._presetOptions = Object.fromEntries(presets);
+      settingsByType[type]._presetOptionsHtml = presetControl;
+      settingsByType[type]._fieldsHtml = fields;
+      settingsByType[type]._fileCount = group.files.length;
+    }
+    if (grouped.size === 0) return Promise.resolve({});
+    const sections = [...grouped.keys()].map((type) => {
+      const config = settingsByType[type];
+      return `<section style="margin-bottom:12px"><strong>${this._escape(type)} (${config._fileCount} file)</strong>${config._presetOptionsHtml}${config._fieldsHtml}</section>`;
+    }).join('');
+    return new Promise((resolve) => {
+      this.openModal({
+        title: 'Import Settings',
+        bodyHtml: `${sections}<label class="checkbox-field"><input id="import-use-as-default" type="checkbox" checked /> Remember these settings for the next import</label>`,
+        actions: [
+          { label: 'Import', className: 'primary', onClick: () => {
+            const remember = document.getElementById('import-use-as-default')?.checked;
+            for (const type of grouped.keys()) {
+              const config = settingsByType[type];
+              const presetName = document.getElementById(config._presetSelectId)?.value;
+              const preset = config._presetOptions[presetName] || {};
+              for (const field of Object.keys(config._fieldIds)) {
+                const control = document.getElementById(config._fieldIds[field]);
+                if (!control) continue;
+                config[field] = control.type === 'checkbox' ? control.checked : control.type === 'number' ? Number(control.value) : control.value;
+              }
+              settingsByType[type] = { ...config, ...preset };
+              delete settingsByType[type]._storageKey;
+              delete settingsByType[type]._fieldIds;
+              delete settingsByType[type]._presetSelectId;
+              delete settingsByType[type]._presetOptions;
+              delete settingsByType[type]._presetOptionsHtml;
+              delete settingsByType[type]._fieldsHtml;
+              delete settingsByType[type]._fileCount;
+              if (remember) localStorage.setItem(`world-editor.import-settings.${type}`, JSON.stringify(settingsByType[type]));
+            }
+            this.closeModal();
+            resolve(settingsByType);
+          } },
+          { label: 'Cancel', onClick: () => { this.closeModal(); resolve(null); } },
+        ],
+      });
+      for (const type of grouped.keys()) {
+        const config = settingsByType[type];
+        document.getElementById(config._presetSelectId)?.addEventListener('change', (event) => {
+          const preset = config._presetOptions[event.target.value] || {};
+          for (const [key, value] of Object.entries(preset)) {
+            const controlId = config._fieldIds[key];
+            const control = controlId && document.getElementById(controlId);
+            if (control) control.type === 'checkbox' ? control.checked = Boolean(value) : control.value = String(value);
+          }
+        });
+      }
+    });
   }
 
   async scanFolderForImport(files, { onProgress = null } = {}) {
@@ -4202,7 +4494,10 @@ export class EditorUI {
     const asset = this.worldState.getAsset(assetId);
     if (!asset) return;
     const instances = this.worldState.getInstancesByAsset(assetId);
-    const usageCount = instances.length;
+    const audioRefs = this.worldState.getObjects().filter((object) => object.audio?.assetId === assetId);
+    const environment = this.worldState.getEnvironment();
+    const skyRef = environment?.sky?.textureAssetId === assetId || environment?.sky?.hdriAssetId === assetId;
+    const usageCount = instances.length + audioRefs.length + Number(skyRef);
     const supportsPhysical = isPhysicalDeleteSupported();
 
     const refListHtml =
@@ -4213,20 +4508,20 @@ export class EditorUI {
               (o) =>
                 `<div class="scan-item"><span>${this._escape(o.name)}</span> <span class="tree-meta">(${this._escape(o.objectId)})</span></div>`
             )
-            .join('')}</div>`;
+            .join('')}${audioRefs.map((object) => `<div class="scan-item"><span>${this._escape(object.name)} · Audio</span> <span class="tree-meta">(${this._escape(object.objectId)})</span></div>`).join('')}${skyRef ? '<div class="scan-item"><span>Environment · Sky</span></div>' : ''}</div>`;
 
     const actions = [];
 
-    if (usageCount > 0) {
+    if (instances.length > 0) {
       actions.push({
-        label: `Remove from World (${usageCount})`,
+        label: `Remove from World (${instances.length})`,
         onClick: () => {
           this.closeModal();
           this.commandManager.execute(
             new RemoveAssetInstancesCommand({ assetId })
           );
           this.showToast(
-            `Mức A: Đã gỡ ${usageCount} Instance khỏi World (Asset vẫn giữ trong Library).`
+            `Đã gỡ ${instances.length} model Instance khỏi World (Asset vẫn giữ trong Library).`
           );
         },
       });
@@ -4242,6 +4537,18 @@ export class EditorUI {
           this.showToast(
             `Mức A+B: Đã xóa ${usageCount} Instance và gỡ Asset "${asset.name}" khỏi Library.`
           );
+        },
+      });
+    }
+    if (usageCount > 0 && instances.length === 0) {
+      actions.push({
+        label: `Remove all usages and asset (${usageCount})`,
+        className: 'danger',
+        onClick: () => {
+          this.closeModal();
+          this.commandManager.execute(new RemoveAssetCommand({ assetId, removeInstances: true }));
+          this.thumbnailManager.removeFromCache(assetId);
+          this.showToast(`Đã xóa mọi tham chiếu và Asset "${asset.name}".`);
         },
       });
     } else {

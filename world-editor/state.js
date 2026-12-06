@@ -180,6 +180,7 @@ export function migrateWorldToLatest(worldJson) {
             }
           : createDefaultCollision(defaultColSize),
         prefabRef: o.prefabRef ? deepClone(o.prefabRef) : null,
+        ...(o.audio ? { audio: deepClone(o.audio) } : {}),
         ...(o.generator ? { generator: deepClone(o.generator) } : {}),
         ...(Array.isArray(o.edits) && o.edits.length > 0 ? { edits: deepClone(o.edits) } : {}),
         metadata: deepClone(o.metadata || {}),
@@ -650,7 +651,9 @@ export class WorldState {
       ) {
         count += 1;
       }
+      if (obj.audio?.assetId === assetId) count += 1;
     }
+    if (this._environment?.sky?.textureAssetId === assetId || this._environment?.sky?.hdriAssetId === assetId) count += 1;
     return count;
   }
 
@@ -1084,6 +1087,7 @@ export class WorldState {
                 Math.abs(o.transform.scale[2] || 1),
               ]),
           prefabRef: o.prefabRef ? deepClone(o.prefabRef) : null,
+          ...(o.audio ? { audio: deepClone(o.audio) } : {}),
           ...(o.generator ? { generator: deepClone(o.generator) } : {}),
           ...(Array.isArray(o.edits) && o.edits.length > 0 ? { edits: deepClone(o.edits) } : {}),
           metadata: deepClone(o.metadata || {}),
@@ -1237,6 +1241,10 @@ export class WorldState {
     if (patch.materialRef !== undefined) target.materialRef = patch.materialRef ?? null;
     if (patch.prefabRef !== undefined) {
       target.prefabRef = patch.prefabRef ? deepClone(patch.prefabRef) : null;
+    }
+    if (patch.audio !== undefined) {
+      if (patch.audio) target.audio = deepClone(patch.audio);
+      else delete target.audio;
     }
     if (patch.collision !== undefined) {
       target.collision = {

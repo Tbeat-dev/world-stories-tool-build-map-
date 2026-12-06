@@ -41,6 +41,7 @@ import {
 } from './terrainTiles.js';
 import { appendInstancesToGroups, removeInstanceFromGroup } from './instanceGroups.js';
 import { getCellKey } from './migration.js';
+import { deleteContentBlobFromIDB } from './storage.js';
 
 export const MAX_UNDO_STEPS = 50;
 
@@ -277,6 +278,9 @@ export class CommandManager {
   }
 
   clearHistory({ markClean = true } = {}) {
+    for (const command of this.redoStack) {
+      try { command.discardRedo?.(this.worldState); } catch (error) { console.warn('[CommandManager] Could not discard redo resources:', error); }
+    }
     this.undoStack = [];
     this.redoStack = [];
     this._currentNodeId = 0;
@@ -296,7 +300,11 @@ export class CommandManager {
     if (this.undoStack.length > MAX_UNDO_STEPS) {
       this.undoStack.shift();
     }
+    const discardedRedo = this.redoStack;
     this.redoStack = [];
+    for (const undoneCommand of discardedRedo) {
+      try { undoneCommand.discardRedo?.(this.worldState); } catch (error) { console.warn('[CommandManager] Could not discard redo resources:', error); }
+    }
     this._notify();
     return result;
   }
@@ -403,6 +411,9 @@ export class CreateObjectCommand {
   execute(worldState) {
     if (this.type === 'object' && !worldState.hasAsset(this.assetId)) {
       throw new Error(`Không thể tạo Object: Asset "${this.assetId}" không tồn tại.`);
+    }
+    if (this.type === 'object' && worldState.getAsset(this.assetId)?.type && worldState.getAsset(this.assetId).type !== 'model') {
+      throw new Error('Chỉ Asset loại model mới có thể được đặt thành Object.');
     }
     if (this.materialRef && !worldState.hasMaterial(this.materialRef)) {
       throw new Error(`Material "${this.materialRef}" không tồn tại.`);
@@ -514,6 +525,16 @@ export class UpdateObjectCommand {
       this.after.name = this.after.name.trim();
     }
 
+    if (this.after.audio !== undefined && this.after.audio !== null) {
+      const audio = this.after.audio;
+      const asset = worldState.getAsset(audio.assetId);
+      if (!asset || asset.type !== 'audio') throw new Error('Audio Source phải tham chiếu Asset audio tồn tại.');
+      if (!Number.isFinite(audio.volume ?? 1) || (audio.volume ?? 1) < 0 || (audio.volume ?? 1) > 2) throw new Error('Audio volume phải nằm trong [0, 2].');
+      if (!Number.isFinite(audio.refDistance ?? 5) || (audio.refDistance ?? 5) <= 0 || !Number.isFinite(audio.maxDistance ?? 80) || (audio.maxDistance ?? 80) <= (audio.refDistance ?? 5)) throw new Error('Audio refDistance phải nhỏ hơn maxDistance.');
+      if ((audio.class === 'Music' || audio.bus === 'Music' || asset.importSettings?.class === 'Music') && audio.spatial !== false) throw new Error('Music không thể gán làm nguồn âm thanh 3D.');
+      this.after.audio = { bus: 'SFX', volume: 1, pitch: 1, loop: false, autoplay: false, spatial: true, distanceModel: 'inverse', refDistance: 5, maxDistance: 80, rolloff: 1, cullBeyondMax: true, priority: 50, ...deepClone(audio) };
+    }
+
     if (this.after.transform !== undefined) {
       const mergedTransform = {
         position: this.after.transform.position ?? current.transform.position,
@@ -556,6 +577,7 @@ export class UpdateObjectCommand {
       this.before = {};
       if (this.after.name !== undefined) this.before.name = current.name;
       if (this.after.visible !== undefined) this.before.visible = current.visible;
+      if (this.after.audio !== undefined) this.before.audio = current.audio ? deepClone(current.audio) : null;
       if (this.after.layerId !== undefined) this.before.layerId = current.layerId;
       if (this.after.materialRef !== undefined) this.before.materialRef = current.materialRef ?? null;
       if (this.after.collision !== undefined) {
@@ -893,6 +915,7 @@ export class DuplicateObjectCommand {
             collision: src.collision ? deepClone(src.collision) : null,
             transform: deepClone(src.transform),
             visible: src.visible,
+            ...(src.audio ? { audio: deepClone(src.audio) } : {}),
             ...(src.generator ? { generator: deepClone(src.generator) } : {}),
             ...(Array.isArray(src.edits) && src.edits.length > 0 ? { edits: deepClone(src.edits) } : {}),
             metadata: deepClone(src.metadata || {}),
@@ -957,6 +980,7 @@ export class AddAssetCommand {
     materials = undefined,
     confirmed = undefined,
     analysis = undefined,
+    assetFields = undefined,
   }) {
     this.label = 'Import Asset';
     this.name = name;
@@ -976,6 +1000,7 @@ export class AddAssetCommand {
       materials,
       confirmed,
       analysis,
+      ...(assetFields && typeof assetFields === 'object' ? deepClone(assetFields) : {}),
     };
     this._assetSnapshot = null;
   }
@@ -1017,6 +1042,50 @@ export class AddAssetCommand {
       reason: 'undo-add',
       assetId: this._assetSnapshot.assetId,
     });
+  }
+}
+
+export class ImportAssetsCommand {
+  constructor({ assets = [], label = 'Import Asset Batch' } = {}) {
+    this.label = label;
+    this.assets = deepClone(assets);
+    this._beforeIds = [];
+  }
+
+  execute(worldState) {
+    if (!Array.isArray(this.assets) || this.assets.length === 0) throw new Error('Lô import không có Asset hợp lệ.');
+    if (this._beforeIds.length === 0) {
+      const insertedIds = [];
+      try {
+        runWorldTransaction(worldState, () => {
+          for (const asset of this.assets) {
+            if (!asset?.assetId || worldState.hasAsset(asset.assetId)) throw new Error(`Asset ID không hợp lệ hoặc đã tồn tại: ${asset?.assetId || '(trống)'}.`);
+            worldState._insertAsset(asset);
+            insertedIds.push(asset.assetId);
+          }
+        });
+        this._beforeIds = insertedIds;
+      } catch (error) {
+        this._beforeIds = [];
+        throw error;
+      }
+    } else {
+      runWorldTransaction(worldState, () => this.assets.forEach((asset) => worldState._insertAsset(asset)));
+    }
+    worldState.emit('assets:changed', { reason: 'batch-import', assetIds: this.assets.map((asset) => asset.assetId) });
+    return this.assets.map((asset) => worldState.getAsset(asset.assetId));
+  }
+
+  undo(worldState) {
+    const used = this.assets.find((asset) => worldState.getAssetUsageCount(asset.assetId) > 0);
+    if (used) throw new Error(`Không thể Undo lô import: Asset "${used.name}" đang được dùng.`);
+    runWorldTransaction(worldState, () => this._beforeIds.forEach((assetId) => worldState._removeAssetById(assetId)));
+    worldState.emit('assets:changed', { reason: 'undo-batch-import', assetIds: [...this._beforeIds] });
+  }
+
+  discardRedo(worldState) {
+    const hashes = [...new Set(this.assets.map((asset) => asset.hash).filter(Boolean))];
+    if (hashes.length) Promise.all(hashes.filter((hash) => !worldState.getAssets().some((asset) => asset.hash === hash)).map((hash) => deleteContentBlobFromIDB(hash))).catch((error) => console.warn('[ImportAssetsCommand] Could not remove unused blob after discarding redo:', error));
   }
 }
 
@@ -1142,6 +1211,8 @@ export class RemoveAssetCommand {
     this._removedObjects = null;
     this._reparentedChildren = null;
     this._prevSelection = null;
+    this._removedAudioRefs = null;
+    this._removedSky = null;
   }
 
   execute(worldState) {
@@ -1151,9 +1222,12 @@ export class RemoveAssetCommand {
     }
 
     const instances = worldState.getInstancesByAsset(this.assetId);
-    if (instances.length > 0 && !this.removeInstances) {
+    const audioRefs = worldState.getObjects().filter((object) => object.audio?.assetId === this.assetId);
+    const environment = worldState.getEnvironment();
+    const usesSky = environment?.sky?.textureAssetId === this.assetId || environment?.sky?.hdriAssetId === this.assetId;
+    if ((instances.length > 0 || audioRefs.length > 0 || usesSky) && !this.removeInstances) {
       throw new Error(
-        `Asset "${asset.name}" đang được dùng bởi ${instances.length} Instance.`
+        `Asset "${asset.name}" đang được dùng bởi ${instances.length + audioRefs.length + Number(usesSky)} tham chiếu.`
       );
     }
 
@@ -1179,6 +1253,8 @@ export class RemoveAssetCommand {
         addWithParentsFirst(inst);
       }
       this._removedObjects = orderedRemoved;
+      this._removedAudioRefs = audioRefs.map((object) => ({ objectId: object.objectId, audio: deepClone(object.audio) }));
+      this._removedSky = usesSky ? deepClone(environment) : null;
 
       this._reparentedChildren = [];
       for (const obj of allObjects) {
@@ -1204,6 +1280,10 @@ export class RemoveAssetCommand {
       }
 
       const removeIds = new Set(this._removedObjects.map((o) => o.objectId));
+      for (const ref of this._removedAudioRefs || []) {
+        if (!removeIds.has(ref.objectId)) worldState._patchObject(ref.objectId, { audio: null });
+      }
+      if (usesSky) worldState._setEnvironment({ ...environment, sky: { ...environment.sky, mode: 'gradient', textureAssetId: null, textureHash: null, hdriAssetId: null } });
       if (removeIds.size > 0) {
         worldState._removeObjectsByIds(removeIds);
       }
@@ -1232,6 +1312,8 @@ export class RemoveAssetCommand {
     for (const rel of this._reparentedChildren) {
       worldState._patchObject(rel.childId, { parentId: rel.prevParentId });
     }
+    for (const ref of this._removedAudioRefs || []) worldState._patchObject(ref.objectId, { audio: ref.audio });
+    if (this._removedSky) worldState._setEnvironment(this._removedSky);
 
     worldState.emit('assets:changed', {
       reason: 'undo-remove',
@@ -2021,6 +2103,7 @@ export class PasteObjectsCommand {
           collision: src.collision ? deepClone(src.collision) : null,
           transform: tf,
           visible: Boolean(src.visible),
+          ...(src.audio ? { audio: deepClone(src.audio) } : {}),
           ...(src.generator ? { generator: deepClone(src.generator) } : {}),
           ...(Array.isArray(src.edits) && src.edits.length > 0 ? { edits: deepClone(src.edits) } : {}),
           metadata: deepClone(src.metadata || {}),
@@ -5295,5 +5378,50 @@ export class SetEnvironmentCommand {
   undo(worldState) {
     worldState._setEnvironment(this._beforeEnv);
     worldState.emit('world:changed', { reason: 'undo-set-environment' });
+  }
+}
+
+export class SmartAssignAssetsCommand {
+  constructor({ assignments = [], overwrite = false } = {}) {
+    this.label = 'Smart Assign Assets';
+    this.assignments = deepClone(assignments);
+    this.overwrite = Boolean(overwrite);
+    this._beforeEnvironment = undefined;
+    this._beforeAudio = null;
+  }
+
+  execute(worldState) {
+    if (!Array.isArray(this.assignments) || this.assignments.length === 0) throw new Error('Smart Assign plan không có mục hợp lệ.');
+    if (this._beforeEnvironment === undefined) this._beforeEnvironment = worldState.getEnvironment();
+    if (!this._beforeAudio) this._beforeAudio = new Map();
+    return runWorldTransaction(worldState, () => {
+      for (const item of this.assignments) {
+        const asset = worldState.getAsset(item.assetId);
+        if (item.kind === 'sky') {
+          if (!asset || asset.type !== 'texture' || asset.usage !== 'Panorama (bầu trời)') throw new Error(`Asset "${item.assetId}" không tương thích với Sky.`);
+          const current = worldState.getEnvironment() || {};
+          if (!this.overwrite && current.sky?.textureAssetId) throw new Error('Sky đã có texture; bật Overwrite để thay thế.');
+          const { params } = validateEnvironmentParams({ ...current, sky: { ...(current.sky || {}), mode: 'panorama', textureAssetId: asset.assetId, textureHash: asset.hash, rotation: item.rotation ?? 0 }, ambientSettings: { ...(current.ambientSettings || {}), ibl: true } });
+          worldState._setEnvironment({ ...params, ...(current.metadata ? { metadata: deepClone(current.metadata) } : {}) });
+        } else if (item.kind === 'audio') {
+          if (!asset || asset.type !== 'audio') throw new Error(`Asset "${item.assetId}" không phải Audio.`);
+          const object = worldState.getObject(item.objectId);
+          if (!object || object.type !== 'object') throw new Error(`Object đích "${item.objectId}" không tồn tại.`);
+          const audioClass = asset.importSettings?.class || 'SFX';
+          if (audioClass === 'Music') throw new Error('Music không tương thích với nguồn âm thanh 3D.');
+          if (!this.overwrite && object.audio) throw new Error(`Object "${object.name}" đã có Audio Source.`);
+          if (!this._beforeAudio.has(object.objectId)) this._beforeAudio.set(object.objectId, object.audio ? deepClone(object.audio) : null);
+          worldState._patchObject(object.objectId, { audio: { assetId: asset.assetId, bus: ['SFX', 'Ambient', 'UI'].includes(audioClass) ? audioClass : 'SFX', class: audioClass, volume: 1, pitch: 1, loop: false, autoplay: false, spatial: true, distanceModel: 'inverse', refDistance: 5, maxDistance: 80, rolloff: 1, cullBeyondMax: true, cone: { inner: 360, outer: 360, outerGain: 0 }, trigger: { mode: 'manual', radius: 0, event: '', cooldown: 0.5, oneShot: true }, randomPitch: 0, randomVolume: 0, priority: 50 } });
+        } else throw new Error(`Smart Assign op không hỗ trợ: ${item.kind}.`);
+      }
+      worldState.emit('world:changed', { reason: 'smart-assign-assets' });
+      return true;
+    });
+  }
+
+  undo(worldState) {
+    if (this._beforeEnvironment !== undefined) worldState._setEnvironment(this._beforeEnvironment);
+    for (const [objectId, audio] of this._beforeAudio || []) worldState._patchObject(objectId, { audio });
+    worldState.emit('world:changed', { reason: 'undo-smart-assign-assets', objectIds: [...(this._beforeAudio?.keys() || [])] });
   }
 }

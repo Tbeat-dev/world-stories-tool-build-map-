@@ -241,6 +241,10 @@ export function normalizeAssetCatalog(asset) {
   const analysis =
     asset?.analysis && typeof asset.analysis === 'object' ? { ...asset.analysis } : null;
 
+  const assetType = ['model', 'texture', 'audio', 'hdr', 'material', 'heightmap', 'data'].includes(asset?.type)
+    ? asset.type
+    : 'model';
+
   return {
     assetId: asset.assetId,
     name: asset.name,
@@ -258,11 +262,20 @@ export function normalizeAssetCatalog(asset) {
     materials,
     confirmed,
     analysis,
+    type: assetType,
+    ...(typeof asset?.hash === 'string' ? { hash: asset.hash } : {}),
+    ...(typeof asset?.mimeType === 'string' ? { mimeType: asset.mimeType } : {}),
+    ...(Number.isFinite(asset?.byteLength) ? { byteLength: Math.max(0, Math.floor(asset.byteLength)) } : {}),
+    ...(asset?.importSettings && typeof asset.importSettings === 'object' ? { importSettings: structuredClone(asset.importSettings) } : {}),
+    ...(asset?.source && typeof asset.source === 'object' ? { source: structuredClone(asset.source) } : {}),
+    ...(typeof asset?.usage === 'string' ? { usage: asset.usage } : {}),
+    ...(asset?.importMetadata && typeof asset.importMetadata === 'object' ? { importMetadata: structuredClone(asset.importMetadata) } : {}),
+    ...(Array.isArray(asset?.missingResources) ? { missingResources: [...asset.missingResources] } : {}),
   };
 }
 
 export function buildAssetCatalogForLLM(assets) {
-  return (assets || []).map((a) => {
+  return (assets || []).filter((a) => !a?.type || a.type === 'model').map((a) => {
     const norm = normalizeAssetCatalog(a);
     return {
       assetId: norm.assetId,

@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { Sky } from 'three/addons/objects/Sky.js';
+import { getContentBlobFromIDB } from '../storage.js';
 
 const DEG = Math.PI / 180;
 
@@ -24,11 +25,12 @@ export function applyRendererLook(renderer, environment = null) {
 }
 
 export class EnvironmentRenderer {
-  constructor(scene, renderer, sunLight, hemiLight) {
+  constructor(scene, renderer, sunLight, hemiLight, worldState = null) {
     this.scene = scene;
     this.renderer = renderer;
     this.sunLight = sunLight;
     this.hemiLight = hemiLight;
+    this.worldState = worldState;
     this.sky = new Sky();
     this.sky.name = 'ProceduralSky';
     this.sky.scale.setScalar(450000);
@@ -81,12 +83,21 @@ export class EnvironmentRenderer {
     this._iblTimer = null;
     this._lastIblUpdate = 0;
     this.enabled = true;
+    this._skyLoadKey = null;
+    this._skyLoadToken = 0;
+    this._panoramaTexture = null;
   }
 
   sync(environment, isUnlit = false) {
     if (environment) applyRendererLook(this.renderer, environment);
     if (!environment) {
       this._setIblEnabled(false);
+      this._skyLoadKey = null;
+      this._skyLoadToken += 1;
+      if (this._panoramaTexture) { this._panoramaTexture.image?.close?.(); this._panoramaTexture.dispose(); this._panoramaTexture = null; }
+      this.scene.backgroundRotation?.set(0, 0, 0);
+      this.scene.environmentRotation?.set(0, 0, 0);
+      this.scene.backgroundIntensity = 1;
       this.cloudLayer.visible = false;
       this.sky.visible = false;
       this.scene.background = new THREE.Color(0x0b1936);
@@ -102,7 +113,9 @@ export class EnvironmentRenderer {
     const elevation = Number(sky.sunElevation ?? 28);
     const azimuth = Number(sky.sunAzimuth ?? 140);
     const direction = sunDirection(elevation, azimuth);
-    this.sky.visible = hasSkySettings && sky.mode !== 'gradient' && sky.mode !== 'hdri';
+    const panoramaMode = ['panorama', 'hdri'].includes(sky.mode) && Boolean(sky.textureHash || sky.textureAssetId || sky.hdriAssetId);
+    const proceduralMode = !sky.mode || sky.mode === 'procedural';
+    this.sky.visible = hasSkySettings && proceduralMode;
     const uniforms = this.sky.material.uniforms;
     uniforms.turbidity.value = Number(sky.turbidity ?? 4);
     uniforms.rayleigh.value = Number(sky.rayleigh ?? 1.5);
@@ -111,9 +124,26 @@ export class EnvironmentRenderer {
     uniforms.sunPosition.value.copy(direction);
     uniforms.up.value.set(0, 1, 0);
     this.sky.material.uniformsNeedUpdate = true;
-    if (!hasSkySettings || sky.mode === 'gradient' || sky.mode === 'hdri') {
+    if (!hasSkySettings || sky.mode === 'gradient' || sky.mode === 'cubemap') {
       this.scene.background = new THREE.Color(sky.horizonColor || environment.skyColor || '#87b8de');
+    } else if (panoramaMode) {
+      // Keep an already loaded panorama background during unrelated world syncs.
+      // Object edits call syncFromWorldState(), and replacing it with the fallback
+      // color here would make the panorama disappear while _loadPanoramaSky
+      // correctly short-circuits for an unchanged texture key.
+      if (!this._panoramaTexture) {
+        this.scene.background = new THREE.Color(sky.horizonColor || environment.skyColor || '#87b8de');
+      }
     } else this.scene.background = null;
+    if (panoramaMode) this._loadPanoramaSky(sky.textureHash || this.worldState?.getAsset(sky.textureAssetId)?.hash || this.worldState?.getAsset(sky.hdriAssetId)?.hash || sky.textureAssetId || sky.hdriAssetId, sky, Boolean(environment.ambientSettings?.ibl) && sky.iblFromSky !== false && !isUnlit);
+    else {
+      this._skyLoadKey = null;
+      this._skyLoadToken += 1;
+      if (this._panoramaTexture) { this._panoramaTexture.dispose(); this._panoramaTexture = null; }
+      this.scene.backgroundRotation?.set(0, 0, 0);
+      this.scene.environmentRotation?.set(0, 0, 0);
+      this.scene.backgroundIntensity = 1;
+    }
 
     const fog = environment.fog || {};
     const fogColor = fog.color && fog.color !== 'auto' ? fog.color : (sky.horizonColor || environment.skyColor || '#b7d4e8');
@@ -160,6 +190,66 @@ export class EnvironmentRenderer {
     this.hemiLight.intensity = isUnlit ? 0.95 : Number(hemi.intensity ?? environment.ambient ?? 0.75);
     this.scene.environmentIntensity = Number(ambient.iblIntensity ?? 0.9);
     this._setIblEnabled(Boolean(ambient.ibl) && !isUnlit);
+  }
+
+  async _loadPanoramaSky(assetId, sky, iblEnabled) {
+    const rotation = Number(sky.rotation || 0);
+    const key = `${assetId}:${rotation}:${sky.exposure ?? 1}:${iblEnabled}`;
+    if (this._skyLoadKey === key) return;
+    this._skyLoadKey = key;
+    const token = ++this._skyLoadToken;
+    try {
+      const record = await getContentBlobFromIDB(assetId && String(assetId).includes(':') ? assetId.split(':').at(-1) : assetId);
+      if (!record?.blob) throw new Error('Không tìm thấy dữ liệu panorama trong thư viện cục bộ.');
+      if (typeof createImageBitmap !== 'function') throw new Error('Trình duyệt không hỗ trợ giải mã ảnh panorama.');
+      const bitmap = await createImageBitmap(record.blob);
+      const canvas = document.createElement('canvas');
+      canvas.width = bitmap.width;
+      canvas.height = bitmap.height;
+      const context = canvas.getContext('2d', { willReadFrequently: true });
+      context.drawImage(bitmap, 0, 0);
+      const tintHex = sky.tint || '#ffffff';
+      const tint = [1, 3, 5].map((offset) => parseInt(tintHex.slice(offset, offset + 2), 16) / 255);
+      if (tint.some((channel) => channel < 1)) {
+        const image = context.getImageData(0, 0, canvas.width, canvas.height);
+        for (let index = 0; index < image.data.length; index += 4) {
+          image.data[index] = Math.round(image.data[index] * tint[0]);
+          image.data[index + 1] = Math.round(image.data[index + 1] * tint[1]);
+          image.data[index + 2] = Math.round(image.data[index + 2] * tint[2]);
+        }
+        context.putImageData(image, 0, 0);
+      }
+      bitmap.close?.();
+      const texture = new THREE.CanvasTexture(canvas);
+      texture.mapping = THREE.EquirectangularReflectionMapping;
+      texture.colorSpace = THREE.SRGBColorSpace;
+      texture.needsUpdate = true;
+      if (token !== this._skyLoadToken) { texture.dispose(); return; }
+      const previousTexture = this._panoramaTexture;
+      this._panoramaTexture = texture;
+      this.scene.background = texture;
+      this.scene.backgroundRotation?.set(0, Math.PI + rotation * DEG, 0);
+      this.scene.environmentRotation?.set(0, Math.PI + rotation * DEG, 0);
+      if (iblEnabled) {
+        this._pmremGenerator ||= new THREE.PMREMGenerator(this.renderer);
+        this._pmremGenerator.compileEquirectangularShader();
+        const target = this._pmremGenerator.fromEquirectangular(texture);
+        const oldTarget = this._pmremTarget;
+        this._pmremTarget = target;
+        this.scene.environment = target.texture;
+        if (oldTarget) oldTarget.dispose();
+      } else {
+        this.scene.environment = null;
+        this._pmremTarget?.dispose();
+        this._pmremTarget = null;
+      }
+      if (previousTexture) { previousTexture.image?.close?.(); previousTexture.dispose(); }
+      this.scene.backgroundIntensity = THREE.MathUtils.clamp(Number(sky.exposure ?? 1), 0, 5);
+    } catch (error) {
+      if (token !== this._skyLoadToken) return;
+      this._skyLoadKey = null;
+      console.warn('[Environment] Panorama sky could not be loaded; showing gradient fallback:', error);
+    }
   }
 
   _setIblEnabled(enabled) {

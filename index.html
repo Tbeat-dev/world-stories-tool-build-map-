@@ -654,7 +654,13 @@
                   <button id="btn-cb-import" class="icon-btn primary" type="button" data-tooltip="Import Assets" aria-label="Import Assets"></button>
                   <div id="menu-cb-import" class="ue-popover-menu"></div>
                 </div>
+                <div class="ue-dropdown-anchor">
+                  <button id="btn-cb-local-folder" class="icon-btn" type="button" data-tooltip="Connect a local Windows Assets folder" aria-label="Local Assets Folder">📁</button>
+                  <div id="menu-cb-local-folder" class="ue-popover-menu"></div>
+                </div>
+                <span id="cb-local-folder-status" class="cb-local-folder-status">Chưa kết nối thư mục</span>
                 <button id="btn-import-glb" type="button" hidden>Import GLB</button>
+                <button id="btn-import-texture" type="button" hidden>Import Texture / Image</button>
                 <button id="btn-import-folder" type="button" hidden>Import Folder</button>
 
                 <div class="ue-tb-sep"></div>
@@ -664,7 +670,9 @@
               </div>
               <div class="cb-topbar-right">
                 <button id="btn-analyze-assets" class="icon-btn" type="button" data-tooltip="Analyze Asset Roles & Pivot" aria-label="Analyze Assets"></button>
-                <input id="input-import-glb" type="file" accept=".glb,.gltf,.bin,.png,.jpg,.jpeg,.webp,.ktx2,image/*" multiple hidden />
+                <button id="btn-smart-assign" class="icon-btn" type="button" data-tooltip="Suggest compatible Sky/Audio assignments" aria-label="Smart Assign">✨</button>
+                <input id="input-import-glb" type="file" accept=".glb,.gltf,.bin,.png,.jpg,.jpeg,.webp,.bmp,.gif,.svg,.wav,.mp3,.ogg,.oga,.opus,.m4a,.aac,.flac,.webm,.aiff,.aif,.json,.csv,.txt,image/*,audio/*,text/plain,application/json" multiple hidden />
+                <input id="input-import-texture" type="file" accept="image/png,image/jpeg,image/webp,image/bmp,image/gif,image/svg+xml,.png,.jpg,.jpeg,.webp,.bmp,.gif,.svg" multiple hidden />
                 <input id="input-import-folder" type="file" webkitdirectory directory multiple hidden />
               </div>
             </div>
@@ -693,8 +701,15 @@
                   </div>
                   <select id="asset-type-filter" data-tooltip="Filter Format" aria-label="Filter Format">
                     <option value="all">All</option>
+                    <option value="model">Models</option>
                     <option value="gltf">GLTF</option>
                     <option value="glb">GLB</option>
+                    <option value="texture">Textures</option>
+                    <option value="audio">Audio</option>
+                    <option value="hdr">HDRI</option>
+                    <option value="material">Materials</option>
+                    <option value="heightmap">Heightmaps</option>
+                    <option value="data">Data</option>
                   </select>
                   <select id="asset-sort-select" data-tooltip="Sort Order" aria-label="Sort Order">
                     <option value="recent">Recent</option>

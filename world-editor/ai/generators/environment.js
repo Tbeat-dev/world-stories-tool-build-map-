@@ -146,7 +146,7 @@ export function validate(rawParams = {}, rawSeed = null) {
   const rawHours = Number(p.timeOfDayHours ?? (typeof p.timeOfDay === 'number' ? p.timeOfDay : NaN));
   const timeOfDayHours = Number.isFinite(rawHours) ? ((rawHours % 24) + 24) % 24 : ({ dawn: 6, day: 12, dusk: 18, night: 0, overcast: 12 })[timeOfDay];
   const quality = enumValue(String(p.quality || 'auto').toLowerCase(), QUALITY_LEVELS, 'auto');
-  const skyMode = enumValue(sourceSky.mode, ['procedural', 'gradient', 'hdri'], 'procedural');
+  const skyMode = enumValue(sourceSky.mode, ['procedural', 'gradient', 'hdri', 'panorama', 'cubemap'], 'procedural');
   const fogMode = enumValue(sourceFog.mode, ['none', 'exp2', 'height'], fogDensity > 0 ? 'exp2' : 'none');
   const post = {
     aa: enumValue(sourcePost.aa, ['none', 'smaa', 'fxaa', 'msaa'], 'smaa'),
@@ -187,6 +187,14 @@ export function validate(rawParams = {}, rawSeed = null) {
         mieCoefficient: clamp(sourceSky.mieCoefficient, 0, 0.1, 0.005),
         mieDirectionalG: clamp(sourceSky.mieDirectionalG, 0, 0.99, 0.8),
         hdriAssetId: typeof sourceSky.hdriAssetId === 'string' ? sourceSky.hdriAssetId : null,
+        textureAssetId: typeof sourceSky.textureAssetId === 'string' ? sourceSky.textureAssetId : null,
+        textureHash: typeof sourceSky.textureHash === 'string' ? sourceSky.textureHash : null,
+        rotation: clamp(sourceSky.rotation, -360, 360, 0),
+        exposure: clamp(sourceSky.exposure, 0, 5, 1),
+        tint: sanitizeHexColor(sourceSky.tint, '#ffffff'),
+        sunFromSky: Boolean(sourceSky.sunFromSky),
+        iblFromSky: sourceSky.iblFromSky !== undefined ? Boolean(sourceSky.iblFromSky) : Boolean(sourceAmbient.ibl),
+        fogFromHorizon: Boolean(sourceSky.fogFromHorizon),
         horizonColor: sanitizeHexColor(sourceSky.horizonColor, skyColor),
       },
       clouds: { on: Boolean(p.clouds?.on), coverage: clamp(p.clouds?.coverage, 0, 1, 0.45), softness: clamp(p.clouds?.softness, 0, 1, 0.6), speed: clamp(p.clouds?.speed, 0, 1, 0.02), height: clamp(p.clouds?.height, 1, 10000, 400), color: sanitizeHexColor(p.clouds?.color, '#ffffff') },

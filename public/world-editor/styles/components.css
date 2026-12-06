@@ -2033,6 +2033,15 @@ textarea.invalid {
   overflow: hidden;
 }
 
+.cb-local-folder-status {
+  max-width: 190px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-muted);
+  font-size: 10px;
+}
+
 .cb-crumb-btn {
   background: transparent;
   border-color: transparent;

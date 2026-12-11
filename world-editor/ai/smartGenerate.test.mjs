@@ -121,7 +121,7 @@ test('SG-3: Ground generator clamps out-of-range params and builds deterministic
   });
   assert.equal(res.params.size[0], 2048);
   assert.equal(res.params.size[1], 1);
-  assert.equal(res.params.tile, 32);
+  assert.equal(res.params.tile, 64);
   assert.equal(res.params.edgeFade, 0);
   assert.equal(res.params.preset, 'grass');
   assert.ok(res.warnings.length >= 4);

@@ -128,6 +128,8 @@
       <!-- Hidden utility inputs for file dialogs -->
       <input id="input-load-json" type="file" accept=".json,application/json" hidden />
       <input id="input-load-zip" type="file" accept=".zip,application/zip" hidden />
+      <input id="input-import-tbeat" type="file" accept=".tbeat,.zip,application/zip,application/octet-stream" hidden />
+      <input id="input-relink-assets" type="file" multiple hidden />
     </section>
 
     <!-- Dockview Workbench Host (replaces static splitters when dockview-active is enabled) -->
@@ -289,9 +291,12 @@
               <div class="form-grid-2">
                 <div class="field-row">
                   <select id="ai-target-mode" aria-label="Target Mode" data-tooltip="Target Mode">
-                    <option value="new_zone">New Zone</option>
+                    <option value="whole_zone">Cả Zone</option>
                     <option value="add_to_zone">Add to Zone</option>
                     <option value="replace_zone">Replace Zone</option>
+                    <option value="selection_bounds">Vùng chọn</option>
+                    <option value="around_camera">Quanh camera</option>
+                    <option value="new_zone">New Zone</option>
                   </select>
                 </div>
 
@@ -318,6 +323,39 @@
                 </select>
                 <input id="ai-target-radius" type="number" min="1" step="1" value="512" aria-label="Target radius in meters" title="Radius in meters" />
               </div>
+
+              <div id="ai-zone-metrics-bar" class="ai-zone-metrics-bar">
+                <span id="ai-zone-dimensions" class="ai-zone-dimensions" data-tooltip="Live target Zone dimensions & tile/object estimate">100 × 100 m (1 ha)</span>
+                <div style="display:flex;align-items:center;gap:4px;">
+                  <select id="ai-tile-size" aria-label="Tile Size" data-tooltip="Kích thước mỗi ô tiling (m)" style="width:auto;padding:2px 6px;font-size:11px;">
+                    <option value="128">128m</option>
+                    <option value="256" selected>256m</option>
+                    <option value="512">512m</option>
+                  </select>
+                  <button id="btn-ai-inspect-context" class="chip-btn" type="button" data-tooltip="Xem ngữ cảnh ZONE gửi cho AI">Xem ngữ cảnh gửi AI</button>
+                </div>
+              </div>
+
+              <div id="ai-zone-expansion-banner" class="ai-expansion-banner" hidden>
+                <span id="ai-zone-expansion-text">Zone đã mở rộng — Sinh phần mới?</span>
+                <div style="display:flex;gap:4px;flex-shrink:0;">
+                  <button id="btn-ai-fill-new-area" class="primary" type="button" data-tooltip="Chỉ sinh nội dung vào phần diện tích mới mở rộng">Fill new area</button>
+                  <button id="btn-ai-dismiss-expansion" type="button" data-tooltip="Bỏ qua cảnh báo mở rộng Zone này">Bỏ qua</button>
+                </div>
+              </div>
+
+              <div id="ai-tile-progress-wrap" class="ai-section-card" hidden>
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
+                  <span id="ai-tile-progress-label" style="font-size:11px;font-weight:600;">Ô 0/0</span>
+                  <div style="display:flex;gap:4px;">
+                    <button id="btn-ai-tile-pause" type="button" data-tooltip="Tạm dừng / Tiếp tục sinh theo ô">Pause</button>
+                    <button id="btn-ai-tile-cancel" class="danger" type="button" data-tooltip="Hủy sinh ô hiện tại (giữ các ô đã xong)">Cancel</button>
+                  </div>
+                </div>
+                <div class="ai-tile-progress-bar">
+                  <div id="ai-tile-progress-fill" class="ai-tile-progress-fill" style="width:0%;"></div>
+                </div>
+              </div>
             </div>
 
             <div id="ai-plan-preview"></div>
@@ -336,6 +374,8 @@
             <div id="ai-provider-notice" class="ai-provider-notice"></div>
             <div class="ai-btn-row">
               <button id="btn-ai-generate" class="primary" type="button" data-tooltip="Generate Build Plan">Generate</button>
+              <button id="btn-ai-fill-zone" type="button" data-tooltip="Phủ toàn bộ Zone theo từng ô (256m) trong 1 Undo">Fill Zone</button>
+              <button id="btn-ai-regen-zone" type="button" data-tooltip="Xóa nội dung AI cũ chưa sửa và sinh lại toàn bộ Zone">Regenerate Zone</button>
               <button id="btn-ai-world-blueprint" type="button" data-tooltip="Generate a macro World Blueprint">Plan World</button>
               <button id="btn-ai-world-blueprint-sample" type="button" data-tooltip="Create an offline sample World Blueprint">Sample World</button>
               <button id="btn-ai-cancel" class="icon-btn danger" type="button" hidden data-tooltip="Cancel Request" aria-label="Cancel Request"></button>
@@ -510,6 +550,7 @@
               <svg class="panel-title-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><path d="M4 6h16M8 12h12M8 18h12M4 12h.01M4 18h.01"/></svg>
               <span>Hierarchy</span>
               <span id="hierarchy-count" class="badge">0</span>
+              <span id="hierarchy-selected-badge" class="badge badge-accent" hidden>0 selected</span>
             </div>
             <div class="panel-actions">
               <button id="btn-collapse-hierarchy" class="icon-btn" type="button" data-tooltip="Collapse Hierarchy" aria-label="Collapse Hierarchy"></button>
@@ -822,6 +863,11 @@
     <button id="ctx-focus" type="button">Focus (F)</button>
     <button id="ctx-rename" type="button">Rename (F2)</button>
     <button id="ctx-duplicate" type="button">Duplicate (Ctrl+D)</button>
+    <button id="ctx-group" type="button">Group (Ctrl+G)</button>
+    <button id="ctx-ungroup" type="button">Ungroup (Ctrl+Shift+G)</button>
+    <button id="ctx-select-children" type="button">Select Children</button>
+    <button id="ctx-select-plan" type="button">Select Same AI Plan</button>
+    <button id="ctx-select-asset" type="button">Select Same Asset</button>
     <button id="ctx-copy-id" type="button">Copy ID</button>
     <button id="ctx-delete" class="danger" type="button">Delete (Del)</button>
   </div>

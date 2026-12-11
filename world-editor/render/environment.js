@@ -1,6 +1,11 @@
 import * as THREE from 'three';
 import { Sky } from 'three/addons/objects/Sky.js';
 import { getContentBlobFromIDB } from '../storage.js';
+import {
+  applyTextureSettingsToThreeTexture,
+  buildProcessedTextureCanvas,
+  resolveThreeTextureParams,
+} from './textureApply.js';
 
 const DEG = Math.PI / 180;
 
@@ -25,12 +30,13 @@ export function applyRendererLook(renderer, environment = null) {
 }
 
 export class EnvironmentRenderer {
-  constructor(scene, renderer, sunLight, hemiLight, worldState = null) {
+  constructor(scene, renderer, sunLight, hemiLight, worldState = null, textureManager = null) {
     this.scene = scene;
     this.renderer = renderer;
     this.sunLight = sunLight;
     this.hemiLight = hemiLight;
     this.worldState = worldState;
+    this.textureManager = textureManager;
     this.sky = new Sky();
     this.sky.name = 'ProceduralSky';
     this.sky.scale.setScalar(450000);
@@ -50,20 +56,20 @@ export class EnvironmentRenderer {
       fragmentShader: `
         varying vec3 vDirection;
         uniform float time; uniform float coverage; uniform float softness; uniform vec3 cloudColor;
-        vec3 mod289(vec3 x){return x-floor(x*(1.0/289.0))*289.0;}
-        vec4 mod289(vec4 x){return x-floor(x*(1.0/289.0))*289.0;}
-        vec4 permute(vec4 x){return mod289(((x*34.0)+1.0)*x);}
-        vec4 taylorInvSqrt(vec4 r){return 1.79284291400159-0.85373472095314*r;}
+        float hash21(vec2 p, float z){
+          vec3 p3 = fract(vec3(p.xyx) * 0.1031 + vec3(z * 0.0713));
+          p3 += dot(p3, p3.yzx + 33.33);
+          return fract((p3.x + p3.y) * p3.z);
+        }
         float cnoise(vec3 P){
-          vec3 a0=floor(P), d= P-a0; d=d*d*(3.0-2.0*d);
-          vec4 x=a0.xxyy+vec4(0.0,1.0,0.0,1.0), y=a0.zzww+vec4(0.0,0.0,1.0,1.0);
-          vec4 ix=mod289(x), iy=mod289(y); vec4 i=permute(permute(ix)+iy);
-          vec4 gx=fract(i*(1.0/7.0)); vec4 gy=fract(floor(gx)*(1.0/7.0))-0.5; gx=fract(gx);
-          vec4 gz=vec4(0.5)-abs(gx)-abs(gy); vec4 sz=step(gz,vec4(0.0)); gx-=sz*(step(0.0,gx)-0.5); gy-=sz*(step(0.0,gy)-0.5);
-          vec3 g0=vec3(gx.x,gy.x,gz.x), g1=vec3(gx.y,gy.y,gz.y), g2=vec3(gx.z,gy.z,gz.z), g3=vec3(gx.w,gy.w,gz.w);
-          vec4 norm=taylorInvSqrt(vec4(dot(g0,g0),dot(g1,g1),dot(g2,g2),dot(g3,g3))); g0*=norm.x; g1*=norm.y; g2*=norm.z; g3*=norm.w;
-          float n0=dot(g0,d), n1=dot(g1,d-vec3(1.0,0.0,0.0)), n2=dot(g2,d-vec3(0.0,1.0,0.0)), n3=dot(g3,d-vec3(1.0,1.0,0.0));
-          return 0.5+0.5*clamp(2.2*(n0+n1+n2+n3),-1.0,1.0);
+          vec2 i = floor(P.xy);
+          vec2 f = fract(P.xy);
+          vec2 u = f * f * (3.0 - 2.0 * f);
+          float a = hash21(i, P.z);
+          float b = hash21(i + vec2(1.0, 0.0), P.z);
+          float c = hash21(i + vec2(0.0, 1.0), P.z);
+          float d = hash21(i + vec2(1.0, 1.0), P.z);
+          return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
         }
         void main(){
           vec3 p=normalize(vDirection); vec2 uv=vec2(atan(p.z,p.x), asin(clamp(p.y,-1.0,1.0)));
@@ -194,7 +200,11 @@ export class EnvironmentRenderer {
 
   async _loadPanoramaSky(assetId, sky, iblEnabled) {
     const rotation = Number(sky.rotation || 0);
-    const key = `${assetId}:${rotation}:${sky.exposure ?? 1}:${iblEnabled}`;
+    const asset = sky.textureAssetId ? this.worldState?.getAsset?.(sky.textureAssetId) : null;
+    const gpuCap = this.renderer?.capabilities?.getMaxAnisotropy?.() ?? 16;
+    const texParams = asset ? resolveThreeTextureParams(asset, gpuCap) : null;
+    const sigSuffix = texParams ? `:${texParams.signature}:${sky.tint || '#ffffff'}` : '';
+    const key = `${assetId}:${rotation}:${sky.exposure ?? 1}:${iblEnabled}${sigSuffix}`;
     if (this._skyLoadKey === key) return;
     this._skyLoadKey = key;
     const token = ++this._skyLoadToken;
@@ -203,27 +213,26 @@ export class EnvironmentRenderer {
       if (!record?.blob) throw new Error('Không tìm thấy dữ liệu panorama trong thư viện cục bộ.');
       if (typeof createImageBitmap !== 'function') throw new Error('Trình duyệt không hỗ trợ giải mã ảnh panorama.');
       const bitmap = await createImageBitmap(record.blob);
-      const canvas = document.createElement('canvas');
-      canvas.width = bitmap.width;
-      canvas.height = bitmap.height;
-      const context = canvas.getContext('2d', { willReadFrequently: true });
-      context.drawImage(bitmap, 0, 0);
-      const tintHex = sky.tint || '#ffffff';
-      const tint = [1, 3, 5].map((offset) => parseInt(tintHex.slice(offset, offset + 2), 16) / 255);
-      if (tint.some((channel) => channel < 1)) {
-        const image = context.getImageData(0, 0, canvas.width, canvas.height);
-        for (let index = 0; index < image.data.length; index += 4) {
-          image.data[index] = Math.round(image.data[index] * tint[0]);
-          image.data[index + 1] = Math.round(image.data[index + 1] * tint[1]);
-          image.data[index + 2] = Math.round(image.data[index + 2] * tint[2]);
-        }
-        context.putImageData(image, 0, 0);
+      let canvas;
+      try {
+        const processed = buildProcessedTextureCanvas({
+          source: bitmap,
+          width: bitmap.width,
+          height: bitmap.height,
+          settings: asset?.importSettings || { usage: 'Panorama (bầu trời)', flipY: true },
+          usage: asset?.usage || 'Panorama (bầu trời)',
+          tintHex: sky.tint || '#ffffff',
+        });
+        canvas = processed.canvas;
+      } finally {
+        bitmap.close?.();
       }
-      bitmap.close?.();
       const texture = new THREE.CanvasTexture(canvas);
       texture.mapping = THREE.EquirectangularReflectionMapping;
-      texture.colorSpace = THREE.SRGBColorSpace;
-      texture.needsUpdate = true;
+      applyTextureSettingsToThreeTexture(texture, asset || { usage: 'Panorama (bầu trời)', importSettings: { usage: 'Panorama (bầu trời)', flipY: true } }, {
+        renderer: this.renderer,
+        maxAnisotropy: gpuCap,
+      });
       if (token !== this._skyLoadToken) { texture.dispose(); return; }
       const previousTexture = this._panoramaTexture;
       this._panoramaTexture = texture;

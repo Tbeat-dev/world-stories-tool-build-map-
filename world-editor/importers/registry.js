@@ -110,3 +110,210 @@ export const IMPORT_PRESETS = {
   Ambience: { class: 'Ambient', forceMono: true, loop: true, loadType: 'auto' },
   Nhạc: { class: 'Music', forceMono: false, loop: true, loadType: 'auto' },
 };
+
+const packageCollectors = new Map();
+
+export function registerAssetPackageCollector(type, collector) {
+  if (typeof type !== 'string' || !type.trim() || typeof collector !== 'function') {
+    throw new Error('Package collector phải có type hợp lệ và hàm xử lý.');
+  }
+  packageCollectors.set(type.trim(), collector);
+}
+
+export function listPackageCollectorTypes() {
+  const types = new Set(packageCollectors.keys());
+  for (const importer of importers.values()) {
+    for (const type of importer.types || []) types.add(type);
+  }
+  return [...types];
+}
+
+function guessExtensionFromNameOrMime(name = '', mimeType = '', fallback = 'bin') {
+  const match = String(name || '').match(/\.([a-z0-9]{1,8})$/i);
+  if (match) return match[1].toLowerCase();
+  const mime = String(mimeType || '').toLowerCase();
+  const map = {
+    'image/png': 'png',
+    'image/jpeg': 'jpg',
+    'image/webp': 'webp',
+    'image/bmp': 'bmp',
+    'image/gif': 'gif',
+    'image/svg+xml': 'svg',
+    'audio/wav': 'wav',
+    'audio/mpeg': 'mp3',
+    'audio/ogg': 'ogg',
+    'application/json': 'json',
+    'text/plain': 'txt',
+    'text/csv': 'csv',
+    'model/gltf-binary': 'glb',
+    'model/gltf+json': 'gltf',
+  };
+  return map[mime] || fallback;
+}
+
+async function collectDefaultContentBlobAsset(asset, deps) {
+  if (!asset?.hash) {
+    return { ok: false, missing: true, reason: `Asset ${asset?.name || asset?.assetId} thiếu hash nội dung.` };
+  }
+  const blobRecord = await deps.getContentBlobFromIDB(asset.hash);
+  if (!blobRecord?.blob) {
+    return {
+      ok: false,
+      missing: true,
+      expectedSha256: asset.hash.toLowerCase(),
+      reason: `Thiếu dữ liệu blob (${asset.hash.slice(0, 10)}...) của ${asset.name}.`,
+    };
+  }
+  const fileName = blobRecord.name || asset.source?.name || asset.name || 'asset';
+  const mimeType = blobRecord.mimeType || asset.mimeType || 'application/octet-stream';
+  const ext = guessExtensionFromNameOrMime(fileName, mimeType, 'bin');
+  return {
+    ok: true,
+    kind: 'contentBlob',
+    blobs: [{
+      role: 'primary',
+      sha256: asset.hash.toLowerCase(),
+      ext,
+      mimeType,
+      name: fileName,
+      blob: blobRecord.blob,
+      byteLength: blobRecord.blob.size,
+    }],
+  };
+}
+
+registerAssetPackageCollector('material', async () => ({
+  ok: true,
+  kind: 'metadata-only',
+  blobs: [],
+}));
+
+registerAssetPackageCollector('model', async (asset, deps) => {
+  const bundle = await deps.getAssetBundleFromIDB(asset.assetId);
+  if (bundle?.files?.length) {
+    const blobs = [];
+    let mainFileMeta = null;
+    for (const file of bundle.files) {
+      const buf = await file.arrayBuffer();
+      const sha256 = await sha256Hex(buf);
+      const ext = guessExtensionFromNameOrMime(file.name, file.type, 'bin');
+      const mimeType = file.type || 'application/octet-stream';
+      const isMain = file.name === bundle.mainFileName || file.name.split('/').pop() === String(bundle.mainFileName || '').split('/').pop();
+      blobs.push({
+        role: isMain ? 'bundle-main' : 'bundle-file',
+        relativePath: file.name,
+        sha256,
+        ext,
+        mimeType,
+        name: file.name,
+        blob: new Blob([buf], { type: mimeType }),
+        byteLength: buf.byteLength,
+      });
+      if (isMain && !mainFileMeta) {
+        mainFileMeta = { sha256, relativePath: file.name, name: file.name, mimeType };
+      }
+    }
+    if (!mainFileMeta) {
+      return { ok: false, missing: true, reason: `Không tìm thấy file chính của model ${asset.name} trong bundle.` };
+    }
+    return {
+      ok: true,
+      kind: 'modelBundleFiles',
+      mainFile: mainFileMeta,
+      blobs,
+    };
+  }
+  if (bundle?.mainFile) {
+    const blobs = [];
+    const mainBuf = await bundle.mainFile.arrayBuffer();
+    const mainSha256 = await sha256Hex(mainBuf);
+    const mainMime = bundle.mainFile.type || asset.mimeType || 'model/gltf-binary';
+    const mainPath = bundle.mainPath || bundle.mainFileName || `${asset.name}.glb`;
+    blobs.push({
+      role: 'bundle-main',
+      relativePath: mainPath,
+      sha256: mainSha256,
+      ext: guessExtensionFromNameOrMime(mainPath, mainMime, 'glb'),
+      mimeType: mainMime,
+      name: bundle.mainFileName || asset.name,
+      blob: new Blob([mainBuf], { type: mainMime }),
+      byteLength: mainBuf.byteLength,
+    });
+    const resources = [];
+    for (const res of bundle.resolvedResources || []) {
+      const buf = await res.file.arrayBuffer();
+      const sha256 = await sha256Hex(buf);
+      const mime = res.file.type || 'application/octet-stream';
+      const relPath = res.path || res.name;
+      blobs.push({
+        role: 'bundle-resource',
+        uri: res.uri,
+        resourceKey: res.resourceKey,
+        relativePath: relPath,
+        sha256,
+        ext: guessExtensionFromNameOrMime(relPath, mime, 'bin'),
+        mimeType: mime,
+        name: res.name,
+        blob: new Blob([buf], { type: mime }),
+        byteLength: buf.byteLength,
+      });
+      resources.push({ uri: res.uri, resourceKey: res.resourceKey, path: relPath, name: res.name, sha256, mimeType: mime });
+    }
+    return {
+      ok: true,
+      kind: 'modelBundleResolved',
+      mainFile: { sha256: mainSha256, relativePath: mainPath, name: bundle.mainFileName || asset.name, mimeType: mainMime },
+      resources,
+      blobs,
+    };
+  }
+  if (asset.path && !/^[a-z][a-z0-9+.-]*:\/\//i.test(asset.path) && typeof deps.fetch === 'function') {
+    try {
+      const resp = await deps.fetch(asset.path);
+      if (resp?.ok) {
+        const buf = await resp.arrayBuffer();
+        const sha256 = await sha256Hex(buf);
+        const mimeType = resp.headers?.get?.('content-type') || asset.mimeType || 'model/gltf-binary';
+        return {
+          ok: true,
+          kind: 'modelSingle',
+          mainFile: { sha256, relativePath: asset.path, name: asset.path.split('/').pop() || asset.name, mimeType },
+          blobs: [{
+            role: 'bundle-main',
+            relativePath: asset.path,
+            sha256,
+            ext: guessExtensionFromNameOrMime(asset.path, mimeType, 'glb'),
+            mimeType,
+            name: asset.path.split('/').pop() || asset.name,
+            blob: new Blob([buf], { type: mimeType }),
+            byteLength: buf.byteLength,
+          }],
+        };
+      }
+    } catch {
+      // Static fetch unavailable
+    }
+  }
+  return {
+    ok: false,
+    missing: true,
+    expectedSha256: asset.bundleManifest?.mainSha256 || asset.hash || null,
+    reason: `Thiếu file model ${asset.name} (${asset.assetId}).`,
+  };
+});
+
+export async function collectAssetPackageBlobs(asset, deps) {
+  const type = asset?.type || 'model';
+  const custom = packageCollectors.get(type);
+  if (custom) return custom(asset, deps);
+  for (const importer of importers.values()) {
+    if ((importer.types || []).includes(type)) {
+      if (typeof importer.packageAssetCollector === 'function') {
+        return importer.packageAssetCollector(asset, deps);
+      }
+      return collectDefaultContentBlobAsset(asset, deps);
+    }
+  }
+  if (asset?.hash) return collectDefaultContentBlobAsset(asset, deps);
+  return { ok: true, kind: 'metadata-only', blobs: [] };
+}

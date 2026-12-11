@@ -13,6 +13,9 @@
 import * as THREE from 'three';
 import {
   AssignObjectMaterialCommand,
+  AssignObjectMaterialSlotsCommand,
+  ChangeObjectsZoneBatchCommand,
+  CreateMaterialFromTextureCommand,
   DeleteFoliageInstancesCommand,
   DemoteObjectToFoliageCommand,
   PromoteFoliageInstanceCommand,
@@ -21,6 +24,7 @@ import {
   ReparentObjectCommand,
   ResnapToSurfaceCommand,
   SetEnvironmentCommand,
+  UpdateAssetMaterialSlotsCommand,
   UpdateObjectCollisionCommand,
   UpdateObjectCommand,
   UpdateObjectsBatchCommand,
@@ -611,6 +615,81 @@ export class DetailsController {
           matRow.querySelector('#insp-mat-mgr-btn').addEventListener('click', () => {
             ui.openMaterialManagerModal();
           });
+
+          const slotDescriptors = ui.viewport?.getModelMaterialSlotDescriptors?.(obj.assetId) || [];
+          const asset = obj.assetId ? ws.getAsset(obj.assetId) : null;
+          if (slotDescriptors.length > 0 && !obj.materialRef) {
+            this._slotScope = this._slotScope || 'instance';
+            const slotWrap = document.createElement('div');
+            slotWrap.className = 'field-row';
+            slotWrap.dataset.searchTerms = 'material slots submesh instance asset override';
+            const scopeHead = document.createElement('div');
+            scopeHead.className = 'tf-row-head';
+            scopeHead.innerHTML = `<span class="tf-row-title">Material Slots (${slotDescriptors.length})</span>`;
+            const scopeSel = document.createElement('select');
+            scopeSel.id = 'insp-slots-scope';
+            scopeSel.setAttribute('aria-label', 'Material Slot Scope');
+            scopeSel.style.width = 'auto';
+            scopeSel.style.fontSize = '11px';
+            scopeSel.innerHTML = `<option value="instance"${this._slotScope === 'instance' ? ' selected' : ''}>This Instance</option><option value="asset"${this._slotScope === 'asset' ? ' selected' : ''}>All Instances (Asset)</option>`;
+            scopeSel.addEventListener('change', () => {
+              this._slotScope = scopeSel.value;
+              this.render();
+            });
+            scopeHead.appendChild(scopeSel);
+            slotWrap.appendChild(scopeHead);
+
+            for (const slotDesc of slotDescriptors) {
+              const sRow = document.createElement('div');
+              sRow.style.display = 'flex';
+              sRow.style.gap = '4px';
+              sRow.style.marginTop = '4px';
+              const wrap = document.createElement('div');
+              wrap.className = 'input-prefix-wrap';
+              wrap.style.flex = '1';
+              wrap.dataset.tooltip = `${slotDesc.name} (Slot ${slotDesc.slotIndex})`;
+              const prefix = document.createElement('span');
+              prefix.className = 'input-prefix';
+              prefix.textContent = `[${slotDesc.slotIndex}]`;
+              const sel = document.createElement('select');
+              sel.className = 'insp-slot-mat-select';
+              sel.dataset.slotIndex = String(slotDesc.slotIndex);
+              sel.setAttribute('aria-label', `Slot ${slotDesc.slotIndex} ${slotDesc.name}`);
+              const assetSlotMat = asset?.materialSlots?.find((s) => Number(s.slotIndex) === Number(slotDesc.slotIndex));
+              const currentMatId = this._slotScope === 'asset'
+                ? (assetSlotMat?.materialId || assetSlotMat?.materialAssetId || '')
+                : (obj.materialSlots?.[slotDesc.slotIndex] ?? obj.materialSlots?.[String(slotDesc.slotIndex)] ?? '');
+              const defaultOptLabel = this._slotScope === 'asset'
+                ? `${slotDesc.name} (Default)`
+                : `${slotDesc.name} (Inherit Asset)`;
+              sel.innerHTML = `<option value="">${ui._escape(defaultOptLabel)}</option>${mats.map((m) => `<option value="${ui._escape(m.materialId)}"${currentMatId === m.materialId ? ' selected' : ''}>${ui._escape(m.name)}</option>`).join('')}`;
+              sel.addEventListener('change', () => {
+                try {
+                  const val = sel.value || null;
+                  if (this._slotScope === 'asset') {
+                    ui.commandManager.execute(new UpdateAssetMaterialSlotsCommand({
+                      assetId: obj.assetId,
+                      slotIndex: slotDesc.slotIndex,
+                      materialId: val,
+                    }));
+                  } else {
+                    ui.commandManager.execute(new AssignObjectMaterialSlotsCommand({
+                      objectId: obj.objectId,
+                      slotIndex: slotDesc.slotIndex,
+                      materialId: val,
+                    }));
+                  }
+                } catch (err) {
+                  ui.showToast(err.message, true);
+                  this.render();
+                }
+              });
+              wrap.append(prefix, sel);
+              sRow.appendChild(wrap);
+              slotWrap.appendChild(sRow);
+            }
+            accBody.appendChild(slotWrap);
+          }
         }
 
         if (isAiObject(obj)) {
@@ -1045,47 +1124,123 @@ export class DetailsController {
     const selectedObjs = selection.map((id) => ws.getObject(id)).filter(Boolean);
     if (selectedObjs.length === 0) return;
 
-    const samePosX = selectedObjs.every((o) => o.transform.position[0] === selectedObjs[0].transform.position[0]);
-    const samePosY = selectedObjs.every((o) => o.transform.position[1] === selectedObjs[0].transform.position[1]);
-    const samePosZ = selectedObjs.every((o) => o.transform.position[2] === selectedObjs[0].transform.position[2]);
+    this._multiPosMode = this._multiPosMode || 'absolute';
+    const isOffset = this._multiPosMode === 'offset';
+
+    const sameVec = (getter, axisIdx) => {
+      const first = getter(selectedObjs[0])[axisIdx];
+      return selectedObjs.every((o) => Math.abs(getter(o)[axisIdx] - first) < 1e-4);
+    };
+    const samePos = [0, 1, 2].map((i) => sameVec((o) => o.transform.position, i));
+    const sameRot = [0, 1, 2].map((i) => sameVec((o) => o.transform.rotation, i));
+    const sameScale = [0, 1, 2].map((i) => sameVec((o) => o.transform.scale, i));
+
     const allVis = selectedObjs.every((o) => o.visible);
+    const someVis = selectedObjs.some((o) => o.visible);
+    const allLocked = selectedObjs.every((o) => o.locked === true);
+    const someLocked = selectedObjs.some((o) => o.locked === true);
     const sameZone = selectedObjs.every((o) => o.zoneId === selectedObjs[0].zoneId);
+    const sameMat = selectedObjs.every((o) => (o.materialRef ?? null) === (selectedObjs[0].materialRef ?? null));
+    const sameLayer = selectedObjs.every((o) => o.layerId === selectedObjs[0].layerId);
+
     const zones = ws.getZones();
+    const materials = ws.getMaterials();
+    const layers = ws.getLayers();
 
     const chips = selectedObjs
+      .slice(0, 24)
       .map(
         (o) =>
           `<button type="button" class="chip-btn" data-pick-id="${ui._escape(o.objectId)}">${ui._escape(o.name)}</button>`
       )
-      .join('');
+      .join('') + (selectedObjs.length > 24 ? `<span class="tree-meta">+${selectedObjs.length - 24} more</span>` : '');
 
     const zoneOpts = [
-      `<option value="">— Nhiều Zone —</option>`,
+      `<option value="">—</option>`,
       ...zones.map(
         (z) =>
           `<option value="${ui._escape(z.zoneId)}"${sameZone && selectedObjs[0].zoneId === z.zoneId ? ' selected' : ''}>${ui._escape(z.name)} (${ui._escape(z.zoneId)})</option>`
       ),
     ].join('');
 
+    const matOpts = [
+      `<option value="__MIXED__"${sameMat ? '' : ' selected'}>—</option>`,
+      `<option value=""${sameMat && !selectedObjs[0].materialRef ? ' selected' : ''}>Default Material</option>`,
+      ...materials.map(
+        (m) =>
+          `<option value="${ui._escape(m.materialId)}"${sameMat && selectedObjs[0].materialRef === m.materialId ? ' selected' : ''}>${ui._escape(m.name)}</option>`
+      ),
+    ].join('');
+
+    const layerRowHtml = ws.isOpenWorld
+      ? `<div class="field-row">
+          <div class="input-prefix-wrap" data-tooltip="Batch Layer">
+            <span class="input-prefix">Layer</span>
+            <select id="multi-layer" aria-label="Batch Layer">
+              <option value="">—</option>
+              ${layers
+                .map(
+                  (l) =>
+                    `<option value="${ui._escape(l.layerId)}"${sameLayer && selectedObjs[0].layerId === l.layerId ? ' selected' : ''}>${ui._escape(l.name)}</option>`
+                )
+                .join('')}
+            </select>
+          </div>
+        </div>`
+      : '';
+
     body.innerHTML = `
       <div class="accordion-group">
-        <div class="accordion-header"><span>Selection (${selectedObjs.length})</span></div>
+        <div class="accordion-header"><span>${selectedObjs.length} objects selected</span></div>
         <div class="accordion-body">
           <div class="children-chips">${chips}</div>
           <div class="field-row" style="margin-top:8px;">
-            <div class="tf-row-head"><span class="tf-row-title">Location</span></div>
+            <div class="tf-row-head" style="justify-content:space-between;">
+              <span class="tf-row-title">Location</span>
+              <div class="multi-tf-mode-row">
+                <button type="button" id="multi-pos-mode-abs" class="multi-tf-mode-btn${!isOffset ? ' active' : ''}" data-tooltip="Set absolute coordinate">Absolute</button>
+                <button type="button" id="multi-pos-mode-off" class="multi-tf-mode-btn${isOffset ? ' active' : ''}" data-tooltip="Add relative delta">Offset Δ</button>
+              </div>
+            </div>
             <div class="vec3-grid">
-              <div class="vec3-cell"><span class="axis-tag axis-x">X</span><input id="multi-pos-x" type="text" placeholder="0.0" value="${samePosX ? selectedObjs[0].transform.position[0] : ''}" /></div>
-              <div class="vec3-cell"><span class="axis-tag axis-y">Y</span><input id="multi-pos-y" type="text" placeholder="0.0" value="${samePosY ? selectedObjs[0].transform.position[1] : ''}" /></div>
-              <div class="vec3-cell"><span class="axis-tag axis-z">Z</span><input id="multi-pos-z" type="text" placeholder="0.0" value="${samePosZ ? selectedObjs[0].transform.position[2] : ''}" /></div>
+              <div class="vec3-cell"><span class="axis-tag axis-x">X</span><input id="multi-pos-x" type="text" placeholder="${isOffset ? '+Δ' : '—'}" value="${!isOffset && samePos[0] ? formatNum(selectedObjs[0].transform.position[0]) : ''}" /></div>
+              <div class="vec3-cell"><span class="axis-tag axis-y">Y</span><input id="multi-pos-y" type="text" placeholder="${isOffset ? '+Δ' : '—'}" value="${!isOffset && samePos[1] ? formatNum(selectedObjs[0].transform.position[1]) : ''}" /></div>
+              <div class="vec3-cell"><span class="axis-tag axis-z">Z</span><input id="multi-pos-z" type="text" placeholder="${isOffset ? '+Δ' : '—'}" value="${!isOffset && samePos[2] ? formatNum(selectedObjs[0].transform.position[2]) : ''}" /></div>
             </div>
           </div>
           <div class="field-row">
+            <div class="tf-row-head"><span class="tf-row-title">Rotation</span></div>
+            <div class="vec3-grid">
+              <div class="vec3-cell"><span class="axis-tag axis-x">X</span><input id="multi-rot-x" type="text" placeholder="—" value="${sameRot[0] ? formatNum(selectedObjs[0].transform.rotation[0]) : ''}" /></div>
+              <div class="vec3-cell"><span class="axis-tag axis-y">Y</span><input id="multi-rot-y" type="text" placeholder="—" value="${sameRot[1] ? formatNum(selectedObjs[0].transform.rotation[1]) : ''}" /></div>
+              <div class="vec3-cell"><span class="axis-tag axis-z">Z</span><input id="multi-rot-z" type="text" placeholder="—" value="${sameRot[2] ? formatNum(selectedObjs[0].transform.rotation[2]) : ''}" /></div>
+            </div>
+          </div>
+          <div class="field-row">
+            <div class="tf-row-head"><span class="tf-row-title">Scale</span></div>
+            <div class="vec3-grid">
+              <div class="vec3-cell"><span class="axis-tag axis-x">X</span><input id="multi-scale-x" type="text" placeholder="—" value="${sameScale[0] ? formatNum(selectedObjs[0].transform.scale[0]) : ''}" /></div>
+              <div class="vec3-cell"><span class="axis-tag axis-y">Y</span><input id="multi-scale-y" type="text" placeholder="—" value="${sameScale[1] ? formatNum(selectedObjs[0].transform.scale[1]) : ''}" /></div>
+              <div class="vec3-cell"><span class="axis-tag axis-z">Z</span><input id="multi-scale-z" type="text" placeholder="—" value="${sameScale[2] ? formatNum(selectedObjs[0].transform.scale[2]) : ''}" /></div>
+            </div>
+          </div>
+          <div class="field-row" style="display:flex;gap:12px;align-items:center;">
             <label class="checkbox-row">
               <input id="multi-visible" type="checkbox" ${allVis ? 'checked' : ''} />
-              <span>Visible (${selectedObjs.length})</span>
+              <span>Visible</span>
+            </label>
+            <label class="checkbox-row">
+              <input id="multi-locked" type="checkbox" ${allLocked ? 'checked' : ''} />
+              <span>Locked</span>
             </label>
           </div>
+          <div class="field-row">
+            <div class="input-prefix-wrap" data-tooltip="Batch Material">
+              <span class="input-prefix">Mat</span>
+              <select id="multi-material" aria-label="Batch Material">${matOpts}</select>
+            </div>
+          </div>
+          ${layerRowHtml}
           <div class="field-row">
             <div class="input-prefix-wrap" data-tooltip="Batch Zone">
               <span class="input-prefix">Zone</span>
@@ -1093,7 +1248,7 @@ export class DetailsController {
             </div>
           </div>
           <div style="display:flex;gap:4px;margin-top:8px;flex-wrap:wrap;">
-            <button id="insp-multi-group" class="primary" type="button" data-tooltip="Group Selected">Group</button>
+            <button id="insp-multi-group" class="primary" type="button" data-tooltip="Group Selected (Ctrl+G)">Group</button>
             <button id="insp-multi-dup" class="icon-btn" type="button" data-tooltip="Duplicate (Ctrl+D)" aria-label="Duplicate">${ICONS.duplicate}</button>
             <button id="insp-multi-del" class="icon-btn danger" type="button" data-tooltip="Delete (Del)" aria-label="Delete">${ICONS.trash}</button>
           </div>
@@ -1101,40 +1256,67 @@ export class DetailsController {
       </div>
     `;
 
+    const visCheck = body.querySelector('#multi-visible');
+    if (visCheck) visCheck.indeterminate = someVis && !allVis;
+    const lockCheck = body.querySelector('#multi-locked');
+    if (lockCheck) lockCheck.indeterminate = someLocked && !allLocked;
+
     body.querySelectorAll('[data-pick-id]').forEach((btn) => {
-      btn.addEventListener('click', () => ws.setSelection([btn.dataset.pickId]));
+      btn.addEventListener('click', () => ws.setSelection([btn.dataset.pickId], { primaryId: btn.dataset.pickId }));
     });
 
-    const bindBatchAxis = (inputId, axisIdx) => {
+    body.querySelector('#multi-pos-mode-abs')?.addEventListener('click', () => {
+      this._multiPosMode = 'absolute';
+      this._renderMultiSelect(body, ws.getSelection());
+    });
+    body.querySelector('#multi-pos-mode-off')?.addEventListener('click', () => {
+      this._multiPosMode = 'offset';
+      this._renderMultiSelect(body, ws.getSelection());
+    });
+
+    const bindBatchAxis = (inputId, tfField, axisIdx, { allowOffset = false, minVal = -Infinity } = {}) => {
       const inp = body.querySelector(inputId);
       inp?.addEventListener('change', () => {
-        const val = Number(inp.value.trim());
-        if (!Number.isFinite(val)) {
+        const raw = inp.value.trim();
+        if (!raw) return;
+        const val = Number(raw);
+        if (!Number.isFinite(val) || val <= minVal) {
           inp.classList.add('invalid');
           return;
         }
         inp.classList.remove('invalid');
-        const updates = selectedObjs.map((o) => {
-          const nextPos = [...o.transform.position];
-          nextPos[axisIdx] = val;
-          return {
-            objectId: o.objectId,
-            patch: { transform: { ...o.transform, position: nextPos } },
-          };
-        });
-        ui.commandManager.execute(
-          new UpdateObjectsBatchCommand({
-            updates,
-            label: `Batch Location.${['X', 'Y', 'Z'][axisIdx]}`,
-          })
-        );
+        const useOffset = allowOffset && this._multiPosMode === 'offset';
+        try {
+          const updates = selectedObjs.map((o) => {
+            const nextVec = [...o.transform[tfField]];
+            nextVec[axisIdx] = useOffset ? formatNum(nextVec[axisIdx] + val) : val;
+            return {
+              objectId: o.objectId,
+              patch: { transform: { ...o.transform, [tfField]: nextVec } },
+            };
+          });
+          ui.commandManager.execute(
+            new UpdateObjectsBatchCommand({
+              updates,
+              label: `Batch ${tfField}.${['X', 'Y', 'Z'][axisIdx]}`,
+            })
+          );
+        } catch (err) {
+          ui.showToast(err.message, true);
+        }
       });
     };
-    bindBatchAxis('#multi-pos-x', 0);
-    bindBatchAxis('#multi-pos-y', 1);
-    bindBatchAxis('#multi-pos-z', 2);
+    bindBatchAxis('#multi-pos-x', 'position', 0, { allowOffset: true });
+    bindBatchAxis('#multi-pos-y', 'position', 1, { allowOffset: true });
+    bindBatchAxis('#multi-pos-z', 'position', 2, { allowOffset: true });
+    bindBatchAxis('#multi-rot-x', 'rotation', 0);
+    bindBatchAxis('#multi-rot-y', 'rotation', 1);
+    bindBatchAxis('#multi-rot-z', 'rotation', 2);
+    bindBatchAxis('#multi-scale-x', 'scale', 0, { minVal: 0 });
+    bindBatchAxis('#multi-scale-y', 'scale', 1, { minVal: 0 });
+    bindBatchAxis('#multi-scale-z', 'scale', 2, { minVal: 0 });
 
-    body.querySelector('#multi-visible')?.addEventListener('change', (e) => {
+    visCheck?.addEventListener('change', (e) => {
       const checked = e.target.checked;
       ui.commandManager.execute(
         new UpdateObjectsBatchCommand({
@@ -1147,21 +1329,57 @@ export class DetailsController {
       );
     });
 
+    lockCheck?.addEventListener('change', (e) => {
+      const checked = e.target.checked;
+      ui.commandManager.execute(
+        new UpdateObjectsBatchCommand({
+          updates: selectedObjs.map((o) => ({
+            objectId: o.objectId,
+            patch: { locked: checked },
+          })),
+          label: `Batch Locked (${selectedObjs.length})`,
+        })
+      );
+    });
+
+    body.querySelector('#multi-material')?.addEventListener('change', (e) => {
+      const val = e.target.value;
+      if (val === '__MIXED__') return;
+      ui.commandManager.execute(
+        new AssignObjectMaterialCommand({
+          objectIds: selection,
+          materialRef: val || null,
+        })
+      );
+    });
+
+    body.querySelector('#multi-layer')?.addEventListener('change', (e) => {
+      const layerId = e.target.value;
+      if (!layerId) return;
+      ui.commandManager.execute(
+        new UpdateObjectsBatchCommand({
+          updates: selectedObjs.map((o) => ({
+            objectId: o.objectId,
+            patch: { layerId },
+          })),
+          label: `Batch Layer (${selectedObjs.length})`,
+        })
+      );
+    });
+
     body.querySelector('#multi-zone')?.addEventListener('change', (e) => {
       const targetZoneId = e.target.value;
       if (!targetZoneId) return;
-      runWorldTransaction(ws, () => {
-        for (const o of selectedObjs) {
-          if (o.zoneId !== targetZoneId) {
-            ui.commandManager.execute(
-              new ChangeObjectZoneCommand({
-                objectId: o.objectId,
-                targetZoneId,
-              })
-            );
-          }
-        }
-      });
+      try {
+        ui.commandManager.execute(
+          new ChangeObjectsZoneBatchCommand({
+            objectIds: selection,
+            targetZoneId,
+          })
+        );
+      } catch (err) {
+        ui.showToast(err.message, true);
+      }
     });
 
     body.querySelector('#insp-multi-group')?.addEventListener('click', () => ui.groupSelection());
@@ -1435,7 +1653,58 @@ export class DetailsController {
           const fieldLabel = spec.label || fieldKey;
           const shortPrefix = fieldLabel.length > 10 ? fieldKey.split('.').pop().slice(0, 6) : fieldLabel;
 
-          if (spec.type === 'select') {
+          if (spec.type === 'material') {
+            const mats = ws.getMaterials();
+            const wrap = document.createElement('div');
+            wrap.className = 'input-prefix-wrap';
+            wrap.dataset.tooltip = fieldLabel;
+            const prefix = document.createElement('span');
+            prefix.className = 'input-prefix';
+            prefix.textContent = 'Mat PBR';
+            const sel = document.createElement('select');
+            sel.id = `proc-field-${fieldKey}`;
+            sel.setAttribute('aria-label', fieldLabel);
+            sel.innerHTML = `<option value="">Default Preset (${ui._escape(params.preset || 'grass')})</option>${mats.map((m) => `<option value="${ui._escape(m.materialId)}"${currentVal === m.materialId ? ' selected' : ''}>${ui._escape(m.name)}</option>`).join('')}`;
+            sel.addEventListener('change', () => {
+              onChangeVal(sel.value || null, { mayChangeHeight: false });
+            });
+            wrap.append(prefix, sel);
+            row.appendChild(wrap);
+
+            const texAssets = ws.getAssets().filter((a) => a.type === 'texture');
+            if (texAssets.length > 0 && obj.type === 'ground') {
+              const quickRow = document.createElement('div');
+              quickRow.style.display = 'flex';
+              quickRow.style.gap = '4px';
+              quickRow.style.marginTop = '4px';
+              const texSel = document.createElement('select');
+              texSel.id = 'proc-field-mat-from-tex-select';
+              texSel.setAttribute('aria-label', 'Quick Apply Texture to Ground');
+              texSel.style.flex = '1';
+              texSel.innerHTML = `<option value="">+ Từ Texture (tạo Material)...</option>${texAssets.map((t) => `<option value="${ui._escape(t.assetId)}">${ui._escape(t.name)}</option>`).join('')}`;
+              const texApplyBtn = document.createElement('button');
+              texApplyBtn.type = 'button';
+              texApplyBtn.id = 'proc-field-mat-from-tex-btn';
+              texApplyBtn.textContent = 'Áp Texture';
+              texApplyBtn.addEventListener('click', () => {
+                if (!texSel.value) {
+                  ui.showToast('Hãy chọn một Texture trong danh sách.', true);
+                  return;
+                }
+                try {
+                  const created = ui.commandManager.execute(new CreateMaterialFromTextureCommand({
+                    textureAssetId: texSel.value,
+                    groundObjectId: obj.objectId,
+                  }));
+                  ui.showToast(`Đã tạo Material "${created.name}" và gán lên ${obj.name}.`);
+                } catch (err) {
+                  ui.showToast(err.message, true);
+                }
+              });
+              quickRow.append(texSel, texApplyBtn);
+              row.appendChild(quickRow);
+            }
+          } else if (spec.type === 'select') {
             const wrap = document.createElement('div');
             wrap.className = 'input-prefix-wrap';
             wrap.dataset.tooltip = fieldLabel;

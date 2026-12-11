@@ -378,6 +378,50 @@ export async function deleteContentBlobFromIDB(hash) {
   });
 }
 
+export async function hasContentBlobInIDB(hash) {
+  if (typeof indexedDB === 'undefined' || !hash) return false;
+  const db = await openAssetDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(CONTENT_BLOB_STORE, 'readonly');
+    const req = tx.objectStore(CONTENT_BLOB_STORE).getKey(String(hash).toLowerCase());
+    req.onsuccess = () => { db.close(); resolve(Boolean(req.result)); };
+    req.onerror = () => { db.close(); reject(req.error || new Error('Không kiểm tra được blob Asset.')); };
+  });
+}
+
+export async function hasAssetBundleInIDB(assetId) {
+  if (typeof indexedDB === 'undefined' || !assetId) return false;
+  const db = await openAssetDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(ASSET_STORE_NAME, 'readonly');
+    const req = tx.objectStore(ASSET_STORE_NAME).getKey(assetId);
+    req.onsuccess = () => { db.close(); resolve(Boolean(req.result)); };
+    req.onerror = () => { db.close(); reject(req.error || new Error('Không kiểm tra được assetBundle.')); };
+  });
+}
+
+export async function saveSharedResourceRecordToIDB(record) {
+  if (typeof indexedDB === 'undefined') throw new Error('IndexedDB không khả dụng.');
+  const db = await openAssetDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(SHARED_RESOURCE_STORE, 'readwrite');
+    tx.objectStore(SHARED_RESOURCE_STORE).put(record);
+    tx.oncomplete = () => { db.close(); resolve(true); };
+    tx.onerror = () => { db.close(); reject(tx.error || new Error('Không lưu được sharedResource.')); };
+  });
+}
+
+export async function saveAssetBundleRecordToIDB(record) {
+  if (typeof indexedDB === 'undefined') throw new Error('IndexedDB không khả dụng.');
+  const db = await openAssetDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(ASSET_STORE_NAME, 'readwrite');
+    tx.objectStore(ASSET_STORE_NAME).put({ ...record, savedAt: Date.now() });
+    tx.oncomplete = () => { db.close(); resolve(true); };
+    tx.onerror = () => { db.close(); reject(tx.error || new Error('Không lưu được assetBundle.')); };
+  });
+}
+
 export async function saveAssetBundleToIDB({ assetId, mainFileName, files }) {
   if (typeof indexedDB === 'undefined') return false;
   const serializedFiles = await Promise.all(

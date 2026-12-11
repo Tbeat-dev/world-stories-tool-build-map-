@@ -66,6 +66,7 @@ import {
   encodeHeightmapRLE,
   decodeHeightmapRLE,
 } from './commands.js';
+import { DOCKVIEW_STORAGE_KEY } from './ui/dockManager.js';
 import {
   MAX_PLAN_OPS,
   MAX_APPLY_OBJECTS,
@@ -3430,44 +3431,56 @@ export async function runPhase1SelfTests({
       'Phase 5: Apply Transaction rollback khi lỗi giữa chừng + 1 Undo hoàn tác toàn bộ Plan',
       () => {
         ui.loadStarterAssetPack({ markCleanIfPristine: true });
-        ui.generateMockAiPlan({ seedOverride: 13579 });
+        const prevTargetMode = ui.el.aiTargetMode?.value;
+        if (ui.el.aiTargetMode) {
+          ui.el.aiTargetMode.value = 'new_zone';
+          ui.renderAiZoneOptions();
+        }
+        try {
+          ui.generateMockAiPlan({ seedOverride: 13579 });
 
-        // Simulate mid-transaction error -> must roll back cleanly
-        const failedRes = ui.applyAiPreview({ simulateMidError: true });
-        assert(failedRes === null, 'Apply khi simulateMidError phải thất bại và rollback');
-        assert(
-          worldState.getObjects().length === 0 && worldState.getZones().length === 1,
-          'Rollback chưa hoàn tác sạch Objects/Zone'
-        );
-        assert(validateWorld(worldState.serializeWorld()).valid, 'WorldState lỗi sau rollback');
+          // Simulate mid-transaction error -> must roll back cleanly
+          const failedRes = ui.applyAiPreview({ simulateMidError: true });
+          assert(failedRes === null, 'Apply khi simulateMidError phải thất bại và rollback');
+          assert(
+            worldState.getObjects().length === 0 && worldState.getZones().length === 1,
+            'Rollback chưa hoàn tác sạch Objects/Zone'
+          );
+          assert(validateWorld(worldState.serializeWorld()).valid, 'WorldState lỗi sau rollback');
 
-        // Normal Apply
-        const summary = ui.applyAiPreview();
-        assert(summary && summary.createdObjectIds.length > 0, 'ApplyBuildPlanCommand thất bại');
-        const appliedObjCount = worldState.getObjects().length;
-        const appliedZoneCount = worldState.getZones().length;
-        assert(appliedObjCount === summary.createdObjectIds.length, 'Số lượng Object không khớp');
-        assert(appliedZoneCount === 2, 'New Zone chưa được tạo');
+          // Normal Apply
+          const summary = ui.applyAiPreview();
+          assert(summary && summary.createdObjectIds.length > 0, 'ApplyBuildPlanCommand thất bại');
+          const appliedObjCount = worldState.getObjects().length;
+          const appliedZoneCount = worldState.getZones().length;
+          assert(appliedObjCount === summary.createdObjectIds.length, 'Số lượng Object không khớp');
+          assert(appliedZoneCount === 2, 'New Zone chưa được tạo');
 
-        // Single Undo removes everything created by this AI Apply
-        commandManager.undo();
-        assert(
-          worldState.getObjects().length === 0 &&
-            worldState.getZones().length === 1 &&
-            worldState.getLights().length === 0 &&
-            worldState.getSpawnPoints().length === 0 &&
-            worldState.getPromptHistory().length === 0,
-          '1 lần Undo không hoàn tác toàn bộ Transaction Apply'
-        );
+          // Single Undo removes everything created by this AI Apply
+          commandManager.undo();
+          assert(
+            worldState.getObjects().length === 0 &&
+              worldState.getZones().length === 1 &&
+              worldState.getLights().length === 0 &&
+              worldState.getSpawnPoints().length === 0 &&
+              worldState.getPromptHistory().length === 0,
+            '1 lần Undo không hoàn tác toàn bộ Transaction Apply'
+          );
 
-        // Redo restores all
-        commandManager.redo();
-        assert(
-          worldState.getObjects().length === appliedObjCount &&
-            worldState.getZones().length === 2,
-          'Redo ApplyBuildPlanCommand không khôi phục đủ'
-        );
-        return `Rollback clean + Apply(${appliedObjCount}) -> 1 Undo -> Redo OK`;
+          // Redo restores all
+          commandManager.redo();
+          assert(
+            worldState.getObjects().length === appliedObjCount &&
+              worldState.getZones().length === 2,
+            'Redo ApplyBuildPlanCommand không khôi phục đủ'
+          );
+          return `Rollback clean + Apply(${appliedObjCount}) -> 1 Undo -> Redo OK`;
+        } finally {
+          if (ui.el.aiTargetMode && prevTargetMode) {
+            ui.el.aiTargetMode.value = prevTargetMode;
+            ui.renderAiZoneOptions();
+          }
+        }
       }
     );
 
@@ -4519,6 +4532,38 @@ export async function runPhase1SelfTests({
       }
     );
 
+    // LAY-15: Header Menubar Popups Unclipped & Hit-Testable
+    await runCase(
+      'LAY-15',
+      'UE5 Layout: Popup của Menu Bar (File..Help) không bị clip bởi header và nhận sự kiện click thật',
+      () => {
+        const topbarRect = document.getElementById('topbar')?.getBoundingClientRect();
+        assert(topbarRect && topbarRect.height > 20, 'Thiếu #topbar');
+        const checked = [];
+        for (const key of ['file', 'edit', 'window', 'tools', 'select', 'object', 'help']) {
+          ui.menuBar.openMenu(key);
+          const wrap = document.querySelector(`#ue-menubar .menu-item-wrap[data-menu="${key}"]`);
+          const dd = wrap?.querySelector('.menu-dropdown');
+          assert(wrap?.classList.contains('open') && dd, `Không mở được dropdown "${key}"`);
+          const rect = dd.getBoundingClientRect();
+          assert(rect.width >= 180 && rect.height >= 80, `Dropdown "${key}" bị clip (${Math.round(rect.width)}x${Math.round(rect.height)})`);
+          assert(rect.top >= topbarRect.bottom - 4, `Dropdown "${key}" không mở bên dưới header`);
+          assert(rect.right <= window.innerWidth + 1 && rect.bottom <= window.innerHeight + 1, `Dropdown "${key}" tràn màn hình`);
+          const firstBtn = dd.querySelector('.menu-action-btn');
+          const br = firstBtn?.getBoundingClientRect();
+          assert(br && br.height >= 16, `Action đầu trong "${key}" không hiển thị`);
+          const hit = document.elementFromPoint(
+            Math.min(window.innerWidth - 2, Math.max(2, br.left + 20)),
+            Math.min(window.innerHeight - 2, Math.max(2, br.top + br.height / 2))
+          );
+          assert(hit && dd.contains(hit), `Dropdown "${key}" bị che khuất bởi ${hit?.tagName}.${hit?.className}`);
+          checked.push(key);
+        }
+        ui.menuBar.closeAll();
+        return `${checked.length}/7 header popups unclipped & hit-testable`;
+      }
+    );
+
     // Helper for isolated offline Gemini tests (zero real network requests)
     const createIsolatedGeminiClient = (fetchImpl, sleepFn = async () => {}) => {
       const mem = new Map();
@@ -5556,10 +5601,10 @@ export async function runPhase1SelfTests({
 
     // ==================== DOCKVIEW & FLOATING/POPOUT TESTS (DOCK-1, DOCK-2, POP-1) ====================
 
-    // DOCK-1: dockview-core hosts panels, persists tbeat_dockview_layout_v1, & resets cleanly
+    // DOCK-1: dockview-core hosts panels, persists DOCKVIEW_STORAGE_KEY, & resets cleanly
     await runCase(
       'DOCK-1',
-      'Dockview UI: Dock workbench hoạt động, lưu/khôi phục tbeat_dockview_layout_v1 & Reset Layout',
+      `Dockview UI: Dock workbench hoạt động, lưu/khôi phục ${DOCKVIEW_STORAGE_KEY} & Reset Layout`,
       () => {
         const dm = ui.dockManager;
         assert(dm && dm.api, 'DockManager chưa được khởi tạo');
@@ -5571,12 +5616,12 @@ export async function runPhase1SelfTests({
           assert(dm.api.getPanel(pId), `Dockview thiếu panel "${pId}"`);
         }
         dm.saveLayout();
-        const saved = localStorage.getItem('tbeat_dockview_layout_v1');
-        assert(saved && saved.includes('"viewport"'), 'Chưa lưu tbeat_dockview_layout_v1 vào localStorage');
+        const saved = localStorage.getItem(DOCKVIEW_STORAGE_KEY);
+        assert(saved && saved.includes('"viewport"'), `Chưa lưu ${DOCKVIEW_STORAGE_KEY} vào localStorage`);
         assert(dm.restoreLayout(), 'restoreLayout() từJSON thất bại');
 
         ui.layoutManager.resetLayout();
-        assert(!localStorage.getItem('tbeat_dockview_layout_v1'), 'Reset Layout chưa xóa layout cũ để về mặc định');
+        assert(!localStorage.getItem(DOCKVIEW_STORAGE_KEY), 'Reset Layout chưa xóa layout cũ để về mặc định');
         return 'Dockview API + JSON persistence + Reset Layout OK';
       }
     );
@@ -6084,9 +6129,11 @@ export async function runPhase1SelfTests({
         provenance: Array(100_000).fill(null),
       });
       const heapBefore = performance.memory?.usedJSHeapSize ?? null;
-      const buildStarted = performance.now();
+      viewport._ensureFoliageBuildWorker?.();
       worldState._insertInstanceGroup(createGroup('igroup_stress_a', 'layer_default', 1));
       worldState._insertInstanceGroup(createGroup('igroup_stress_b', layer.layerId, 100_001));
+      await waitMs(48);
+      const buildStarted = performance.now();
       worldState.emit('world:changed', { reason: 'self-test-foliage-stress' });
       const budgetMs = worldState.getWorldSettings().streamBudgetMs;
       const deadline = Date.now() + 90_000;

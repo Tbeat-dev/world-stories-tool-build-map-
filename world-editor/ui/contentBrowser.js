@@ -504,7 +504,12 @@ export class ContentBrowserController {
 
       const placeholder = document.createElement('div');
       placeholder.className = 'asset-thumb-placeholder';
-      placeholder.innerHTML = ICONS.cube;
+      if (asset.type === 'material') {
+        const matColor = asset.materialParams?.color || '#cccccc';
+        placeholder.innerHTML = `<span style="display:inline-block;width:36px;height:36px;border-radius:50%;border:2px solid rgba(255,255,255,0.28);background:radial-gradient(circle at 32% 30%, #ffffff55 0%, ${ui._escape(matColor)} 58%, #00000066 100%);"></span>`;
+      } else {
+        placeholder.innerHTML = ICONS.cube;
+      }
       placeholder.style.display = cachedThumb ? 'none' : 'flex';
 
       const countBadge = document.createElement('span');
@@ -513,14 +518,20 @@ export class ContentBrowserController {
       countBadge.textContent = `${usageCount}`;
 
       const stateBadge = document.createElement('span');
-      stateBadge.className = `badge ${isModel ? loadState : 'media-kind'} asset-state-chip`;
-      if (isModel) {
-        stateBadge.textContent = loadStateLabels[loadState] || 'Unloaded';
-      } else if (asset.type === 'texture') {
-        const [width, height] = asset.importMetadata?.dimensions || [];
-        stateBadge.textContent = width && height ? `${width} × ${height}` : 'Texture';
+      if (asset.status === 'missing') {
+        stateBadge.className = 'badge error asset-state-chip';
+        stateBadge.textContent = 'Missing';
+        stateBadge.dataset.tooltip = asset.missingReason || 'Thiếu dữ liệu blob nhị phân — dùng Relink Missing Assets để khôi phục';
       } else {
-        stateBadge.textContent = asset.type === 'audio' ? 'Audio' : asset.type;
+        stateBadge.className = `badge ${isModel ? loadState : 'media-kind'} asset-state-chip`;
+        if (isModel) {
+          stateBadge.textContent = loadStateLabels[loadState] || 'Unloaded';
+        } else if (asset.type === 'texture') {
+          const [width, height] = asset.importMetadata?.dimensions || [];
+          stateBadge.textContent = width && height ? `${width} × ${height}` : 'Texture';
+        } else {
+          stateBadge.textContent = asset.type === 'audio' ? 'Audio' : asset.type;
+        }
       }
 
       const overlayActions = document.createElement('div');
@@ -602,6 +613,10 @@ export class ContentBrowserController {
 
       card.addEventListener('click', () => {
         ui.selectedAssetId = asset.assetId;
+        if (ui.worldState.getSelection().length === 0) {
+          ui.selectedWorldEntity = { kind: 'asset', id: asset.assetId };
+          ui.renderInspector();
+        }
         this.renderAssets();
       });
 

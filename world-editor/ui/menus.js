@@ -86,22 +86,36 @@ export class MenuBarController {
     this.focusedItemIdx = -1;
   }
 
-  openMenu(menuKey) {
+  openMenu(menuKey, { source = 'api' } = {}) {
     if (!this.el.menubar) return;
     const wraps = Array.from(this.el.menubar.querySelectorAll('.menu-item-wrap'));
     const target = wraps.find((w) => w.dataset.menu === menuKey);
     if (!target) return;
 
     const wasOpen = target.classList.contains('open');
+    if (
+      wasOpen &&
+      source === 'click' &&
+      this._hoverOpenedKey === menuKey &&
+      Date.now() - (this._hoverOpenedAt || 0) < 500
+    ) {
+      this._hoverOpenedKey = null;
+      return;
+    }
+
     this.closeAll();
     if (wasOpen) return;
 
+    const trigger = target.querySelector('.menu-trigger');
     const dropdown = target.querySelector('.menu-dropdown');
     this._populateMenuDropdown(menuKey, dropdown);
     target.classList.add('open');
-    target.querySelector('.menu-trigger')?.setAttribute('aria-expanded', 'true');
+    trigger?.setAttribute('aria-expanded', 'true');
     this.openMenuKey = menuKey;
     this.focusedItemIdx = -1;
+    this._hoverOpenedKey = source === 'hover' ? menuKey : null;
+    this._hoverOpenedAt = source === 'hover' ? Date.now() : 0;
+    this._positionFloatingMenu(trigger || target, dropdown);
   }
 
   togglePopover(triggerBtn, popoverEl, buildItemsFn) {
@@ -114,6 +128,60 @@ export class MenuBarController {
     popoverEl.classList.add('open');
     triggerBtn.setAttribute('aria-expanded', 'true');
     this.openPopoverId = popoverEl.id;
+    this._positionFloatingMenu(triggerBtn, popoverEl, {
+      alignRight: popoverEl.classList.contains('right-aligned'),
+    });
+  }
+
+  _positionFloatingMenu(anchorEl, menuEl, { alignRight = false } = {}) {
+    if (!anchorEl || !menuEl || typeof window === 'undefined') return;
+    const anchorRect = anchorEl.getBoundingClientRect();
+    const vw = window.innerWidth || document.documentElement?.clientWidth || 1280;
+    const vh = window.innerHeight || document.documentElement?.clientHeight || 720;
+    const pad = 8;
+
+    menuEl.style.right = 'auto';
+    menuEl.style.bottom = 'auto';
+    menuEl.style.left = '0px';
+    menuEl.style.top = '0px';
+
+    const menuWidth = Math.max(menuEl.offsetWidth || 220, 220);
+    const desiredTop = Math.round(anchorRect.bottom + 2);
+    const maxTop = Math.max(pad, vh - 140);
+    const top = Math.min(Math.max(pad, desiredTop), maxTop);
+    const maxHeight = Math.max(120, vh - top - pad);
+
+    const rawLeft = alignRight ? anchorRect.right - menuWidth : anchorRect.left;
+    const maxLeft = Math.max(pad, vw - menuWidth - pad);
+    const left = Math.round(Math.min(Math.max(pad, rawLeft), maxLeft));
+
+    menuEl.style.left = `${left}px`;
+    menuEl.style.top = `${top}px`;
+    menuEl.style.maxHeight = `${maxHeight}px`;
+  }
+
+  _repositionOpenMenu() {
+    if (this.openMenuKey && this.el.menubar) {
+      const wrap = this.el.menubar.querySelector(
+        `.menu-item-wrap[data-menu="${this.openMenuKey}"]`
+      );
+      if (wrap?.classList.contains('open')) {
+        const trigger = wrap.querySelector('.menu-trigger');
+        const dropdown = wrap.querySelector('.menu-dropdown');
+        this._positionFloatingMenu(trigger || wrap, dropdown);
+      }
+      return;
+    }
+    if (this.openPopoverId) {
+      const popover = document.getElementById(this.openPopoverId);
+      if (popover?.classList.contains('open')) {
+        const anchor = popover.closest('.ue-dropdown-anchor');
+        const trigger = anchor?.querySelector('button') || anchor;
+        this._positionFloatingMenu(trigger, popover, {
+          alignRight: popover.classList.contains('right-aligned'),
+        });
+      }
+    }
   }
 
   _bindMenuBar() {
@@ -125,11 +193,11 @@ export class MenuBarController {
       const key = wrap.dataset.menu;
       trigger?.addEventListener('click', (e) => {
         e.stopPropagation();
-        this.openMenu(key);
+        this.openMenu(key, { source: 'click' });
       });
       wrap.addEventListener('mouseenter', () => {
         if (this.openMenuKey && this.openMenuKey !== key) {
-          this.openMenu(key);
+          this.openMenu(key, { source: 'hover' });
         }
       });
     }
@@ -227,6 +295,9 @@ export class MenuBarController {
       this.closeAll();
     });
     window.addEventListener('blur', () => this.closeAll());
+    window.addEventListener('resize', () => this._repositionOpenMenu());
+    this.el.menubar?.addEventListener('scroll', () => this._repositionOpenMenu(), { passive: true });
+    document.getElementById('toolbar')?.addEventListener('scroll', () => this._repositionOpenMenu(), { passive: true });
   }
 
   _populateMenuDropdown(menuKey, container) {
@@ -342,9 +413,27 @@ export class MenuBarController {
             action: () => this.ui.exportWorldZip(),
           },
           {
+            label: 'Export Project Package (.tbeat)...',
+            action: () => this.ui.exportWorldTbeatPackage(),
+          },
+          {
             label: 'Export Project Package (.zip)',
             action: () => this.ui.exportWorldProjectPackage(),
           },
+          {
+            label: 'Import Project Package (.tbeat / .zip)...',
+            action: () => {
+              if (this.ui.el.inputImportTbeat) {
+                this.ui.el.inputImportTbeat.value = '';
+                this.ui.el.inputImportTbeat.click();
+              }
+            },
+          },
+          {
+            label: 'Relink Missing Assets...',
+            action: () => this.ui.openRelinkMissingAssetsModal(),
+          },
+          { sep: true },
           {
             label: 'Load world.json...',
             action: () => {
@@ -771,6 +860,9 @@ export class MenuBarController {
       { label: 'Checkpoints...', action: () => this.ui.openCheckpointsModal() },
       { label: 'Export world.json', action: () => this.ui.exportWorldJson() },
       { label: 'Export Open World .zip', disabled: !this.ui.worldState.isOpenWorld, action: () => this.ui.exportWorldZip() },
+      { label: 'Export Project Package (.tbeat)...', action: () => this.ui.exportWorldTbeatPackage() },
+      { label: 'Import Project Package (.tbeat / .zip)...', action: () => { if (this.ui.el.inputImportTbeat) { this.ui.el.inputImportTbeat.value = ''; this.ui.el.inputImportTbeat.click(); } } },
+      { label: 'Relink Missing Assets...', action: () => this.ui.openRelinkMissingAssetsModal() },
       { label: 'Export Project Package (.zip)', action: () => this.ui.exportWorldProjectPackage() },
       { sep: true },
       { label: 'Reset Layout', action: () => this.ui.layoutManager?.resetLayout() },

@@ -4,7 +4,7 @@
  */
 
 import { PROCEDURAL_OBJECT_TYPES, isProceduralType } from './state.js';
-import { OPEN_WORLD_SCHEMA_VERSION, ZONE_WORLD_SCHEMA_VERSION, getCellKey } from './migration.js';
+import { CURRENT_MAX_SCHEMA_VERSION, OPEN_WORLD_SCHEMA_VERSION, ZONE_WORLD_SCHEMA_VERSION, getCellKey } from './migration.js';
 import { getRegionIdsAt, validateRegion } from './regions.js';
 import { validateTerrainTileSet } from './terrainTiles.js';
 import { validateInstanceGroup, instanceGroupPartitionKey, MAX_CELL_INSTANCE_COUNT } from './instanceGroups.js';
@@ -165,6 +165,7 @@ function validateWorldV2(worldSnapshot) {
     if (!register(asset?.assetId, 'Asset')) continue;
     if (typeof asset.name !== 'string' || !asset.name.trim()) errors.push(`Asset "${asset.assetId}" thiếu name.`);
     if (typeof asset.path !== 'string' || !asset.path.trim()) errors.push(`Asset "${asset.assetId}" thiếu path.`);
+    if (asset.status !== undefined && !['ok', 'missing'].includes(asset.status)) errors.push(`Asset "${asset.assetId}" có status không hợp lệ.`);
     assetMap.set(asset.assetId, asset);
   }
 
@@ -172,6 +173,13 @@ function validateWorldV2(worldSnapshot) {
   for (const material of worldSnapshot.materials || []) {
     if (!register(material?.materialId, 'Material')) continue;
     materialMap.set(material.materialId, material);
+    if (material.assetId) materialMap.set(material.assetId, material);
+  }
+  for (const asset of worldSnapshot.assets || []) {
+    if (asset?.type === 'material') {
+      materialMap.set(asset.assetId, asset);
+      if (asset.materialId) materialMap.set(asset.materialId, asset);
+    }
   }
 
   const objectMap = new Map();
@@ -254,11 +262,21 @@ function validateWorldV2(worldSnapshot) {
       errors.push(`Object "${objectId}" có legacyZoneId không hợp lệ.`);
     }
     if (object.materialRef && !materialMap.has(object.materialRef)) errors.push(`Object "${objectId}" tham chiếu material không tồn tại.`);
+    if (object.materialSlots && typeof object.materialSlots === 'object') {
+      for (const [slotIdx, matId] of Object.entries(object.materialSlots)) {
+        if (matId && !materialMap.has(matId)) errors.push(`Object "${objectId}" materialSlots[${slotIdx}] tham chiếu material không tồn tại: "${matId}".`);
+      }
+    }
+    if (object.generator?.type === 'ground' && object.generator?.params?.materialId && !materialMap.has(object.generator.params.materialId)) {
+      errors.push(`Ground "${objectId}" tham chiếu material không tồn tại: "${object.generator.params.materialId}".`);
+    }
     if (object.parentId !== null && object.parentId !== undefined) {
       if (!objectMap.has(object.parentId)) errors.push(`Object "${objectId}" có parentId không tồn tại: "${object.parentId}".`);
       else if (object.parentId === objectId) errors.push(`Object "${objectId}" không thể làm parent của chính nó.`);
     }
     if (typeof object.visible !== 'boolean') errors.push(`Object "${objectId}" visible phải là boolean.`);
+    if (object.locked !== undefined && typeof object.locked !== 'boolean') errors.push(`Object "${objectId}" locked phải là boolean.`);
+    if (object.order !== undefined && (!Number.isFinite(object.order))) errors.push(`Object "${objectId}" order phải là số hữu hạn.`);
     if (object.metadata !== undefined && (!object.metadata || typeof object.metadata !== 'object' || Array.isArray(object.metadata))) {
       errors.push(`Object "${objectId}" có metadata không hợp lệ.`);
     }
@@ -335,7 +353,58 @@ function validateWorldV2(worldSnapshot) {
       (typeof worldSnapshot.environment !== 'object' || Array.isArray(worldSnapshot.environment))) {
     errors.push('environment phải là một object hợp lệ.');
   }
+  validatePbrReferences(worldSnapshot, assetMap, materialMap, errors);
   return { valid: errors.length === 0, errors, warnings };
+}
+
+function validatePbrReferences(worldSnapshot, assetMap, materialMap, errors) {
+  const hasMat = (id) => Boolean(id && materialMap.has(id));
+  const checkMapsObj = (maps, ownerLabel) => {
+    if (!maps || typeof maps !== 'object') return;
+    for (const [slot, ref] of Object.entries(maps)) {
+      if (!ref?.textureAssetId) continue;
+      const tex = assetMap.get(ref.textureAssetId);
+      if (!tex || tex.type !== 'texture') {
+        errors.push(`${ownerLabel} map "${slot}" tham chiếu Texture không tồn tại: "${ref.textureAssetId}".`);
+      }
+    }
+  };
+  for (const mat of worldSnapshot.materials || []) {
+    checkMapsObj(mat?.maps, `Material "${mat?.materialId}"`);
+  }
+  for (const asset of worldSnapshot.assets || []) {
+    if (asset?.type === 'material') {
+      checkMapsObj(asset.materialParams?.maps, `Material Asset "${asset.assetId}"`);
+    }
+    if (Array.isArray(asset?.materialSlots)) {
+      for (const slot of asset.materialSlots) {
+        const refId = slot?.materialId || slot?.materialAssetId;
+        if (refId && !hasMat(refId)) {
+          errors.push(`Asset "${asset.assetId}" slot[${slot.slotIndex}] tham chiếu Material không tồn tại: "${refId}".`);
+        }
+      }
+    }
+  }
+  for (const tr of worldSnapshot.terrains || []) {
+    if (Array.isArray(tr?.layers)) {
+      if (tr.layers.length > 4) errors.push(`Terrain "${tr.terrainId}" vượt quá tối đa 4 layer blend.`);
+      for (const layer of tr.layers) {
+        if (layer?.materialId && !hasMat(layer.materialId)) {
+          errors.push(`Terrain "${tr.terrainId}" layer tham chiếu Material không tồn tại: "${layer.materialId}".`);
+        }
+      }
+    }
+  }
+  for (const ts of worldSnapshot.terrainTileSets || []) {
+    if (Array.isArray(ts?.layers)) {
+      if (ts.layers.length > 4) errors.push(`TerrainTileSet "${ts.terrainSetId}" vượt quá tối đa 4 layer blend.`);
+      for (const layer of ts.layers) {
+        if (layer?.materialId && !hasMat(layer.materialId)) {
+          errors.push(`TerrainTileSet "${ts.terrainSetId}" layer tham chiếu Material không tồn tại: "${layer.materialId}".`);
+        }
+      }
+    }
+  }
 }
 
 export function validateWorld(worldSnapshot) {
@@ -352,6 +421,12 @@ export function validateWorld(worldSnapshot) {
 
   if (!Number.isInteger(worldSnapshot.version) || worldSnapshot.version < 1) {
     errors.push(`Phiên bản world (version) không hợp lệ: ${worldSnapshot.version}`);
+  }
+  if (Number.isInteger(worldSnapshot.schemaVersion) && worldSnapshot.schemaVersion > CURRENT_MAX_SCHEMA_VERSION) {
+    errors.push(
+      `schemaVersion ${worldSnapshot.schemaVersion} mới hơn phiên bản tối đa được hỗ trợ (${CURRENT_MAX_SCHEMA_VERSION}).`
+    );
+    return { valid: false, errors, warnings };
   }
   if (worldSnapshot.schemaVersion === OPEN_WORLD_SCHEMA_VERSION) {
     return validateWorldV2(worldSnapshot);
@@ -431,6 +506,7 @@ export function validateWorld(worldSnapshot) {
       errors.push(`Asset "${asset.assetId}" thiếu path.`);
     }
     if (asset.type !== undefined && !['model', 'texture', 'audio', 'hdr', 'material', 'heightmap', 'data'].includes(asset.type)) errors.push(`Asset "${asset.assetId}" có type không hợp lệ.`);
+    if (asset.status !== undefined && !['ok', 'missing'].includes(asset.status)) errors.push(`Asset "${asset.assetId}" có status không hợp lệ.`);
     if (asset.hash !== undefined && (typeof asset.hash !== 'string' || !/^[a-f0-9]{64}$/i.test(asset.hash))) errors.push(`Asset "${asset.assetId}" có hash SHA-256 không hợp lệ.`);
     if (asset.byteLength !== undefined && (!Number.isSafeInteger(asset.byteLength) || asset.byteLength < 0)) errors.push(`Asset "${asset.assetId}" có byteLength không hợp lệ.`);
     if (asset.tags !== undefined && (!Array.isArray(asset.tags) || asset.tags.some((t) => typeof t !== 'string'))) {
@@ -503,6 +579,13 @@ export function validateWorld(worldSnapshot) {
         errors.push(`Material "${mat.materialId}" metalness phải nằm trong [0, 1].`);
       }
       materialMap.set(mat.materialId, mat);
+      if (mat.assetId) materialMap.set(mat.assetId, mat);
+    }
+    for (const asset of worldSnapshot.assets || []) {
+      if (asset?.type === 'material') {
+        materialMap.set(asset.assetId, asset);
+        if (asset.materialId) materialMap.set(asset.materialId, asset);
+      }
     }
 
     for (const light of worldSnapshot.lights || []) {
@@ -713,6 +796,23 @@ export function validateWorld(worldSnapshot) {
           );
         }
       }
+      if (obj.materialSlots !== undefined && obj.materialSlots !== null) {
+        if (typeof obj.materialSlots !== 'object' || Array.isArray(obj.materialSlots)) {
+          errors.push(`Object "${objectId}" materialSlots phải là object map slotIndex -> materialId.`);
+        } else {
+          for (const [slotIdx, matId] of Object.entries(obj.materialSlots)) {
+            if (matId && !materialMap.has(matId)) {
+              errors.push(`Object "${objectId}" materialSlots[${slotIdx}] tham chiếu Material không tồn tại: "${matId}".`);
+            }
+          }
+        }
+      }
+      if (obj.type === 'ground' && obj.generator?.params?.materialId) {
+        const gMatId = obj.generator.params.materialId;
+        if (!materialMap.has(gMatId)) {
+          errors.push(`Ground "${objectId}" tham chiếu Material không tồn tại: "${gMatId}".`);
+        }
+      }
       if (obj.prefabRef !== null && obj.prefabRef !== undefined) {
         if (!obj.prefabRef.prefabId || !prefabMap.has(obj.prefabRef.prefabId)) {
           errors.push(
@@ -749,6 +849,12 @@ export function validateWorld(worldSnapshot) {
 
     if (typeof obj.visible !== 'boolean') {
       errors.push(`Object "${objectId}" có trường visible không phải boolean.`);
+    }
+    if (obj.locked !== undefined && typeof obj.locked !== 'boolean') {
+      errors.push(`Object "${objectId}" có trường locked không phải boolean.`);
+    }
+    if (obj.order !== undefined && !Number.isFinite(obj.order)) {
+      errors.push(`Object "${objectId}" có trường order không phải số hữu hạn.`);
     }
     if (obj.audio !== undefined && obj.audio !== null) {
       const audio = obj.audio;
@@ -798,6 +904,7 @@ export function validateWorld(worldSnapshot) {
     }
   }
 
+  validatePbrReferences(worldSnapshot, assetMap, materialMap, errors);
   return {
     valid: errors.length === 0,
     errors,

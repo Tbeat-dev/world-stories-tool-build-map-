@@ -26,6 +26,7 @@ export function createTerrainTileSet({
   palette = 'meadow',
   legacySource = null,
   heightOverrides = {},
+  layers = [],
 } = {}) {
   const size = Math.max(1, Number(tileSize) || 256);
   return {
@@ -47,6 +48,7 @@ export function createTerrainTileSet({
     palette: String(palette || 'meadow'),
     ...(legacySource ? { legacySource: structuredClone(legacySource) } : {}),
     heightOverrides: { ...heightOverrides },
+    ...(Array.isArray(layers) && layers.length > 0 ? { layers: structuredClone(layers.slice(0, 4)) } : {}),
   };
 }
 

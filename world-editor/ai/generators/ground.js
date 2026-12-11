@@ -35,7 +35,9 @@ export const schema = {
     size: { type: 'vec2', label: 'Kích thước [W, D] (m)', min: [1, 1], max: [2048, 2048], default: [100, 100] },
     center: { type: 'vec2', label: 'Tâm [X, Z] (m)', min: [-10000, -10000], max: [10000, 10000], default: [0, 0] },
     preset: { type: 'select', label: 'Vật liệu bề mặt', options: GROUND_PRESETS, default: 'grass' },
-    tile: { type: 'number', label: 'Lặp texture (m)', min: 0.5, max: 32, step: 0.5, default: 4 },
+    materialId: { type: 'material', label: 'Material PBR', default: null },
+    tile: { type: 'number', label: 'Lặp texture (m)', min: 0.5, max: 64, step: 0.5, default: 4 },
+    uvRotation: { type: 'number', label: 'Xoay UV (°)', min: -360, max: 360, step: 5, default: 0 },
     edgeFade: { type: 'number', label: 'Làm mờ viền (m)', min: 0, max: 50, step: 1, default: 0 },
   },
 };
@@ -62,9 +64,14 @@ export function validate(rawParams = {}, rawSeed = null) {
     preset = 'grass';
   }
 
+  const materialId = typeof p.materialId === 'string' && p.materialId.trim() ? p.materialId.trim() : null;
+
   const rawTile = p.tile ?? 4;
-  const tile = round4(clampNumber(rawTile, 0.5, 32, 4));
+  const tile = round4(clampNumber(rawTile, 0.5, 64, 4));
   if (Number(rawTile) !== tile && p.tile !== undefined) warnings.push(`ground.tile được giới hạn về ${tile}m.`);
+
+  const rawRot = p.uvRotation ?? 0;
+  const uvRotation = round4(clampNumber(rawRot, -360, 360, 0));
 
   const rawFade = p.edgeFade ?? 0;
   const edgeFade = round4(clampNumber(rawFade, 0, 50, 0));
@@ -77,7 +84,9 @@ export function validate(rawParams = {}, rawSeed = null) {
       size: [w, d],
       center: [cx, cz],
       preset,
+      materialId,
       tile,
+      uvRotation,
       edgeFade,
       seed,
     },
@@ -93,7 +102,7 @@ export function estimateCost(params = {}) {
   };
 }
 
-function createProceduralGroundTexture(preset, tileW, tileD) {
+function createProceduralGroundTexture(preset) {
   if (typeof document === 'undefined') return null;
   try {
     const canvas = document.createElement('canvas');
@@ -116,7 +125,7 @@ function createProceduralGroundTexture(preset, tileW, tileD) {
     const tex = new THREE.CanvasTexture(canvas);
     tex.wrapS = THREE.RepeatWrapping;
     tex.wrapT = THREE.RepeatWrapping;
-    tex.repeat.set(Math.max(1, tileW), Math.max(1, tileD));
+    tex.repeat.set(1, 1);
     tex.colorSpace = THREE.SRGBColorSpace;
     return tex;
   } catch {
@@ -132,6 +141,10 @@ export function build(rawParams = {}) {
   const res = segs + 1;
   const halfW = sizeW * 0.5;
   const halfD = sizeD * 0.5;
+  const tileMeters = Math.max(0.5, params.tile);
+  const rotRad = (params.uvRotation * Math.PI) / 180;
+  const cosR = Math.cos(rotRad);
+  const sinR = Math.sin(rotRad);
 
   const vertCount = res * res;
   const positions = new Float32Array(vertCount * 3);
@@ -158,8 +171,11 @@ export function build(rawParams = {}) {
       normals[idx * 3 + 1] = 1;
       normals[idx * 3 + 2] = 0;
 
-      uvs[idx * 2] = vx;
-      uvs[idx * 2 + 1] = vz;
+      // True world-space UV scaled by tileMeters & rotated around center
+      const rawU = (wx - cx) / tileMeters;
+      const rawV = (wz - cz) / tileMeters;
+      uvs[idx * 2] = rawU * cosR - rawV * sinR;
+      uvs[idx * 2 + 1] = rawU * sinR + rawV * cosR;
 
       let shade = 1.0;
       if (params.edgeFade > 0) {
@@ -195,22 +211,20 @@ export function build(rawParams = {}) {
   const geometry = new THREE.BufferGeometry();
   geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
   geometry.setAttribute('normal', new THREE.BufferAttribute(normals, 3));
-  geometry.setAttribute('uv', new THREE.BufferAttribute(uvs, 2));
+  const uvAttr = new THREE.BufferAttribute(uvs, 2);
+  geometry.setAttribute('uv', uvAttr);
+  geometry.setAttribute('uv1', uvAttr);
   geometry.setAttribute('color', new THREE.BufferAttribute(colors, 3));
   geometry.setIndex(new THREE.BufferAttribute(indices, 1));
   geometry.computeBoundingBox();
   geometry.computeBoundingSphere();
 
-  const tex = createProceduralGroundTexture(
-    params.preset,
-    sizeW / params.tile,
-    sizeD / params.tile
-  );
+  const tex = params.materialId ? null : createProceduralGroundTexture(params.preset);
 
   const material = new THREE.MeshStandardMaterial({
-    color: tex ? '#ffffff' : spec.color,
+    color: params.materialId ? '#ffffff' : (tex ? '#ffffff' : spec.color),
     map: tex || null,
-    vertexColors: true,
+    vertexColors: !params.materialId,
     roughness: spec.roughness,
     metalness: 0.02,
   });

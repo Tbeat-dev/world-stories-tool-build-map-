@@ -15,7 +15,10 @@ export const BUILD_PLAN_SCHEMA = {
       type: 'object',
       required: ['mode'],
       properties: {
-        mode: { type: 'string', enum: ['new_zone', 'add_to_zone', 'replace_zone', 'add_to_area', 'replace_area'] },
+        mode: {
+          type: 'string',
+          enum: ['whole_zone', 'new_zone', 'add_to_zone', 'replace_zone', 'selection_bounds', 'around_camera', 'add_to_area', 'replace_area'],
+        },
         zoneId: { type: 'string' },
         zoneName: { type: 'string' },
         bounds: {
@@ -58,6 +61,8 @@ export const BUILD_PLAN_SCHEMA = {
           params: {
             type: 'object',
             properties: {
+              relative: { type: 'boolean' },
+              coverZone: { type: 'boolean' },
               size: { type: 'array', items: { type: 'number' } },
               center: { type: 'array', items: { type: 'number' } },
               preset: { type: 'string' },
@@ -119,6 +124,7 @@ export const BUILD_PLAN_SCHEMA = {
               ambient: { type: 'number' },
             },
           },
+          relative: { type: 'boolean' },
           snapTo: { type: 'string', enum: ['ground', 'none'] },
           maxSlope: { type: 'number' },
           alignToSlope: { type: 'boolean' },
@@ -132,15 +138,19 @@ export const BUILD_PLAN_SCHEMA = {
           scale: { type: 'array', items: { type: 'number' } },
           region: {
             type: 'object',
-            required: ['type', 'center'],
+            required: ['type'],
             properties: {
               type: { type: 'string', enum: ['rect', 'circle'] },
+              relative: { type: 'boolean' },
               center: { type: 'array', items: { type: 'number' } },
               size: { type: 'array', items: { type: 'number' } },
               radius: { type: 'number' },
             },
           },
           count: { type: 'integer' },
+          density: { type: 'number' },
+          densityUnit: { type: 'string', enum: ['per_ha', 'per_m2'] },
+          coverage: { type: 'number' },
           minSpacing: { type: 'number' },
           scaleRange: { type: 'array', items: { type: 'number' } },
           randomYaw: { type: 'boolean' },
@@ -151,6 +161,7 @@ export const BUILD_PLAN_SCHEMA = {
               required: ['type', 'center'],
               properties: {
                 type: { type: 'string', enum: ['rect', 'circle'] },
+                relative: { type: 'boolean' },
                 center: { type: 'array', items: { type: 'number' } },
                 size: { type: 'array', items: { type: 'number' } },
                 radius: { type: 'number' },

@@ -35,7 +35,23 @@ export const SUPPORTED_OPS = new Set([
 
 export const OBJECT_OPS = new Set(['place', 'scatter', 'line', 'grid', 'ring']);
 export const ENTITY_OPS = new Set(['add_light', 'add_spawn', 'add_trigger']);
-export const TARGET_MODES = new Set(['new_zone', 'add_to_zone', 'replace_zone', 'add_to_area', 'replace_area']);
+export const ZONE_TARGET_MODES = new Set([
+  'whole_zone',
+  'add_to_zone',
+  'replace_zone',
+  'selection_bounds',
+  'around_camera',
+]);
+export const TARGET_MODES = new Set([
+  'new_zone',
+  'whole_zone',
+  'add_to_zone',
+  'replace_zone',
+  'selection_bounds',
+  'around_camera',
+  'add_to_area',
+  'replace_area',
+]);
 
 const SUSPICIOUS_PATTERNS = [
   /<script[\s>]/i,
@@ -92,6 +108,208 @@ export function hasSuspiciousCodeContent(value) {
     return false;
   };
   return visit(value);
+}
+
+function round4(n) {
+  return Math.round(n * 10000) / 10000;
+}
+
+function resolveUvRegion(region, bounds, parentRelative = false) {
+  if (!region || typeof region !== 'object') return region;
+  const isRel = Boolean(
+    region.relative ??
+    parentRelative ??
+    (isFiniteNum(region.u) && isFiniteNum(region.v))
+  );
+  if (!isRel) return region;
+  const minX = bounds.min[0];
+  const maxX = bounds.max[0];
+  const minZ = bounds.min[2];
+  const maxZ = bounds.max[2];
+  const zoneW = maxX - minX;
+  const zoneD = maxZ - minZ;
+
+  const rawCenter = Array.isArray(region.center)
+    ? region.center
+    : isFiniteNum(region.u) && isFiniteNum(region.v)
+    ? [region.u, region.v]
+    : [0.5, 0.5];
+  const cxU = rawCenter.length >= 3 ? Number(rawCenter[0]) : Number(rawCenter[0]);
+  const czV = rawCenter.length >= 3 ? Number(rawCenter[2]) : Number(rawCenter[1]);
+  const center = [round4(minX + cxU * zoneW), round4(minZ + czV * zoneD)];
+
+  const rawType = String(region.type || 'rect').trim().toLowerCase();
+  const next = { ...region, relative: false, center };
+  if (['box', 'square', 'rectangle', 'aabb', 'rect'].includes(rawType)) {
+    const rawSize = Array.isArray(region.size)
+      ? region.size
+      : isFiniteNum(region.size) && region.size > 0
+      ? [region.size, region.size]
+      : [1, 1];
+    next.size = [round4(Number(rawSize[0]) * zoneW), round4(Number(rawSize[1]) * zoneD)];
+  } else if (['sphere', 'disk', 'disc', 'round', 'circle'].includes(rawType)) {
+    const rawR = isFiniteNum(region.radius) ? Number(region.radius) : 0.45;
+    next.radius = round4(rawR * Math.min(zoneW, zoneD));
+  }
+  return next;
+}
+
+function resolveRelativeOpAndDensity(rawOp, bounds, resolvedMode, opIdx, warnings, clampsAndSkips) {
+  if (!rawOp || typeof rawOp !== 'object' || !bounds) return rawOp;
+  const op = { ...rawOp };
+  const minX = bounds.min[0];
+  const maxX = bounds.max[0];
+  const minZ = bounds.min[2];
+  const maxZ = bounds.max[2];
+  const zoneW = Math.max(0.001, maxX - minX);
+  const zoneD = Math.max(0.001, maxZ - minZ);
+  const centerX = round4((minX + maxX) * 0.5);
+  const centerZ = round4((minZ + maxZ) * 0.5);
+  const mapU = (u) => round4(minX + Number(u) * zoneW);
+  const mapV = (v) => round4(minZ + Number(v) * zoneD);
+  const mapPos = (pos) =>
+    Array.isArray(pos) && pos.length >= 3
+      ? [mapU(pos[0]), Number(pos[1]) || 0, mapV(pos[2])]
+      : pos;
+  const opRel = Boolean(op.relative);
+
+  if (op.op === 'place' && opRel && isFiniteVec3(op.position)) {
+    op.position = mapPos(op.position);
+    op.relative = false;
+  } else if (op.op === 'scatter') {
+    if (op.region && typeof op.region === 'object') {
+      op.region = resolveUvRegion(op.region, bounds, opRel);
+    }
+    if (Array.isArray(op.avoid)) {
+      op.avoid = op.avoid.map((av) => resolveUvRegion(av, bounds, opRel));
+    } else if (op.avoid && typeof op.avoid === 'object') {
+      op.avoid = [resolveUvRegion(op.avoid, bounds, opRel)];
+    }
+    const normReg = normalizeRegion(op.region);
+    if (normReg && isFiniteNum(op.density) && op.density > 0) {
+      const areaM2 =
+        normReg.type === 'rect'
+          ? normReg.size[0] * normReg.size[1]
+          : Math.PI * normReg.radius * normReg.radius;
+      const coverage = isFiniteNum(op.coverage)
+        ? Math.max(0.01, Math.min(1, Number(op.coverage)))
+        : 1;
+      const unit = op.densityUnit === 'per_m2' ? 'per_m2' : 'per_ha';
+      const computedCount =
+        unit === 'per_m2'
+          ? Math.max(1, Math.round(Number(op.density) * areaM2 * coverage))
+          : Math.max(1, Math.round(Number(op.density) * (areaM2 / 10000) * coverage));
+      if (Number.isFinite(op.count) && op.count !== computedCount) {
+        clampsAndSkips.push({
+          stage: 'density_scale',
+          opIndex: opIdx,
+          op: 'scatter',
+          field: 'count',
+          requested: op.count,
+          applied: computedCount,
+          reason: `Computed count=${computedCount} from density=${op.density} ${unit} over ${(areaM2 / 10000).toFixed(2)} ha`,
+        });
+      }
+      op.count = computedCount;
+      op.densityUnit = unit;
+      op.coverage = coverage;
+    }
+    op.relative = false;
+  } else if (op.op === 'line' && opRel) {
+    if (isFiniteVec3(op.from)) op.from = mapPos(op.from);
+    if (isFiniteVec3(op.to)) op.to = mapPos(op.to);
+    op.relative = false;
+  } else if (op.op === 'grid' && opRel) {
+    if (isFiniteVec3(op.origin)) op.origin = mapPos(op.origin);
+    if (isFiniteVec3(op.center)) op.center = mapPos(op.center);
+    op.relative = false;
+  } else if (op.op === 'ring' && opRel) {
+    if (isFiniteVec3(op.center)) op.center = mapPos(op.center);
+    if (isFiniteNum(op.radius)) op.radius = round4(Number(op.radius) * Math.min(zoneW, zoneD));
+    op.relative = false;
+  } else if (op.op === 'modular_building' && opRel) {
+    if (isFiniteVec3(op.origin)) op.origin = mapPos(op.origin);
+    op.relative = false;
+  } else if ((op.op === 'add_light' || op.op === 'add_spawn') && opRel) {
+    if (isFiniteVec3(op.position)) op.position = mapPos(op.position);
+    op.relative = false;
+  } else if (op.op === 'add_trigger' && opRel && op.bounds) {
+    if (isFiniteVec3(op.bounds.min) && isFiniteVec3(op.bounds.max)) {
+      op.bounds = {
+        min: mapPos(op.bounds.min),
+        max: mapPos(op.bounds.max),
+      };
+    }
+    op.relative = false;
+  } else if (op.op === 'generate') {
+    const genType = String(op.generator || op.type || '').trim().toLowerCase();
+    const rawParams = op.params && typeof op.params === 'object' ? { ...op.params } : {};
+    const pRel = Boolean(rawParams.relative ?? opRel);
+
+    if (genType === 'ground' || genType === 'terrain') {
+      if (pRel) {
+        const cIn = Array.isArray(rawParams.center) ? rawParams.center : [0.5, 0.5];
+        const sIn = Array.isArray(rawParams.size) ? rawParams.size : [1, 1];
+        rawParams.center = [mapU(cIn[0]), mapV(cIn[1])];
+        rawParams.size = [round4(Number(sIn[0]) * zoneW), round4(Number(sIn[1]) * zoneD)];
+      }
+      if (rawParams.coverZone === true || (resolvedMode === 'whole_zone' && rawParams.coverZone !== false)) {
+        const prevSize = Array.isArray(rawParams.size) ? [...rawParams.size] : null;
+        rawParams.size = [round4(zoneW), round4(zoneD)];
+        rawParams.center = [centerX, centerZ];
+        if (
+          prevSize &&
+          (Math.abs((Number(prevSize[0]) || 0) - rawParams.size[0]) > 0.5 ||
+            Math.abs((Number(prevSize[1]) || 0) - rawParams.size[1]) > 0.5)
+        ) {
+          clampsAndSkips.push({
+            stage: 'zone_cover',
+            opIndex: opIdx,
+            op: `generate:${genType}`,
+            field: 'size',
+            requested: prevSize,
+            applied: [...rawParams.size],
+            reason: `App computed ${genType}.size from Zone bounds (${rawParams.size[0]}x${rawParams.size[1]}m)`,
+          });
+        }
+      }
+      if (Array.isArray(rawParams.flatAreas)) {
+        rawParams.flatAreas = rawParams.flatAreas.map((fa) => {
+          if (!fa || typeof fa !== 'object') return fa;
+          if (!fa.relative && !pRel) return fa;
+          const nextFa = { ...fa, relative: false };
+          if (Array.isArray(fa.center) && fa.center.length >= 2) {
+            nextFa.center = [mapU(fa.center[0]), mapV(fa.center[1])];
+          }
+          if (fa.type === 'rect' && Array.isArray(fa.size)) {
+            nextFa.size = [round4(Number(fa.size[0]) * zoneW), round4(Number(fa.size[1]) * zoneD)];
+          } else if (isFiniteNum(fa.radius)) {
+            nextFa.radius = round4(Number(fa.radius) * Math.min(zoneW, zoneD));
+          }
+          return nextFa;
+        });
+      }
+    } else if (genType === 'water' && pRel) {
+      const cIn = Array.isArray(rawParams.center) ? rawParams.center : [0.5, 0.5];
+      const sIn = Array.isArray(rawParams.size) ? rawParams.size : [0.4, 0.4];
+      rawParams.center = [mapU(cIn[0]), mapV(cIn[1])];
+      rawParams.size = [round4(Number(sIn[0]) * zoneW), round4(Number(sIn[1]) * zoneD)];
+    } else if (genType === 'path' && pRel && Array.isArray(rawParams.points)) {
+      rawParams.points = rawParams.points.map((pt) => {
+        if (!Array.isArray(pt) || pt.length < 2) return pt;
+        const u = Number(pt[0]);
+        const v = pt.length >= 3 ? Number(pt[2]) : Number(pt[1]);
+        return [mapU(u), mapV(v)];
+      });
+    } else if (genType === 'primitive' && pRel && isFiniteVec3(rawParams.position)) {
+      rawParams.position = mapPos(rawParams.position);
+    }
+    delete rawParams.relative;
+    op.params = rawParams;
+    op.relative = false;
+  }
+
+  return op;
 }
 
 function normalizeRegion(region) {
@@ -184,18 +402,54 @@ export function validateBuildPlan(
     errors.push(`Chế độ target.mode không hợp lệ: "${resolvedMode}".`);
   }
 
-  let resolvedBounds = targetBounds || rawTarget.bounds;
+  const clampsAndSkips = [];
+  const cloneBounds = (b) =>
+    b && Array.isArray(b.min) && Array.isArray(b.max)
+      ? { min: [...b.min.slice(0, 3)], max: [...b.max.slice(0, 3)] }
+      : null;
+
+  let resolvedBounds = cloneBounds(targetBounds) || cloneBounds(rawTarget.bounds);
+  let resolvedZoneIdForTarget = targetZoneId || rawTarget.zoneId || null;
+  let zoneBoundsAtGenerate = null;
   if ((resolvedMode === 'add_to_area' || resolvedMode === 'replace_area') &&
-      (!worldState?.isOpenWorld || !targetArea && !rawTarget.area)) {
+      (!worldState?.isOpenWorld || (!targetArea && !rawTarget.area))) {
     errors.push('AI Target Area requires a schema v2 world and a selected target area.');
   }
-  if (worldState && (resolvedMode === 'add_to_zone' || resolvedMode === 'replace_zone')) {
+  if (worldState && ZONE_TARGET_MODES.has(resolvedMode)) {
     const zId = targetZoneId || rawTarget.zoneId || worldState.getActiveZoneId();
+    resolvedZoneIdForTarget = zId;
     const z = worldState.getZone(zId);
     if (!z) {
       errors.push(`Zone đích "${zId}" không tồn tại trong WorldState.`);
-    } else if (!resolvedBounds) {
-      resolvedBounds = z.bounds;
+    } else {
+      zoneBoundsAtGenerate = cloneBounds(z.bounds);
+      // App always owns target.bounds for existing Zones; ignore stale/default bounds echoed by AI
+      const freshBounds = cloneBounds(targetBounds) || cloneBounds(z.bounds);
+      if (
+        rawTarget.bounds &&
+        isFiniteVec3(rawTarget.bounds.min) &&
+        isFiniteVec3(rawTarget.bounds.max) &&
+        freshBounds &&
+        (
+          Math.abs(rawTarget.bounds.min[0] - freshBounds.min[0]) > 1e-3 ||
+          Math.abs(rawTarget.bounds.max[0] - freshBounds.max[0]) > 1e-3 ||
+          Math.abs(rawTarget.bounds.min[2] - freshBounds.min[2]) > 1e-3 ||
+          Math.abs(rawTarget.bounds.max[2] - freshBounds.max[2]) > 1e-3
+        )
+      ) {
+        const msg = `target.bounds từ AI (${JSON.stringify(rawTarget.bounds.min)}..${JSON.stringify(rawTarget.bounds.max)}) lệch với Zone hiện tại nên đã dùng bounds thực của Zone (${JSON.stringify(freshBounds.min)}..${JSON.stringify(freshBounds.max)}).`;
+        warnings.push(msg);
+        clampsAndSkips.push({
+          stage: 'validate',
+          opIndex: null,
+          op: 'target',
+          field: 'bounds',
+          requested: cloneBounds(rawTarget.bounds),
+          applied: freshBounds,
+          reason: msg,
+        });
+      }
+      resolvedBounds = freshBounds;
     }
   }
   if (!resolvedBounds) {
@@ -226,13 +480,14 @@ export function validateBuildPlan(
 
   if (Array.isArray(rawPlan.ops) && rawPlan.ops.length <= MAX_PLAN_OPS) {
     for (let i = 0; i < rawPlan.ops.length; i += 1) {
-      const op = rawPlan.ops[i];
+      const rawItem = rawPlan.ops[i];
       const label = `Op #${i + 1}`;
-      if (!op || typeof op !== 'object' || typeof op.op !== 'string') {
+      if (!rawItem || typeof rawItem !== 'object' || typeof rawItem.op !== 'string') {
         skippedOps.push({ index: i, reason: 'Thiếu trường op hợp lệ' });
         warnings.push(`${label}: cấu trúc op không hợp lệ nên đã bỏ qua.`);
         continue;
       }
+      const op = resolveRelativeOpAndDensity(rawItem, resolvedBounds, resolvedMode, i, warnings, clampsAndSkips);
 
       if (!SUPPORTED_OPS.has(op.op)) {
         skippedOps.push({ index: i, op: op.op, reason: 'Op không được hỗ trợ' });
@@ -526,7 +781,9 @@ export function validateBuildPlan(
         }
         if (genType === 'terrain') {
           if (terrainGenCount >= MAX_TERRAINS_PER_ZONE) {
-            skippedOps.push({ index: i, op: 'generate', generator: genType, reason: 'Vượt tối đa 2 Terrain mỗi Zone' });
+            const reason = `Vượt tối đa ${MAX_TERRAINS_PER_ZONE} Terrain mỗi Zone`;
+            skippedOps.push({ index: i, op: 'generate', generator: genType, reason });
+            clampsAndSkips.push({ stage: 'validate', opIndex: i, op: 'generate', generator: genType, reason });
             warnings.push(`${label} (generate:terrain): vượt giới hạn tối đa ${MAX_TERRAINS_PER_ZONE} Terrain mỗi Zone nên đã bỏ qua.`);
             continue;
           }
@@ -534,7 +791,9 @@ export function validateBuildPlan(
         }
         if (genType === 'primitive') {
           if (primitiveGenCount >= MAX_PRIMITIVES_PER_APPLY) {
-            skippedOps.push({ index: i, op: 'generate', generator: genType, reason: 'Vượt tối đa 200 Primitive' });
+            const reason = `Vượt tối đa ${MAX_PRIMITIVES_PER_APPLY} Primitive`;
+            skippedOps.push({ index: i, op: 'generate', generator: genType, reason });
+            clampsAndSkips.push({ stage: 'validate', opIndex: i, op: 'generate', generator: genType, reason });
             warnings.push(`${label} (generate:primitive): vượt giới hạn ${MAX_PRIMITIVES_PER_APPLY} Primitive mỗi lần Apply nên đã bỏ qua.`);
             continue;
           }
@@ -544,11 +803,15 @@ export function validateBuildPlan(
         const checked = validateGeneratorOp(op, op.seed ?? seed);
         if (!checked.ok) {
           skippedOps.push({ index: i, op: 'generate', generator: genType, reason: checked.error });
+          clampsAndSkips.push({ stage: 'validate', opIndex: i, op: 'generate', generator: genType, reason: checked.error });
           warnings.push(`${label} (generate): ${checked.error}`);
           continue;
         }
         if (checked.warnings.length > 0) {
-          warnings.push(...checked.warnings.map((w) => `${label}: ${w}`));
+          for (const w of checked.warnings) {
+            warnings.push(`${label}: ${w}`);
+            clampsAndSkips.push({ stage: 'generator_validate', opIndex: i, op: 'generate', generator: genType, reason: w });
+          }
         }
         validOps.push({
           op: 'generate',
@@ -563,9 +826,18 @@ export function validateBuildPlan(
     }
   }
 
+  for (const s of skippedOps) {
+    if (!clampsAndSkips.some((c) => c.stage === 'validate' && c.opIndex === s.index && c.reason === s.reason)) {
+      clampsAndSkips.push({ stage: 'validate', opIndex: s.index, op: s.op || 'unknown', reason: s.reason });
+    }
+  }
+
   const budgetCheck = enforceTriangleBudget(validOps);
   if (budgetCheck.warnings.length > 0) {
-    warnings.push(...budgetCheck.warnings);
+    for (const w of budgetCheck.warnings) {
+      warnings.push(w);
+      clampsAndSkips.push({ stage: 'triangle_budget', opIndex: null, op: 'generate:terrain', reason: w });
+    }
   }
 
   if (validOps.length === 0 && errors.length === 0) {
@@ -603,7 +875,7 @@ export function validateBuildPlan(
     seed,
     target: {
       mode: resolvedMode,
-      zoneId: targetZoneId || rawTarget.zoneId || null,
+      zoneId: resolvedZoneIdForTarget,
       area: targetArea || rawTarget.area || null,
       zoneName: sanitizeObjectName(rawTarget.zoneName || 'AI_Zone_01', 'AI_Zone_01'),
       bounds: {
@@ -626,6 +898,8 @@ export function validateBuildPlan(
     validOps,
     skippedOps,
     unknownAssetIds,
+    clampsAndSkips,
+    zoneBoundsAtGenerate,
     totalGeneratedTriangles: budgetCheck.totalTriangles,
   };
 }

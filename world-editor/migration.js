@@ -8,6 +8,7 @@ import { getRegionIdsAt } from './regions.js';
 
 export const ZONE_WORLD_SCHEMA_VERSION = 1;
 export const OPEN_WORLD_SCHEMA_VERSION = 2;
+export const CURRENT_MAX_SCHEMA_VERSION = OPEN_WORLD_SCHEMA_VERSION;
 export const DEFAULT_WORLD_CELL_SIZE = 256;
 const MAX_TERRAIN_CELL_EXPANSION = 100_000;
 

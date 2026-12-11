@@ -148,6 +148,7 @@ export function migrateWorldToLatest(worldJson) {
       resolution: tr.resolution,
       position: [...tr.position],
       heights: [...tr.heights],
+      ...(Array.isArray(tr.layers) ? { layers: deepClone(tr.layers) } : {}),
     })),
     promptHistory: Array.isArray(cloned.promptHistory)
       ? deepClone(cloned.promptHistory).slice(0, MAX_PROMPT_HISTORY)
@@ -173,6 +174,7 @@ export function migrateWorldToLatest(worldJson) {
         transform: tf,
         visible: o.visible !== undefined ? Boolean(o.visible) : true,
         materialRef: o.materialRef ?? null,
+        ...(o.materialSlots && typeof o.materialSlots === 'object' ? { materialSlots: deepClone(o.materialSlots) } : {}),
         collision: o.collision
           ? {
               type: o.collision.type === 'none' ? 'none' : 'box',
@@ -221,6 +223,7 @@ export class WorldState {
     this._spatialIndex = new SpatialHashIndex({ cellSize: 256 });
 
     this._selection = [];
+    this._primarySelectionId = null;
     this._activeZoneId = DEFAULT_ZONE.zoneId;
     this._counters = {
       objectId: 0,
@@ -652,6 +655,40 @@ export class WorldState {
         count += 1;
       }
       if (obj.audio?.assetId === assetId) count += 1;
+      if (obj.generator?.params?.materialId === assetId || obj.materialRef === assetId) count += 1;
+      if (obj.materialSlots && typeof obj.materialSlots === 'object') {
+        for (const refId of Object.values(obj.materialSlots)) {
+          if (refId === assetId) count += 1;
+        }
+      }
+    }
+    for (const mat of this._materials) {
+      if (mat.assetId === assetId) continue;
+      for (const mapRef of Object.values(mat.maps || {})) {
+        if (mapRef?.textureAssetId === assetId) count += 1;
+      }
+    }
+    for (const asset of this._assets) {
+      if (asset.assetId === assetId) continue;
+      if (asset.type === 'material') {
+        for (const mapRef of Object.values(asset.materialParams?.maps || {})) {
+          if (mapRef?.textureAssetId === assetId) count += 1;
+        }
+      } else if (Array.isArray(asset.materialSlots)) {
+        for (const slot of asset.materialSlots) {
+          if (slot?.materialAssetId === assetId || slot?.materialId === assetId) count += 1;
+        }
+      }
+    }
+    for (const tr of this._terrains) {
+      for (const layer of tr.layers || []) {
+        if (layer?.materialId === assetId) count += 1;
+      }
+    }
+    for (const ts of this._terrainTileSets) {
+      for (const layer of ts.layers || []) {
+        if (layer?.materialId === assetId) count += 1;
+      }
     }
     if (this._environment?.sky?.textureAssetId === assetId || this._environment?.sky?.hdriAssetId === assetId) count += 1;
     return count;
@@ -663,16 +700,48 @@ export class WorldState {
   }
 
   getMaterial(materialId) {
-    const found = this._materials.find((m) => m.materialId === materialId);
+    const found = this._materials.find((m) => m.materialId === materialId || m.assetId === materialId);
     return found ? deepClone(found) : null;
   }
 
   hasMaterial(materialId) {
-    return this._materials.some((m) => m.materialId === materialId);
+    return this._materials.some((m) => m.materialId === materialId || m.assetId === materialId);
   }
 
   getObjectsByMaterial(materialId) {
-    return deepClone(this._objects.filter((o) => o.materialRef === materialId));
+    const linkedAsset = this._materials.find((m) => m.materialId === materialId)?.assetId || materialId;
+    return deepClone(this._objects.filter((o) => {
+      if (o.materialRef === materialId || o.materialRef === linkedAsset) return true;
+      if (o.generator?.params?.materialId === materialId || o.generator?.params?.materialId === linkedAsset) return true;
+      if (o.materialSlots && typeof o.materialSlots === 'object') {
+        return Object.values(o.materialSlots).some((id) => id === materialId || id === linkedAsset);
+      }
+      return false;
+    }));
+  }
+
+  getMaterialUsageCount(materialId) {
+    const mat = this._materials.find((m) => m.materialId === materialId || m.assetId === materialId);
+    const ids = new Set([materialId, mat?.materialId, mat?.assetId].filter(Boolean));
+    let count = this.getObjectsByMaterial(materialId).length;
+    for (const tr of this._terrains) {
+      for (const layer of tr.layers || []) {
+        if (ids.has(layer?.materialId)) count += 1;
+      }
+    }
+    for (const ts of this._terrainTileSets) {
+      for (const layer of ts.layers || []) {
+        if (ids.has(layer?.materialId)) count += 1;
+      }
+    }
+    for (const asset of this._assets) {
+      if (Array.isArray(asset.materialSlots)) {
+        for (const slot of asset.materialSlots) {
+          if (ids.has(slot?.materialId) || ids.has(slot?.materialAssetId)) count += 1;
+        }
+      }
+    }
+    return count;
   }
 
   // ---- Lights (4A) ----
@@ -823,7 +892,8 @@ export class WorldState {
     if (JSON.stringify(next) === JSON.stringify(this._selectedInstance)) return;
     if (next && this._selection.length > 0) {
       this._selection = [];
-      this.emit('selection:changed', { selection: [] });
+      this._primarySelectionId = null;
+      this.emit('selection:changed', { selection: [], primaryId: null });
     }
     this._selectedInstance = next;
     this.emit('instance-selection:changed', { selection: next ? { ...next } : null });
@@ -835,11 +905,22 @@ export class WorldState {
     return [...this._selection];
   }
 
-  getSelectedObjectId() {
+  getSelectionSet() {
+    return new Set(this._selection);
+  }
+
+  getPrimarySelectionId() {
+    if (this._primarySelectionId && this._selection.includes(this._primarySelectionId)) {
+      return this._primarySelectionId;
+    }
     return this._selection.length > 0 ? this._selection[0] : null;
   }
 
-  setSelection(objectIds) {
+  getSelectedObjectId() {
+    return this.getPrimarySelectionId();
+  }
+
+  setSelection(objectIds, { primaryId = undefined } = {}) {
     const validIds = [];
     const seen = new Set();
     for (const id of objectIds || []) {
@@ -849,12 +930,30 @@ export class WorldState {
       }
     }
     if (this._selectedInstance) this.setSelectedInstance(null);
+    let nextPrimary = null;
+    if (validIds.length > 0) {
+      if (typeof primaryId === 'string' && seen.has(primaryId)) {
+        nextPrimary = primaryId;
+      } else if (primaryId === null) {
+        nextPrimary = validIds[validIds.length - 1];
+      } else if (this._primarySelectionId && seen.has(this._primarySelectionId)) {
+        nextPrimary = this._primarySelectionId;
+      } else {
+        nextPrimary = validIds[0];
+      }
+    }
     const prev = this._selection;
     const same =
-      prev.length === validIds.length && prev.every((v, i) => v === validIds[i]);
+      prev.length === validIds.length &&
+      prev.every((v, i) => v === validIds[i]) &&
+      this._primarySelectionId === nextPrimary;
     if (same) return;
     this._selection = validIds;
-    this.emit('selection:changed', { selection: [...this._selection] });
+    this._primarySelectionId = nextPrimary;
+    this.emit('selection:changed', {
+      selection: [...this._selection],
+      primaryId: this._primarySelectionId,
+    });
   }
 
   // ---- Global ID Collision Check & Generators ----
@@ -1011,6 +1110,19 @@ export class WorldState {
         color: m.color,
         roughness: m.roughness,
         metalness: m.metalness,
+        ...(m.assetId ? { assetId: m.assetId } : {}),
+        ...(m.opacity !== undefined ? { opacity: m.opacity } : {}),
+        ...(m.alphaMode ? { alphaMode: m.alphaMode } : {}),
+        ...(m.alphaCutoff !== undefined ? { alphaCutoff: m.alphaCutoff } : {}),
+        ...(m.doubleSided !== undefined ? { doubleSided: Boolean(m.doubleSided) } : {}),
+        ...(m.emissiveColor ? { emissiveColor: m.emissiveColor } : {}),
+        ...(m.emissiveIntensity !== undefined ? { emissiveIntensity: m.emissiveIntensity } : {}),
+        ...(m.normalScale !== undefined ? { normalScale: m.normalScale } : {}),
+        ...(m.aoIntensity !== undefined ? { aoIntensity: m.aoIntensity } : {}),
+        ...(Array.isArray(m.uvTile) ? { uvTile: [...m.uvTile] } : {}),
+        ...(Array.isArray(m.uvOffset) ? { uvOffset: [...m.uvOffset] } : {}),
+        ...(m.uvRotation !== undefined ? { uvRotation: m.uvRotation } : {}),
+        ...(m.maps ? { maps: deepClone(m.maps) } : {}),
       })),
       lights: this._lights.map((l) => ({
         lightId: l.lightId,
@@ -1055,6 +1167,7 @@ export class WorldState {
         resolution: tr.resolution,
         position: [...tr.position],
         heights: [...tr.heights],
+        ...(Array.isArray(tr.layers) ? { layers: deepClone(tr.layers) } : {}),
       })),
       promptHistory: deepClone(this._promptHistory),
       ...(this._environment ? { environment: deepClone(this._environment) } : {}),
@@ -1076,6 +1189,7 @@ export class WorldState {
           },
           visible: Boolean(o.visible),
           materialRef: o.materialRef ?? null,
+          ...(o.materialSlots && typeof o.materialSlots === 'object' ? { materialSlots: deepClone(o.materialSlots) } : {}),
           collision: o.collision
             ? {
                 type: o.collision.type === 'none' ? 'none' : 'box',
@@ -1201,6 +1315,12 @@ export class WorldState {
       ]);
     }
     if (normalized.prefabRef === undefined) normalized.prefabRef = null;
+    if (normalized.locked !== undefined) normalized.locked = Boolean(normalized.locked);
+    if (normalized.order !== undefined && !Number.isFinite(Number(normalized.order))) {
+      delete normalized.order;
+    } else if (normalized.order !== undefined) {
+      normalized.order = Number(normalized.order);
+    }
     if (Array.isArray(normalized.edits) && normalized.edits.length === 0) {
       delete normalized.edits;
     }
@@ -1223,6 +1343,9 @@ export class WorldState {
     if (nextSelection.length !== this._selection.length) {
       this._selection = nextSelection;
     }
+    if (!this._selection.includes(this._primarySelectionId)) {
+      this._primarySelectionId = this._selection[0] || null;
+    }
   }
 
   _patchObject(objectId, patch) {
@@ -1231,6 +1354,11 @@ export class WorldState {
     const previousCellKey = target.cellKey;
     if (patch.name !== undefined) target.name = patch.name;
     if (patch.visible !== undefined) target.visible = Boolean(patch.visible);
+    if (patch.locked !== undefined) target.locked = Boolean(patch.locked);
+    if (patch.order !== undefined) {
+      if (patch.order === null) delete target.order;
+      else if (Number.isFinite(Number(patch.order))) target.order = Number(patch.order);
+    }
     if (patch.parentId !== undefined) target.parentId = patch.parentId ?? null;
     if (patch.zoneId !== undefined) target.zoneId = patch.zoneId;
     if (patch.layerId !== undefined && this.isOpenWorld && this._layers.some((layer) => layer.layerId === patch.layerId)) {
@@ -1239,6 +1367,13 @@ export class WorldState {
     if (patch.type !== undefined) target.type = normalizeObjectType(patch.type);
     if (patch.assetId !== undefined) target.assetId = patch.assetId;
     if (patch.materialRef !== undefined) target.materialRef = patch.materialRef ?? null;
+    if (patch.materialSlots !== undefined) {
+      if (patch.materialSlots && typeof patch.materialSlots === 'object' && Object.keys(patch.materialSlots).length > 0) {
+        target.materialSlots = deepClone(patch.materialSlots);
+      } else {
+        delete target.materialSlots;
+      }
+    }
     if (patch.prefabRef !== undefined) {
       target.prefabRef = patch.prefabRef ? deepClone(patch.prefabRef) : null;
     }
@@ -1475,6 +1610,19 @@ export class WorldState {
     if (patch.zoneId !== undefined) t.zoneId = patch.zoneId;
     if (patch.heights !== undefined) t.heights = [...patch.heights];
     if (patch.position !== undefined) t.position = [...patch.position];
+    if (patch.layers !== undefined) t.layers = deepClone(patch.layers);
+    this._syncCounters();
+    return true;
+  }
+
+  _patchTerrainTileSet(id, patch = {}) {
+    const t = this._terrainTileSets.find((x) => x.terrainSetId === id);
+    if (!t) return false;
+    if (patch.name !== undefined) t.name = patch.name;
+    if (patch.layers !== undefined) t.layers = deepClone(patch.layers);
+    if (patch.metadata !== undefined) t.metadata = deepClone(patch.metadata);
+    const bounds = t.worldBounds || t.legacySource?.bounds;
+    for (const key of getTerrainTileKeys(bounds, this.getCellSize(), [0, 0])) this._dirtyCellKeys.add(key);
     this._syncCounters();
     return true;
   }
@@ -1586,6 +1734,7 @@ export class WorldState {
       this._environment = null;
       this._spatialIndex.setCellSize(256, []);
       this._selection = [];
+      this._primarySelectionId = null;
       this._activeZoneId = DEFAULT_ZONE.zoneId;
       this._counters = {
         objectId: 0, objectName: 0, groupName: 0, buildingName: 0,
@@ -1598,7 +1747,7 @@ export class WorldState {
       this._syncCounters();
       this.emit('world:changed', { reason: 'reset' });
       this.emit('assets:changed', { reason: 'reset' });
-      this.emit('selection:changed', { selection: [] });
+      this.emit('selection:changed', { selection: [], primaryId: null });
       this.emit('zone:active-changed', { zoneId: this._activeZoneId });
       return;
     }
@@ -1676,6 +1825,7 @@ export class WorldState {
     this._activeZoneId =
       activeZoneId && this.hasZone(activeZoneId) ? activeZoneId : fallbackZoneId;
     this._selection = (selection || []).filter((id) => this.hasObject(id));
+    this._primarySelectionId = this._selection[0] || null;
     this._counters = {
       objectId: 0, objectName: 0, groupName: 0, buildingName: 0,
       zoneId: 0, zoneName: 0, assetId: 0,
@@ -1687,7 +1837,7 @@ export class WorldState {
     this._syncCounters();
     this.emit('assets:changed', { reason });
     this.emit('world:changed', { reason });
-    this.emit('selection:changed', { selection: [...this._selection] });
+    this.emit('selection:changed', { selection: [...this._selection], primaryId: this._primarySelectionId });
     this.emit('zone:active-changed', { zoneId: this._activeZoneId });
   }
 }

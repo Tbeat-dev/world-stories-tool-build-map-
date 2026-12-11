@@ -42,6 +42,15 @@ import {
 import { appendInstancesToGroups, removeInstanceFromGroup } from './instanceGroups.js';
 import { getCellKey } from './migration.js';
 import { deleteContentBlobFromIDB } from './storage.js';
+import {
+  estimateTextureGpuBytes,
+  normalizeTextureSettings,
+  textureColorSpace,
+} from './importers/texture.js';
+import {
+  MAX_TERRAIN_BLEND_LAYERS,
+  normalizeTerrainBlendLayers,
+} from './render/terrainBlend.js';
 
 export const MAX_UNDO_STEPS = 50;
 
@@ -309,6 +318,24 @@ export class CommandManager {
     return result;
   }
 
+  recordExecuted(command) {
+    if (!command) return;
+    command._prevNodeId = this._currentNodeId;
+    command._nextNodeId = this._nextNodeId++;
+    this._currentNodeId = command._nextNodeId;
+
+    this.undoStack.push(command);
+    if (this.undoStack.length > MAX_UNDO_STEPS) {
+      this.undoStack.shift();
+    }
+    const discardedRedo = this.redoStack;
+    this.redoStack = [];
+    for (const undoneCommand of discardedRedo) {
+      try { undoneCommand.discardRedo?.(this.worldState); } catch (error) { console.warn('[CommandManager] Could not discard redo resources:', error); }
+    }
+    this._notify();
+  }
+
   undo() {
     if (!this.canUndo()) return false;
     const command = this.undoStack.pop();
@@ -518,6 +545,14 @@ export class UpdateObjectCommand {
       throw new Error(`Object "${this.objectId}" không tồn tại.`);
     }
 
+    if (
+      current.locked === true &&
+      this.after.locked !== false &&
+      (this.after.transform !== undefined || this.after.parentId !== undefined)
+    ) {
+      throw new Error(`Object "${current.name}" đang bị khóa.`);
+    }
+
     if (this.after.name !== undefined) {
       if (typeof this.after.name !== 'string' || this.after.name.trim() === '') {
         throw new Error('Tên Object không được để trống.');
@@ -577,6 +612,8 @@ export class UpdateObjectCommand {
       this.before = {};
       if (this.after.name !== undefined) this.before.name = current.name;
       if (this.after.visible !== undefined) this.before.visible = current.visible;
+      if (this.after.locked !== undefined) this.before.locked = Boolean(current.locked);
+      if (this.after.order !== undefined) this.before.order = current.order ?? null;
       if (this.after.audio !== undefined) this.before.audio = current.audio ? deepClone(current.audio) : null;
       if (this.after.layerId !== undefined) this.before.layerId = current.layerId;
       if (this.after.materialRef !== undefined) this.before.materialRef = current.materialRef ?? null;
@@ -624,6 +661,13 @@ export class UpdateObjectsBatchCommand {
       for (const item of this.updates) {
         const cur = worldState.getObject(item.objectId);
         if (!cur) throw new Error(`Object "${item.objectId}" không tồn tại.`);
+        if (
+          cur.locked === true &&
+          item.patch.locked !== false &&
+          (item.patch.transform !== undefined || item.patch.parentId !== undefined)
+        ) {
+          throw new Error(`Object "${cur.name}" đang bị khóa.`);
+        }
         if (item.patch.transform) {
           const merged = {
             position: item.patch.transform.position ?? cur.transform.position,
@@ -651,6 +695,10 @@ export class UpdateObjectsBatchCommand {
         const beforePatch = {};
         if (item.patch.name !== undefined) beforePatch.name = cur.name;
         if (item.patch.visible !== undefined) beforePatch.visible = cur.visible;
+        if (item.patch.locked !== undefined) beforePatch.locked = Boolean(cur.locked);
+        if (item.patch.order !== undefined) beforePatch.order = cur.order ?? null;
+        if (item.patch.layerId !== undefined) beforePatch.layerId = cur.layerId;
+        if (item.patch.materialRef !== undefined) beforePatch.materialRef = cur.materialRef ?? null;
         if (item.patch.collision !== undefined) {
           beforePatch.collision = cur.collision ? deepClone(cur.collision) : null;
         }
@@ -685,6 +733,27 @@ export class UpdateObjectsBatchCommand {
   }
 }
 
+export function filterTopSelectedIds(worldState, objectIds) {
+  const uniqueIds = [];
+  const seenInput = new Set();
+  for (const id of objectIds || []) {
+    if (typeof id === 'string' && !seenInput.has(id) && worldState.hasObject(id)) {
+      seenInput.add(id);
+      uniqueIds.push(id);
+    }
+  }
+  return uniqueIds.filter((id) => {
+    let cur = worldState.getObject(id);
+    const chainSeen = new Set();
+    while (cur && cur.parentId && !chainSeen.has(cur.objectId)) {
+      chainSeen.add(cur.objectId);
+      if (seenInput.has(cur.parentId)) return false;
+      cur = worldState.getObject(cur.parentId);
+    }
+    return true;
+  });
+}
+
 export class ReparentObjectCommand {
   constructor({ objectId, newParentId }) {
     this.label = 'Change Parent';
@@ -699,6 +768,9 @@ export class ReparentObjectCommand {
     const current = worldState.getObject(this.objectId);
     if (!current) {
       throw new Error(`Object "${this.objectId}" không tồn tại.`);
+    }
+    if (current.locked === true) {
+      throw new Error(`Object "${current.name}" đang bị khóa.`);
     }
     if (this.newParentId === this.objectId) {
       throw new Error('Object không thể làm parent của chính nó.');
@@ -741,6 +813,153 @@ export class ReparentObjectCommand {
     worldState.emit('world:changed', {
       reason: 'undo-reparent',
       objectIds: [this.objectId],
+    });
+  }
+}
+
+export class ReparentObjectsBatchCommand {
+  constructor({
+    objectIds,
+    newParentId = null,
+    keepWorldTransform = true,
+    insertBeforeId = null,
+    insertAfterId = null,
+  }) {
+    this.label = 'Reparent Object(s)';
+    this.objectIds = Array.isArray(objectIds) ? [...new Set(objectIds)] : [];
+    this.newParentId = newParentId ?? null;
+    this.keepWorldTransform = Boolean(keepWorldTransform);
+    this.insertBeforeId = insertBeforeId ?? null;
+    this.insertAfterId = insertAfterId ?? null;
+    this._changes = null;
+    this._orderChanges = null;
+  }
+
+  execute(worldState) {
+    if (!this._changes) {
+      const topIds = filterTopSelectedIds(worldState, this.objectIds);
+      if (topIds.length === 0) {
+        throw new Error('Không có Object hợp lệ để di chuyển.');
+      }
+
+      const parentObj = this.newParentId !== null ? worldState.getObject(this.newParentId) : null;
+      if (this.newParentId !== null && !parentObj) {
+        throw new Error(`Parent "${this.newParentId}" không tồn tại.`);
+      }
+
+      for (const id of topIds) {
+        const obj = worldState.getObject(id);
+        if (!obj) throw new Error(`Object "${id}" không tồn tại.`);
+        if (obj.locked === true) {
+          throw new Error(`Object "${obj.name}" đang bị khóa.`);
+        }
+        if (this.newParentId !== null) {
+          if (this.newParentId === id || worldState.isDescendant(this.newParentId, id)) {
+            throw new Error('Không thể chuyển Object vào bên trong hoặc con/cháu của chính nó.');
+          }
+          if (!worldState.isOpenWorld && parentObj.zoneId !== obj.zoneId) {
+            throw new Error('Parent và Child phải thuộc cùng một Zone.');
+          }
+        }
+      }
+
+      const parentWorldInv = this.newParentId
+        ? invMat4(getWorldMatrixForObject(worldState, this.newParentId))
+        : [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+
+      this._changes = topIds.map((id) => {
+        const cur = worldState.getObject(id);
+        let nextTransform = null;
+        if (this.keepWorldTransform && (cur.parentId ?? null) !== this.newParentId) {
+          const wm = getWorldMatrixForObject(worldState, id);
+          nextTransform = decomposeTRS(mulMat4(parentWorldInv, wm));
+        }
+        return {
+          objectId: id,
+          prevParentId: cur.parentId ?? null,
+          nextParentId: this.newParentId,
+          prevTransform: nextTransform ? deepClone(cur.transform) : null,
+          nextTransform,
+          prevMetadata: isAiObject(cur) && !cur.metadata.generatedBy.edited ? deepClone(cur.metadata || {}) : undefined,
+          nextMetadata: isAiObject(cur) && !cur.metadata.generatedBy.edited ? markMetadataEdited(cur.metadata) : undefined,
+        };
+      });
+
+      this._orderChanges = [];
+      if (this.insertBeforeId || this.insertAfterId) {
+        const targetZoneId = parentObj?.zoneId || worldState.getObject(topIds[0])?.zoneId || null;
+        const topSet = new Set(topIds);
+        const existingSiblings = worldState
+          .getObjects()
+          .filter(
+            (o) =>
+              (o.parentId ?? null) === this.newParentId &&
+              (worldState.isOpenWorld || !targetZoneId || o.zoneId === targetZoneId) &&
+              !topSet.has(o.objectId)
+          )
+          .sort((a, b) => {
+            const ao = Number.isFinite(a.order) ? a.order : Infinity;
+            const bo = Number.isFinite(b.order) ? b.order : Infinity;
+            if (ao !== bo) return ao - bo;
+            return a.name.localeCompare(b.name);
+          });
+        const orderedIds = existingSiblings.map((o) => o.objectId);
+        const anchorId = this.insertBeforeId || this.insertAfterId;
+        const anchorIdx = orderedIds.indexOf(anchorId);
+        if (anchorIdx !== -1) {
+          const insertIdx = this.insertBeforeId ? anchorIdx : anchorIdx + 1;
+          orderedIds.splice(insertIdx, 0, ...topIds);
+        } else {
+          orderedIds.push(...topIds);
+        }
+        orderedIds.forEach((id, idx) => {
+          const obj = worldState.getObject(id);
+          if (!obj) return;
+          const nextOrder = idx * 10;
+          if (obj.order !== nextOrder) {
+            this._orderChanges.push({
+              objectId: id,
+              prevOrder: obj.order ?? null,
+              nextOrder,
+            });
+          }
+        });
+      }
+    }
+
+    return runWorldTransaction(worldState, () => {
+      for (const ch of this._changes) {
+        const patch = { parentId: ch.nextParentId };
+        if (ch.nextTransform) patch.transform = ch.nextTransform;
+        if (ch.nextMetadata) patch.metadata = ch.nextMetadata;
+        worldState._patchObject(ch.objectId, patch);
+      }
+      for (const ord of this._orderChanges) {
+        worldState._patchObject(ord.objectId, { order: ord.nextOrder });
+      }
+      worldState.emit('world:changed', {
+        reason: 'reparent-batch',
+        objectIds: this._changes.map((c) => c.objectId),
+      });
+    });
+  }
+
+  undo(worldState) {
+    if (!this._changes) return;
+    runWorldTransaction(worldState, () => {
+      for (const ord of this._orderChanges || []) {
+        worldState._patchObject(ord.objectId, { order: ord.prevOrder });
+      }
+      for (const ch of this._changes) {
+        const patch = { parentId: ch.prevParentId };
+        if (ch.prevTransform) patch.transform = ch.prevTransform;
+        if (ch.prevMetadata !== undefined) patch.metadata = ch.prevMetadata;
+        worldState._patchObject(ch.objectId, patch);
+      }
+      worldState.emit('world:changed', {
+        reason: 'undo-reparent-batch',
+        objectIds: this._changes.map((c) => c.objectId),
+      });
     });
   }
 }
@@ -790,13 +1009,21 @@ export class DeleteObjectsCommand {
         }
       }
 
+      const lockedNode = orderedDelete.find((node) => node.locked === true);
+      if (lockedNode) {
+        throw new Error(`Object "${lockedNode.name}" đang bị khóa.`);
+      }
+
       if (this.mode === 'keep-children') {
         for (const id of this.targetIds) {
           for (const child of worldState.getChildren(id)) {
             if (!deleteSet.has(child.objectId)) {
+              const childWorld = getWorldMatrixForObject(worldState, child.objectId);
               reparented.push({
                 childId: child.objectId,
                 prevParentId: child.parentId,
+                prevTransform: deepClone(child.transform),
+                nextTransform: decomposeTRS(childWorld),
               });
             }
           }
@@ -808,7 +1035,10 @@ export class DeleteObjectsCommand {
     }
 
     for (const childRel of this._reparentedChildren) {
-      worldState._patchObject(childRel.childId, { parentId: null });
+      worldState._patchObject(childRel.childId, {
+        parentId: null,
+        transform: childRel.nextTransform,
+      });
     }
 
     const idsToRemove = new Set(this._deletedSnapshots.map((o) => o.objectId));
@@ -817,7 +1047,10 @@ export class DeleteObjectsCommand {
       reason: 'delete',
       objectIds: [...idsToRemove],
     });
-    worldState.emit('selection:changed', { selection: worldState.getSelection() });
+    worldState.emit('selection:changed', {
+      selection: worldState.getSelection(),
+      primaryId: worldState.getPrimarySelectionId?.() || null,
+    });
   }
 
   undo(worldState) {
@@ -828,6 +1061,7 @@ export class DeleteObjectsCommand {
     for (const childRel of this._reparentedChildren) {
       worldState._patchObject(childRel.childId, {
         parentId: childRel.prevParentId,
+        transform: childRel.prevTransform,
       });
     }
     worldState.emit('world:changed', {
@@ -981,11 +1215,13 @@ export class AddAssetCommand {
     confirmed = undefined,
     analysis = undefined,
     assetFields = undefined,
+    extractedBundle = null,
   }) {
     this.label = 'Import Asset';
     this.name = name;
     this.path = path;
     this.assetId = assetId;
+    this.extractedBundle = extractedBundle ? deepClone(extractedBundle) : null;
     this.catalogFields = {
       tags,
       size,
@@ -1001,8 +1237,14 @@ export class AddAssetCommand {
       confirmed,
       analysis,
       ...(assetFields && typeof assetFields === 'object' ? deepClone(assetFields) : {}),
+      ...(Array.isArray(extractedBundle?.materialSlots) && extractedBundle.materialSlots.length > 0
+        ? { materialSlots: deepClone(extractedBundle.materialSlots) }
+        : {}),
     };
     this._assetSnapshot = null;
+    this._insertedTextureIds = [];
+    this._insertedMaterialAssetIds = [];
+    this._insertedMaterialRecordIds = [];
   }
 
   execute(worldState) {
@@ -1024,7 +1266,30 @@ export class AddAssetCommand {
         ...this.catalogFields,
       };
     }
-    worldState._insertAsset(this._assetSnapshot);
+    this._insertedTextureIds = [];
+    this._insertedMaterialAssetIds = [];
+    this._insertedMaterialRecordIds = [];
+    runWorldTransaction(worldState, () => {
+      for (const texAsset of this.extractedBundle?.textureAssets || []) {
+        if (!worldState.hasAsset(texAsset.assetId)) {
+          worldState._insertAsset(texAsset);
+          this._insertedTextureIds.push(texAsset.assetId);
+        }
+      }
+      for (const matRec of this.extractedBundle?.materialRecords || []) {
+        if (!worldState.hasMaterial(matRec.materialId)) {
+          worldState._insertMaterial(matRec);
+          this._insertedMaterialRecordIds.push(matRec.materialId);
+        }
+      }
+      for (const matAsset of this.extractedBundle?.materialAssets || []) {
+        if (!worldState.hasAsset(matAsset.assetId)) {
+          worldState._insertAsset(matAsset);
+          this._insertedMaterialAssetIds.push(matAsset.assetId);
+        }
+      }
+      worldState._insertAsset(this._assetSnapshot);
+    });
     worldState.emit('assets:changed', {
       reason: 'add',
       assetId: this._assetSnapshot.assetId,
@@ -1037,10 +1302,128 @@ export class AddAssetCommand {
     if (worldState.getAssetUsageCount(this._assetSnapshot.assetId) > 0) {
       throw new Error('Không thể Undo Import Asset khi đang có Instance sử dụng.');
     }
-    worldState._removeAssetById(this._assetSnapshot.assetId);
+    runWorldTransaction(worldState, () => {
+      worldState._removeAssetById(this._assetSnapshot.assetId);
+      for (const id of this._insertedMaterialAssetIds) {
+        if (worldState.getAssetUsageCount(id) === 0) worldState._removeAssetById(id);
+      }
+      for (const id of this._insertedMaterialRecordIds) {
+        if (worldState.getMaterialUsageCount(id) === 0) worldState._removeMaterialById(id);
+      }
+      for (const id of this._insertedTextureIds) {
+        if (worldState.getAssetUsageCount(id) === 0) worldState._removeAssetById(id);
+      }
+    });
     worldState.emit('assets:changed', {
       reason: 'undo-add',
       assetId: this._assetSnapshot.assetId,
+    });
+  }
+}
+
+export class ExtractGlbMaterialsCommand {
+  constructor({
+    modelAssetId,
+    textureAssets = [],
+    materialAssets = [],
+    materialRecords = [],
+    materialSlots = [],
+    legacyMaterialSummaries = null,
+    label = 'Extract Materials & Textures',
+  } = {}) {
+    this.label = label;
+    this.modelAssetId = modelAssetId;
+    this.textureAssets = deepClone(textureAssets);
+    this.materialAssets = deepClone(materialAssets);
+    this.materialRecords = deepClone(materialRecords);
+    this.materialSlots = deepClone(materialSlots);
+    this.legacyMaterialSummaries = legacyMaterialSummaries ? deepClone(legacyMaterialSummaries) : null;
+    this._prevModelAsset = null;
+    this._insertedTextureIds = [];
+    this._insertedMaterialAssetIds = [];
+    this._insertedMaterialRecordIds = [];
+  }
+
+  execute(worldState) {
+    const model = worldState.getAsset(this.modelAssetId);
+    if (!model) throw new Error(`Model Asset "${this.modelAssetId}" không tồn tại.`);
+    if (!this._prevModelAsset) {
+      this._prevModelAsset = {
+        materialSlots: model.materialSlots ? deepClone(model.materialSlots) : undefined,
+        materials: model.materials ? deepClone(model.materials) : undefined,
+      };
+    }
+
+    this._insertedTextureIds = [];
+    this._insertedMaterialAssetIds = [];
+    this._insertedMaterialRecordIds = [];
+
+    runWorldTransaction(worldState, () => {
+      for (const texAsset of this.textureAssets) {
+        if (!worldState.hasAsset(texAsset.assetId)) {
+          worldState._insertAsset(texAsset);
+          this._insertedTextureIds.push(texAsset.assetId);
+        }
+      }
+      for (const matRec of this.materialRecords) {
+        if (!worldState.hasMaterial(matRec.materialId)) {
+          worldState._insertMaterial(matRec);
+          this._insertedMaterialRecordIds.push(matRec.materialId);
+        }
+      }
+      for (const matAsset of this.materialAssets) {
+        if (!worldState.hasAsset(matAsset.assetId)) {
+          worldState._insertAsset(matAsset);
+          this._insertedMaterialAssetIds.push(matAsset.assetId);
+        }
+      }
+      worldState._patchAsset(this.modelAssetId, {
+        materialSlots: deepClone(this.materialSlots),
+        ...(this.legacyMaterialSummaries ? { materials: deepClone(this.legacyMaterialSummaries) } : {}),
+      });
+    });
+
+    worldState.emit('assets:changed', {
+      reason: 'extract-glb-materials',
+      assetId: this.modelAssetId,
+    });
+    return worldState.getAsset(this.modelAssetId);
+  }
+
+  undo(worldState) {
+    if (!this._prevModelAsset) return;
+    const patch = {
+      materialSlots: this._prevModelAsset.materialSlots !== undefined
+        ? deepClone(this._prevModelAsset.materialSlots)
+        : undefined,
+      materials: this._prevModelAsset.materials !== undefined
+        ? deepClone(this._prevModelAsset.materials)
+        : [],
+    };
+    runWorldTransaction(worldState, () => {
+      worldState._patchAsset(this.modelAssetId, patch);
+      for (const id of this._insertedMaterialAssetIds) {
+        if (worldState.getAssetUsageCount(id) > 0) {
+          throw new Error(`Không thể Undo tách GLB vì Material "${id}" đang được dùng bởi đối tượng khác.`);
+        }
+        worldState._removeAssetById(id);
+      }
+      for (const id of this._insertedMaterialRecordIds) {
+        if (worldState.getMaterialUsageCount(id) > 0) {
+          throw new Error(`Không thể Undo tách GLB vì Material "${id}" đang được dùng bởi đối tượng khác.`);
+        }
+        worldState._removeMaterialById(id);
+      }
+      for (const id of this._insertedTextureIds) {
+        if (worldState.getAssetUsageCount(id) > 0) {
+          throw new Error(`Không thể Undo tách GLB vì Texture "${id}" đang được dùng bởi đối tượng khác.`);
+        }
+        worldState._removeAssetById(id);
+      }
+    });
+    worldState.emit('assets:changed', {
+      reason: 'undo-extract-glb-materials',
+      assetId: this.modelAssetId,
     });
   }
 }
@@ -1086,6 +1469,83 @@ export class ImportAssetsCommand {
   discardRedo(worldState) {
     const hashes = [...new Set(this.assets.map((asset) => asset.hash).filter(Boolean))];
     if (hashes.length) Promise.all(hashes.filter((hash) => !worldState.getAssets().some((asset) => asset.hash === hash)).map((hash) => deleteContentBlobFromIDB(hash))).catch((error) => console.warn('[ImportAssetsCommand] Could not remove unused blob after discarding redo:', error));
+  }
+}
+
+export class UpdateAssetImportSettingsCommand {
+  constructor({ assetId, settings = {}, usage = undefined } = {}) {
+    this.label = 'Update Texture Settings';
+    this.assetId = assetId;
+    this.settings = deepClone(settings || {});
+    this.usage = usage;
+    this.before = null;
+    this.after = null;
+  }
+
+  execute(worldState) {
+    const cur = worldState.getAsset(this.assetId);
+    if (!cur) throw new Error(`Asset "${this.assetId}" không tồn tại.`);
+    if (cur.type !== 'texture') throw new Error(`Chỉ Asset loại texture mới chỉnh được Texture Import Settings.`);
+    if (!this.before) {
+      this.before = {
+        usage: cur.usage,
+        importSettings: deepClone(cur.importSettings || {}),
+        importMetadata: deepClone(cur.importMetadata || {}),
+      };
+    }
+    const mergedSettings = normalizeTextureSettings({
+      ...(cur.importSettings || {}),
+      ...this.settings,
+      ...(this.usage !== undefined ? { usage: this.usage } : {}),
+    }, cur.usage || 'Auto');
+    const nextUsage = mergedSettings.usage === 'Auto' && cur.usage && cur.usage !== 'Auto'
+      ? cur.usage
+      : mergedSettings.usage;
+    mergedSettings.usage = nextUsage;
+
+    const prevMeta = cur.importMetadata || {};
+    const srcW = prevMeta.sourceWidth || prevMeta.dimensions?.[0] || prevMeta.width || 1;
+    const srcH = prevMeta.sourceHeight || prevMeta.dimensions?.[1] || prevMeta.height || 1;
+    const scale = Math.min(1, mergedSettings.maxSize / Math.max(srcW, srcH));
+    const width = Math.max(1, Math.round(srcW * scale));
+    const height = Math.max(1, Math.round(srcH * scale));
+    const colorSpace = textureColorSpace(nextUsage);
+    const estimatedGpuBytes = estimateTextureGpuBytes({
+      width,
+      height,
+      generateMipmaps: mergedSettings.generateMipmaps,
+    });
+
+    this.after = {
+      usage: nextUsage,
+      importSettings: mergedSettings,
+      importMetadata: {
+        ...deepClone(prevMeta),
+        usage: nextUsage,
+        colorSpace,
+        sourceWidth: srcW,
+        sourceHeight: srcH,
+        width,
+        height,
+        dimensions: [width, height],
+        estimatedGpuBytes,
+      },
+    };
+    worldState._patchAsset(this.assetId, this.after);
+    worldState.emit('assets:changed', {
+      reason: 'update-import-settings',
+      assetIds: [this.assetId],
+    });
+    return worldState.getAsset(this.assetId);
+  }
+
+  undo(worldState) {
+    if (!this.before) return;
+    worldState._patchAsset(this.assetId, this.before);
+    worldState.emit('assets:changed', {
+      reason: 'update-import-settings',
+      assetIds: [this.assetId],
+    });
   }
 }
 
@@ -1597,6 +2057,106 @@ export class ChangeObjectZoneCommand {
     worldState.emit('world:changed', {
       reason: 'undo-change-zone',
       objectIds: this._affected.map((a) => a.objectId),
+    });
+  }
+}
+
+export class ChangeObjectsZoneBatchCommand {
+  constructor({ objectIds, targetZoneId }) {
+    this.label = 'Move Objects to Zone';
+    this.objectIds = Array.isArray(objectIds) ? [...new Set(objectIds)] : [];
+    this.targetZoneId = targetZoneId;
+    this._affected = null;
+    this._detachedRoots = null;
+  }
+
+  execute(worldState) {
+    if (!worldState.hasZone(this.targetZoneId)) {
+      throw new Error(`Zone "${this.targetZoneId}" không tồn tại.`);
+    }
+    if (!this._affected) {
+      const topIds = filterTopSelectedIds(worldState, this.objectIds);
+      const movableRoots = topIds.filter((id) => {
+        const obj = worldState.getObject(id);
+        return obj && obj.zoneId !== this.targetZoneId;
+      });
+      if (movableRoots.length === 0) {
+        this._affected = [];
+        this._detachedRoots = [];
+        return;
+      }
+
+      const affected = [];
+      const seen = new Set();
+      const detachedRoots = [];
+      for (const rootId of movableRoots) {
+        const root = worldState.getObject(rootId);
+        if (!root) continue;
+        if (root.parentId) {
+          const wm = getWorldMatrixForObject(worldState, rootId);
+          detachedRoots.push({
+            objectId: rootId,
+            prevParentId: root.parentId,
+            prevTransform: deepClone(root.transform),
+            nextTransform: decomposeTRS(wm),
+          });
+        }
+        for (const node of [root, ...worldState.getDescendants(rootId)]) {
+          if (seen.has(node.objectId)) continue;
+          seen.add(node.objectId);
+          if (node.locked === true) {
+            throw new Error(`Object "${node.name}" đang bị khóa.`);
+          }
+          affected.push({
+            objectId: node.objectId,
+            prevZoneId: node.zoneId,
+            prevMetadata: isAiObject(node) && !node.metadata.generatedBy.edited ? deepClone(node.metadata || {}) : undefined,
+            nextMetadata: isAiObject(node) && !node.metadata.generatedBy.edited ? markMetadataEdited(node.metadata) : undefined,
+          });
+        }
+      }
+      this._affected = affected;
+      this._detachedRoots = detachedRoots;
+    }
+
+    if (this._affected.length === 0) return;
+    return runWorldTransaction(worldState, () => {
+      for (const det of this._detachedRoots) {
+        worldState._patchObject(det.objectId, {
+          parentId: null,
+          transform: det.nextTransform,
+        });
+      }
+      for (const item of this._affected) {
+        const patch = { zoneId: this.targetZoneId };
+        if (item.nextMetadata) patch.metadata = item.nextMetadata;
+        worldState._patchObject(item.objectId, patch);
+      }
+      worldState.emit('world:changed', {
+        reason: 'change-zone-batch',
+        objectIds: this._affected.map((a) => a.objectId),
+      });
+    });
+  }
+
+  undo(worldState) {
+    if (!this._affected || this._affected.length === 0) return;
+    runWorldTransaction(worldState, () => {
+      for (const item of this._affected) {
+        const patch = { zoneId: item.prevZoneId };
+        if (item.prevMetadata !== undefined) patch.metadata = item.prevMetadata;
+        worldState._patchObject(item.objectId, patch);
+      }
+      for (const det of this._detachedRoots || []) {
+        worldState._patchObject(det.objectId, {
+          parentId: det.prevParentId,
+          transform: det.prevTransform,
+        });
+      }
+      worldState.emit('world:changed', {
+        reason: 'undo-change-zone-batch',
+        objectIds: this._affected.map((a) => a.objectId),
+      });
     });
   }
 }
@@ -2362,13 +2922,40 @@ export class CreateMaterialCommand {
     color = '#ffffff',
     roughness = 0.6,
     metalness = 0.1,
+    opacity = 1.0,
+    alphaMode = 'OPAQUE',
+    alphaCutoff = 0.5,
+    doubleSided = false,
+    emissiveColor = '#000000',
+    emissiveIntensity = 0.0,
+    normalScale = 1.0,
+    aoIntensity = 1.0,
+    uvTile = [1, 1],
+    uvOffset = [0, 0],
+    uvRotation = 0,
+    maps = null,
   } = {}) {
     this.label = 'Create Material';
     this.name = name;
     this.color = color;
     this.roughness = Number(roughness);
     this.metalness = Number(metalness);
+    this.pbrExtras = {
+      opacity: opacity !== undefined ? Number(opacity) : 1.0,
+      alphaMode: ['OPAQUE', 'MASK', 'BLEND'].includes(alphaMode) ? alphaMode : 'OPAQUE',
+      alphaCutoff: alphaCutoff !== undefined ? Number(alphaCutoff) : 0.5,
+      doubleSided: Boolean(doubleSided),
+      emissiveColor: emissiveColor || '#000000',
+      emissiveIntensity: emissiveIntensity !== undefined ? Number(emissiveIntensity) : 0,
+      normalScale: normalScale !== undefined ? Number(normalScale) : 1,
+      aoIntensity: aoIntensity !== undefined ? Number(aoIntensity) : 1,
+      uvTile: Array.isArray(uvTile) && uvTile.length >= 2 ? [Number(uvTile[0]) || 1, Number(uvTile[1]) || 1] : [1, 1],
+      uvOffset: Array.isArray(uvOffset) && uvOffset.length >= 2 ? [Number(uvOffset[0]) || 0, Number(uvOffset[1]) || 0] : [0, 0],
+      uvRotation: Number(uvRotation) || 0,
+      maps: maps && typeof maps === 'object' ? deepClone(maps) : {},
+    };
     this._snapshot = null;
+    this._assetSnapshot = null;
   }
 
   execute(worldState) {
@@ -2378,19 +2965,49 @@ export class CreateMaterialCommand {
     if (!Number.isFinite(this.metalness) || this.metalness < 0 || this.metalness > 1) {
       throw new Error('Metalness phải nằm trong [0, 1].');
     }
+    for (const [slot, ref] of Object.entries(this.pbrExtras.maps || {})) {
+      if (ref?.textureAssetId) {
+        const tex = worldState.getAsset(ref.textureAssetId);
+        if (!tex || tex.type !== 'texture') {
+          throw new Error(`Channel "${slot}" tham chiếu Texture không tồn tại: "${ref.textureAssetId}".`);
+        }
+      }
+    }
     if (!this._snapshot) {
-      this._snapshot = {
-        materialId: worldState.generateMaterialId(),
-        name:
-          typeof this.name === 'string' && this.name.trim()
-            ? this.name.trim()
-            : worldState.generateMaterialName(),
+      const materialId = worldState.generateMaterialId();
+      const assetId = worldState.generateAssetId();
+      const matName =
+        typeof this.name === 'string' && this.name.trim()
+          ? this.name.trim()
+          : worldState.generateMaterialName();
+      const basePbr = {
+        materialId,
+        assetId,
+        name: matName,
         color: this.color || '#ffffff',
         roughness: round4(this.roughness),
         metalness: round4(this.metalness),
+        ...deepClone(this.pbrExtras),
+      };
+      this._snapshot = basePbr;
+      this._assetSnapshot = {
+        assetId,
+        materialId,
+        name: matName,
+        path: `asset://material/${assetId}`,
+        type: 'material',
+        tags: ['material', 'pbr'],
+        size: [1, 1, 1],
+        materialParams: deepClone(basePbr),
       };
     }
-    worldState._insertMaterial(this._snapshot);
+    runWorldTransaction(worldState, () => {
+      worldState._insertMaterial(this._snapshot);
+      if (this._assetSnapshot && !worldState.hasAsset(this._assetSnapshot.assetId)) {
+        worldState._insertAsset(this._assetSnapshot);
+      }
+    });
+    worldState.emit('assets:changed', { reason: 'create-material', assetId: this._assetSnapshot?.assetId });
     worldState.emit('world:changed', {
       reason: 'create-material',
       materialId: this._snapshot.materialId,
@@ -2400,7 +3017,13 @@ export class CreateMaterialCommand {
 
   undo(worldState) {
     if (!this._snapshot) return;
-    worldState._removeMaterialById(this._snapshot.materialId);
+    runWorldTransaction(worldState, () => {
+      worldState._removeMaterialById(this._snapshot.materialId);
+      if (this._assetSnapshot) {
+        worldState._removeAssetById(this._assetSnapshot.assetId);
+      }
+    });
+    worldState.emit('assets:changed', { reason: 'undo-create-material', assetId: this._assetSnapshot?.assetId });
     worldState.emit('world:changed', {
       reason: 'undo-create-material',
       materialId: this._snapshot.materialId,
@@ -2414,11 +3037,14 @@ export class UpdateMaterialCommand {
     this.materialId = materialId;
     this.after = deepClone(patch || {});
     this.before = null;
+    this._linkedAssetId = null;
+    this._beforeAssetParams = null;
   }
 
   execute(worldState) {
     const cur = worldState.getMaterial(this.materialId);
     if (!cur) throw new Error(`Material "${this.materialId}" không tồn tại.`);
+    const resolvedMatId = cur.materialId;
 
     if (this.after.name !== undefined) {
       if (typeof this.after.name !== 'string' || !this.after.name.trim()) {
@@ -2440,29 +3066,78 @@ export class UpdateMaterialCommand {
       }
       this.after.metalness = round4(m);
     }
+    if (this.after.opacity !== undefined) {
+      const o = Number(this.after.opacity);
+      if (!Number.isFinite(o) || o < 0 || o > 1) {
+        throw new Error('Opacity phải nằm trong [0, 1].');
+      }
+      this.after.opacity = round4(o);
+    }
+    if (this.after.maps && typeof this.after.maps === 'object') {
+      for (const [slot, ref] of Object.entries(this.after.maps)) {
+        if (ref?.textureAssetId) {
+          const tex = worldState.getAsset(ref.textureAssetId);
+          if (!tex || tex.type !== 'texture') {
+            throw new Error(`Channel "${slot}" tham chiếu Texture không tồn tại: "${ref.textureAssetId}".`);
+          }
+        }
+      }
+    }
+
+    const linkedAsset = (cur.assetId && worldState.getAsset(cur.assetId))
+      || worldState.getAssets().find((a) => a.type === 'material' && a.materialId === resolvedMatId)
+      || null;
 
     if (!this.before) {
       this.before = {};
-      if (this.after.name !== undefined) this.before.name = cur.name;
-      if (this.after.color !== undefined) this.before.color = cur.color;
-      if (this.after.roughness !== undefined) this.before.roughness = cur.roughness;
-      if (this.after.metalness !== undefined) this.before.metalness = cur.metalness;
+      for (const key of Object.keys(this.after)) {
+        this.before[key] = cur[key] !== undefined ? deepClone(cur[key]) : undefined;
+      }
+      if (linkedAsset) {
+        this._linkedAssetId = linkedAsset.assetId;
+        this._beforeAssetParams = linkedAsset.materialParams ? deepClone(linkedAsset.materialParams) : null;
+      }
     }
 
-    worldState._patchMaterial(this.materialId, this.after);
+    runWorldTransaction(worldState, () => {
+      worldState._patchMaterial(resolvedMatId, this.after);
+      if (this._linkedAssetId) {
+        const updatedMat = worldState.getMaterial(resolvedMatId);
+        worldState._patchAsset(this._linkedAssetId, {
+          name: updatedMat.name,
+          materialParams: updatedMat,
+        });
+      }
+    });
+    if (this._linkedAssetId) {
+      worldState.emit('assets:changed', { reason: 'update-material', assetId: this._linkedAssetId });
+    }
     worldState.emit('world:changed', {
       reason: 'update-material',
-      materialId: this.materialId,
+      materialId: resolvedMatId,
     });
-    return worldState.getMaterial(this.materialId);
+    return worldState.getMaterial(resolvedMatId);
   }
 
   undo(worldState) {
     if (!this.before) return;
-    worldState._patchMaterial(this.materialId, this.before);
+    const resolvedMatId = worldState.getMaterial(this.materialId)?.materialId || this.materialId;
+    runWorldTransaction(worldState, () => {
+      worldState._patchMaterial(resolvedMatId, this.before);
+      if (this._linkedAssetId) {
+        const restoredMat = worldState.getMaterial(resolvedMatId);
+        worldState._patchAsset(this._linkedAssetId, {
+          name: restoredMat?.name,
+          materialParams: this._beforeAssetParams || restoredMat,
+        });
+      }
+    });
+    if (this._linkedAssetId) {
+      worldState.emit('assets:changed', { reason: 'undo-update-material', assetId: this._linkedAssetId });
+    }
     worldState.emit('world:changed', {
       reason: 'undo-update-material',
-      materialId: this.materialId,
+      materialId: resolvedMatId,
     });
   }
 }
@@ -2483,8 +3158,11 @@ export class AssignObjectMaterialCommand {
     if (this.targetIds.length === 0) {
       throw new Error('Không có Object nào để gán Material.');
     }
-    if (this.materialRef !== null && !worldState.hasMaterial(this.materialRef)) {
-      throw new Error(`Material "${this.materialRef}" không tồn tại.`);
+    let resolvedRef = this.materialRef;
+    if (resolvedRef !== null) {
+      const mat = worldState.getMaterial(resolvedRef);
+      if (!mat) throw new Error(`Material "${resolvedRef}" không tồn tại.`);
+      resolvedRef = mat.materialId;
     }
     if (!this._beforeList) {
       this._beforeList = this.targetIds.map((id) => {
@@ -2502,7 +3180,7 @@ export class AssignObjectMaterialCommand {
       });
     }
     for (const item of this._beforeList) {
-      const patch = { materialRef: this.materialRef };
+      const patch = { materialRef: resolvedRef };
       if (item.nextMetadata) patch.metadata = item.nextMetadata;
       worldState._patchObject(item.objectId, patch);
     }
@@ -2526,6 +3204,120 @@ export class AssignObjectMaterialCommand {
   }
 }
 
+export class AssignObjectMaterialSlotsCommand {
+  constructor({ objectId = null, objectIds = null, slotIndex = null, materialId = null, materialSlots = null } = {}) {
+    this.label = 'Assign Material Slot';
+    this.targetIds = Array.isArray(objectIds)
+      ? [...new Set(objectIds)]
+      : objectId
+      ? [objectId]
+      : [];
+    this.slotIndex = slotIndex;
+    this.materialId = materialId ?? null;
+    this.explicitSlots = materialSlots ? deepClone(materialSlots) : null;
+    this._beforeList = null;
+  }
+
+  execute(worldState) {
+    if (this.targetIds.length === 0) throw new Error('Không có Object nào để gán Material Slot.');
+    let resolvedMatId = this.materialId;
+    if (resolvedMatId !== null) {
+      const mat = worldState.getMaterial(resolvedMatId);
+      if (!mat) throw new Error(`Material "${resolvedMatId}" không tồn tại.`);
+      resolvedMatId = mat.materialId;
+    }
+    if (!this._beforeList) {
+      this._beforeList = this.targetIds.map((id) => {
+        const obj = worldState.getObject(id);
+        if (!obj) throw new Error(`Object "${id}" không tồn tại.`);
+        return {
+          objectId: id,
+          prevSlots: obj.materialSlots ? deepClone(obj.materialSlots) : null,
+        };
+      });
+    }
+    runWorldTransaction(worldState, () => {
+      for (const item of this._beforeList) {
+        let nextSlots;
+        if (this.explicitSlots !== null) {
+          nextSlots = this.explicitSlots;
+        } else {
+          nextSlots = deepClone(item.prevSlots || {});
+          const key = String(this.slotIndex);
+          if (resolvedMatId === null) delete nextSlots[key];
+          else nextSlots[key] = resolvedMatId;
+        }
+        worldState._patchObject(item.objectId, { materialSlots: nextSlots });
+      }
+    });
+    worldState.emit('world:changed', { reason: 'assign-material-slots', objectIds: this.targetIds });
+  }
+
+  undo(worldState) {
+    if (!this._beforeList) return;
+    runWorldTransaction(worldState, () => {
+      for (const item of this._beforeList) {
+        worldState._patchObject(item.objectId, { materialSlots: item.prevSlots });
+      }
+    });
+    worldState.emit('world:changed', { reason: 'undo-assign-material-slots', objectIds: this._beforeList.map((i) => i.objectId) });
+  }
+}
+
+export class UpdateAssetMaterialSlotsCommand {
+  constructor({ assetId, slotIndex = null, materialId = null, materialSlots = null } = {}) {
+    this.label = 'Update Asset Material Slots';
+    this.assetId = assetId;
+    this.slotIndex = slotIndex;
+    this.materialId = materialId ?? null;
+    this.explicitSlots = materialSlots ? deepClone(materialSlots) : null;
+    this._prevSlots = null;
+  }
+
+  execute(worldState) {
+    const asset = worldState.getAsset(this.assetId);
+    if (!asset) throw new Error(`Asset "${this.assetId}" không tồn tại.`);
+    let resolvedMat = null;
+    if (this.materialId !== null) {
+      resolvedMat = worldState.getMaterial(this.materialId);
+      if (!resolvedMat) throw new Error(`Material "${this.materialId}" không tồn tại.`);
+    }
+    if (this._prevSlots === null) {
+      this._prevSlots = Array.isArray(asset.materialSlots) ? deepClone(asset.materialSlots) : [];
+    }
+    let nextSlots;
+    if (this.explicitSlots !== null) {
+      nextSlots = deepClone(this.explicitSlots);
+    } else {
+      nextSlots = deepClone(this._prevSlots);
+      let slot = nextSlots.find((s) => Number(s.slotIndex) === Number(this.slotIndex));
+      if (!slot) {
+        slot = { slotIndex: Number(this.slotIndex) || 0, name: `Slot_${this.slotIndex}` };
+        nextSlots.push(slot);
+        nextSlots.sort((a, b) => a.slotIndex - b.slotIndex);
+      }
+      if (resolvedMat) {
+        slot.materialId = resolvedMat.materialId;
+        slot.materialAssetId = resolvedMat.assetId || resolvedMat.materialId;
+      } else {
+        delete slot.materialId;
+        delete slot.materialAssetId;
+      }
+    }
+    worldState._patchAsset(this.assetId, { materialSlots: nextSlots });
+    worldState.emit('assets:changed', { reason: 'update-asset-material-slots', assetId: this.assetId });
+    worldState.emit('world:changed', { reason: 'update-asset-material-slots', assetId: this.assetId });
+    return worldState.getAsset(this.assetId);
+  }
+
+  undo(worldState) {
+    if (this._prevSlots === null) return;
+    worldState._patchAsset(this.assetId, { materialSlots: deepClone(this._prevSlots) });
+    worldState.emit('assets:changed', { reason: 'undo-update-asset-material-slots', assetId: this.assetId });
+    worldState.emit('world:changed', { reason: 'undo-update-asset-material-slots', assetId: this.assetId });
+  }
+}
+
 export class DeleteMaterialCommand {
   constructor({
     materialId,
@@ -2537,46 +3329,115 @@ export class DeleteMaterialCommand {
     this.mode = mode;
     this.replacementMaterialId = replacementMaterialId ?? null;
     this._snapshot = null;
+    this._linkedAssetSnapshot = null;
     this._affected = null;
+    this._affectedAssets = null;
+    this._affectedTerrains = null;
+    this._affectedTileSets = null;
   }
 
   execute(worldState) {
     const mat = worldState.getMaterial(this.materialId);
     if (!mat) throw new Error(`Material "${this.materialId}" không tồn tại.`);
+    const resolvedMatId = mat.materialId;
+    const idSet = new Set([this.materialId, resolvedMatId, mat.assetId].filter(Boolean));
 
-    const users = worldState.getObjectsByMaterial(this.materialId);
-    if (users.length > 0 && this.mode === 'block') {
+    const totalUsage = worldState.getMaterialUsageCount(resolvedMatId);
+    if (totalUsage > 0 && this.mode === 'block') {
       throw new Error(
-        `Material "${mat.name}" đang được ${users.length} Object sử dụng. Hãy chọn Replace hoặc Cancel.`
+        `Material "${mat.name}" đang được dùng bởi ${totalUsage} tham chiếu. Hãy chọn Replace hoặc Cancel.`
       );
     }
+    let resolvedReplacement = null;
     if (this.replacementMaterialId !== null) {
-      if (this.replacementMaterialId === this.materialId) {
-        throw new Error('Material thay thế phải khác Material bị xóa.');
-      }
-      if (!worldState.hasMaterial(this.replacementMaterialId)) {
+      const repMat = worldState.getMaterial(this.replacementMaterialId);
+      if (!repMat) {
         throw new Error(`Material thay thế "${this.replacementMaterialId}" không tồn tại.`);
       }
+      if (idSet.has(repMat.materialId)) {
+        throw new Error('Material thay thế phải khác Material bị xóa.');
+      }
+      resolvedReplacement = repMat.materialId;
     }
 
     if (!this._snapshot) {
       this._snapshot = mat;
-      this._affected = users.map((u) => ({
+      const linkedAsset = (mat.assetId && worldState.getAsset(mat.assetId))
+        || worldState.getAssets().find((a) => a.type === 'material' && a.materialId === resolvedMatId)
+        || null;
+      this._linkedAssetSnapshot = linkedAsset ? deepClone(linkedAsset) : null;
+
+      this._affected = worldState.getObjectsByMaterial(resolvedMatId).map((u) => ({
         objectId: u.objectId,
-        prevMaterialRef: u.materialRef,
+        prevMaterialRef: u.materialRef ?? null,
+        prevMaterialSlots: u.materialSlots ? deepClone(u.materialSlots) : undefined,
+        prevGenParams: u.generator?.params ? deepClone(u.generator.params) : undefined,
       }));
+      this._affectedAssets = worldState.getAssets()
+        .filter((a) => Array.isArray(a.materialSlots) && a.materialSlots.some((s) => idSet.has(s?.materialId) || idSet.has(s?.materialAssetId)))
+        .map((a) => ({ assetId: a.assetId, prevSlots: deepClone(a.materialSlots) }));
+      this._affectedTerrains = (worldState._terrains || [])
+        .filter((tr) => Array.isArray(tr.layers) && tr.layers.some((l) => idSet.has(l?.materialId)))
+        .map((tr) => ({ terrainId: tr.terrainId, prevLayers: deepClone(tr.layers) }));
+      this._affectedTileSets = (worldState._terrainTileSets || [])
+        .filter((ts) => Array.isArray(ts.layers) && ts.layers.some((l) => idSet.has(l?.materialId)))
+        .map((ts) => ({ terrainSetId: ts.terrainSetId, prevLayers: deepClone(ts.layers) }));
     }
 
     return runWorldTransaction(worldState, () => {
       for (const rel of this._affected) {
-        worldState._patchObject(rel.objectId, {
-          materialRef: this.replacementMaterialId,
-        });
+        const patch = {};
+        if (idSet.has(rel.prevMaterialRef)) patch.materialRef = resolvedReplacement;
+        if (rel.prevMaterialSlots) {
+          const nextSlots = {};
+          for (const [k, v] of Object.entries(rel.prevMaterialSlots)) {
+            if (idSet.has(v)) {
+              if (resolvedReplacement) nextSlots[k] = resolvedReplacement;
+            } else {
+              nextSlots[k] = v;
+            }
+          }
+          patch.materialSlots = nextSlots;
+        }
+        if (rel.prevGenParams && idSet.has(rel.prevGenParams.materialId)) {
+          patch.generator = {
+            ...worldState.getObject(rel.objectId).generator,
+            params: { ...rel.prevGenParams, materialId: resolvedReplacement },
+          };
+        }
+        if (Object.keys(patch).length > 0) worldState._patchObject(rel.objectId, patch);
       }
-      worldState._removeMaterialById(this.materialId);
+      for (const aRef of this._affectedAssets || []) {
+        const nextSlots = aRef.prevSlots.map((slot) => {
+          if (!idSet.has(slot.materialId) && !idSet.has(slot.materialAssetId)) return slot;
+          if (resolvedReplacement) {
+            const repAsset = worldState.getMaterial(resolvedReplacement);
+            return { ...slot, materialId: resolvedReplacement, materialAssetId: repAsset?.assetId || resolvedReplacement };
+          }
+          const copy = { ...slot };
+          delete copy.materialId;
+          delete copy.materialAssetId;
+          return copy;
+        });
+        worldState._patchAsset(aRef.assetId, { materialSlots: nextSlots });
+      }
+      for (const trRef of this._affectedTerrains || []) {
+        const nextLayers = trRef.prevLayers.map((l) => (idSet.has(l?.materialId) ? { ...l, materialId: resolvedReplacement } : l));
+        worldState._patchTerrain(trRef.terrainId, { layers: nextLayers });
+      }
+      for (const tsRef of this._affectedTileSets || []) {
+        const nextLayers = tsRef.prevLayers.map((l) => (idSet.has(l?.materialId) ? { ...l, materialId: resolvedReplacement } : l));
+        worldState._patchTerrainTileSet?.(tsRef.terrainSetId, { layers: nextLayers });
+      }
+
+      worldState._removeMaterialById(resolvedMatId);
+      if (this._linkedAssetSnapshot) {
+        worldState._removeAssetById(this._linkedAssetSnapshot.assetId);
+      }
+      worldState.emit('assets:changed', { reason: 'delete-material', assetId: this._linkedAssetSnapshot?.assetId });
       worldState.emit('world:changed', {
         reason: 'delete-material',
-        materialId: this.materialId,
+        materialId: resolvedMatId,
         objectIds: this._affected.map((a) => a.objectId),
       });
     });
@@ -2584,14 +3445,169 @@ export class DeleteMaterialCommand {
 
   undo(worldState) {
     if (!this._snapshot) return;
-    worldState._insertMaterial(this._snapshot);
-    for (const rel of this._affected || []) {
-      worldState._patchObject(rel.objectId, { materialRef: rel.prevMaterialRef });
-    }
+    runWorldTransaction(worldState, () => {
+      worldState._insertMaterial(this._snapshot);
+      if (this._linkedAssetSnapshot && !worldState.hasAsset(this._linkedAssetSnapshot.assetId)) {
+        worldState._insertAsset(this._linkedAssetSnapshot);
+      }
+      for (const rel of this._affected || []) {
+        const patch = { materialRef: rel.prevMaterialRef };
+        if (rel.prevMaterialSlots !== undefined) patch.materialSlots = rel.prevMaterialSlots;
+        if (rel.prevGenParams !== undefined) {
+          patch.generator = {
+            ...worldState.getObject(rel.objectId).generator,
+            params: deepClone(rel.prevGenParams),
+          };
+        }
+        worldState._patchObject(rel.objectId, patch);
+      }
+      for (const aRef of this._affectedAssets || []) {
+        worldState._patchAsset(aRef.assetId, { materialSlots: deepClone(aRef.prevSlots) });
+      }
+      for (const trRef of this._affectedTerrains || []) {
+        worldState._patchTerrain(trRef.terrainId, { layers: deepClone(trRef.prevLayers) });
+      }
+      for (const tsRef of this._affectedTileSets || []) {
+        worldState._patchTerrainTileSet?.(tsRef.terrainSetId, { layers: deepClone(tsRef.prevLayers) });
+      }
+    });
+    worldState.emit('assets:changed', { reason: 'undo-delete-material', assetId: this._linkedAssetSnapshot?.assetId });
     worldState.emit('world:changed', {
       reason: 'undo-delete-material',
-      materialId: this.materialId,
+      materialId: this._snapshot.materialId,
       objectIds: (this._affected || []).map((a) => a.objectId),
+    });
+  }
+}
+
+function inferMaterialSlotFromTexture(texAsset) {
+  const usage = String(texAsset?.usage || '').toLowerCase();
+  if (usage.includes('normal')) return 'normal';
+  if (usage.includes('rough')) return 'roughness';
+  if (usage.includes('metal')) return 'metalness';
+  if (usage === 'ao') return 'ao';
+  if (usage.includes('emissive')) return 'emissive';
+  if (usage.includes('opacity') || usage.includes('alpha')) return 'opacity';
+  const name = String(texAsset?.name || '').toLowerCase();
+  if (/(_nrm|_norm|normal)/.test(name)) return 'normal';
+  if (/(_rough|roughness)/.test(name)) return 'roughness';
+  if (/(_metal|metallic|metalness)/.test(name)) return 'metalness';
+  if (/(_ao|_occ|ambientocclusion)/.test(name)) return 'ao';
+  if (/(_emissive|_emit)/.test(name)) return 'emissive';
+  if (/(_opacity|_alpha|mask)/.test(name)) return 'opacity';
+  return 'albedo';
+}
+
+export class CreateMaterialFromTextureCommand {
+  constructor({
+    textureAssetId,
+    channel = null,
+    name = null,
+    groundObjectId = null,
+    targetObjectIds = null,
+    roughness = 0.85,
+    metalness = 0.02,
+  } = {}) {
+    this.label = 'Create Material from Texture';
+    this.textureAssetId = textureAssetId;
+    this.channel = channel || null;
+    this.name = name;
+    this.groundObjectId = groundObjectId || null;
+    this.targetObjectIds = Array.isArray(targetObjectIds) ? [...new Set(targetObjectIds)] : [];
+    this.roughness = Number(roughness);
+    this.metalness = Number(metalness);
+    this._createCmd = null;
+    this._prevGroundParams = null;
+    this._prevObjectRefs = null;
+  }
+
+  execute(worldState) {
+    const tex = worldState.getAsset(this.textureAssetId);
+    if (!tex || tex.type !== 'texture') {
+      throw new Error(`Texture "${this.textureAssetId}" không tồn tại.`);
+    }
+    const slot = this.channel || inferMaterialSlotFromTexture(tex);
+    if (!this._createCmd) {
+      const matName = (typeof this.name === 'string' && this.name.trim())
+        ? this.name.trim()
+        : `${tex.name}_Mat`;
+      this._createCmd = new CreateMaterialCommand({
+        name: matName,
+        color: '#ffffff',
+        roughness: Number.isFinite(this.roughness) ? this.roughness : 0.85,
+        metalness: Number.isFinite(this.metalness) ? this.metalness : 0.02,
+        maps: { [slot]: { textureAssetId: tex.assetId, texCoord: 0 } },
+      });
+    }
+    if (this.groundObjectId && this._prevGroundParams === null) {
+      const groundObj = worldState.getObject(this.groundObjectId);
+      if (!groundObj || groundObj.type !== 'ground') {
+        throw new Error(`Ground "${this.groundObjectId}" không tồn tại.`);
+      }
+      this._prevGroundParams = deepClone(groundObj.generator?.params || {});
+    }
+    if (this.targetObjectIds.length > 0 && this._prevObjectRefs === null) {
+      this._prevObjectRefs = this.targetObjectIds.map((id) => {
+        const o = worldState.getObject(id);
+        if (!o) throw new Error(`Object "${id}" không tồn tại.`);
+        return { objectId: id, prevRef: o.materialRef ?? null };
+      });
+    }
+
+    let createdMat = null;
+    runWorldTransaction(worldState, () => {
+      createdMat = this._createCmd.execute(worldState);
+      if (this.groundObjectId) {
+        const groundObj = worldState.getObject(this.groundObjectId);
+        worldState._patchObject(this.groundObjectId, {
+          generator: {
+            ...groundObj.generator,
+            params: {
+              ...deepClone(this._prevGroundParams || {}),
+              materialId: createdMat.materialId,
+            },
+          },
+        });
+      }
+      for (const rel of this._prevObjectRefs || []) {
+        worldState._patchObject(rel.objectId, { materialRef: createdMat.materialId });
+      }
+    });
+
+    worldState.emit('assets:changed', { reason: 'create-material-from-texture', assetId: createdMat?.assetId });
+    worldState.emit('world:changed', {
+      reason: 'create-material-from-texture',
+      materialId: createdMat?.materialId,
+      objectIds: [this.groundObjectId, ...this.targetObjectIds].filter(Boolean),
+    });
+    return createdMat;
+  }
+
+  undo(worldState) {
+    if (!this._createCmd) return;
+    runWorldTransaction(worldState, () => {
+      if (this.groundObjectId && this._prevGroundParams !== null) {
+        const groundObj = worldState.getObject(this.groundObjectId);
+        if (groundObj?.generator) {
+          worldState._patchObject(this.groundObjectId, {
+            generator: {
+              ...groundObj.generator,
+              params: deepClone(this._prevGroundParams),
+            },
+          });
+        }
+      }
+      for (const rel of this._prevObjectRefs || []) {
+        if (worldState.hasObject(rel.objectId)) {
+          worldState._patchObject(rel.objectId, { materialRef: rel.prevRef });
+        }
+      }
+      this._createCmd.undo(worldState);
+    });
+    worldState.emit('assets:changed', { reason: 'undo-create-material-from-texture' });
+    worldState.emit('world:changed', {
+      reason: 'undo-create-material-from-texture',
+      objectIds: [this.groundObjectId, ...this.targetObjectIds].filter(Boolean),
     });
   }
 }
@@ -3761,6 +4777,79 @@ export class TerrainBrushCommand {
   }
 }
 
+export class UpdateTerrainLayersCommand {
+  constructor({ terrainId = null, terrainSetId = null, layers = [] } = {}) {
+    this.label = 'Update Terrain Layers';
+    this.terrainId = terrainId || null;
+    this.terrainSetId = terrainSetId || null;
+    this.rawLayers = Array.isArray(layers) ? deepClone(layers) : [];
+    this._prevLayers = null;
+    this._nextLayers = null;
+  }
+
+  execute(worldState) {
+    if (this.rawLayers.length > MAX_TERRAIN_BLEND_LAYERS) {
+      throw new Error(`Terrain vượt quá tối đa ${MAX_TERRAIN_BLEND_LAYERS} layer blend.`);
+    }
+    const isTileSet = Boolean(this.terrainSetId);
+    const target = isTileSet
+      ? worldState.getTerrainTileSet(this.terrainSetId)
+      : worldState.getTerrain(this.terrainId);
+    if (!target) {
+      throw new Error(
+        isTileSet
+          ? `Terrain Tile Set "${this.terrainSetId}" không tồn tại.`
+          : `Terrain "${this.terrainId}" không tồn tại.`
+      );
+    }
+
+    if (this._prevLayers === null) {
+      this._prevLayers = deepClone(Array.isArray(target.layers) ? target.layers : []);
+    }
+
+    const normalized = normalizeTerrainBlendLayers(this.rawLayers);
+    for (const layer of normalized) {
+      if (!layer.materialId) continue;
+      const mat = worldState.getMaterial(layer.materialId);
+      const matAsset = worldState.getAsset(layer.materialId);
+      if (!mat && !(matAsset && matAsset.type === 'material')) {
+        throw new Error(`Terrain layer "${layer.name}" tham chiếu Material không tồn tại: "${layer.materialId}".`);
+      }
+    }
+    this._nextLayers = normalized;
+
+    runWorldTransaction(worldState, () => {
+      if (isTileSet) {
+        worldState._patchTerrainTileSet(this.terrainSetId, { layers: deepClone(this._nextLayers) });
+      } else {
+        worldState._patchTerrain(this.terrainId, { layers: deepClone(this._nextLayers) });
+      }
+      worldState.emit('world:changed', {
+        reason: 'terrain-layers',
+        terrainId: this.terrainId,
+        terrainSetId: this.terrainSetId,
+      });
+    });
+    return deepClone(this._nextLayers);
+  }
+
+  undo(worldState) {
+    if (this._prevLayers === null) return;
+    runWorldTransaction(worldState, () => {
+      if (this.terrainSetId) {
+        worldState._patchTerrainTileSet(this.terrainSetId, { layers: deepClone(this._prevLayers) });
+      } else if (this.terrainId) {
+        worldState._patchTerrain(this.terrainId, { layers: deepClone(this._prevLayers) });
+      }
+      worldState.emit('world:changed', {
+        reason: 'undo-terrain-layers',
+        terrainId: this.terrainId,
+        terrainSetId: this.terrainSetId,
+      });
+    });
+  }
+}
+
 export class CreateTerrainTileSetCommand {
   constructor(options = {}) {
     this.label = 'Create World Terrain Tiles';
@@ -4307,11 +5396,17 @@ export class ApplyBuildPlanCommand {
         worldState.setActiveZoneId(zoneId);
         resolvedZoneId = zoneId;
         createdZoneId = zoneId;
-      } else if (this.mode === 'add_to_zone' || this.mode === 'replace_zone') {
+      } else if (
+        this.mode === 'whole_zone' ||
+        this.mode === 'add_to_zone' ||
+        this.mode === 'replace_zone' ||
+        this.mode === 'selection_bounds' ||
+        this.mode === 'around_camera'
+      ) {
         if (!worldState.hasZone(resolvedZoneId)) {
           throw new Error(`Zone đích "${resolvedZoneId}" không tồn tại.`);
         }
-        if (this.mode === 'replace_zone') {
+        if (this.mode === 'replace_zone' || this.mode === 'whole_zone') {
           const targets = collectZoneReplaceTargets(worldState, resolvedZoneId, {
             includeEdited: this.replaceEdited,
           });
@@ -4679,6 +5774,44 @@ export class ApplyBuildPlanCommand {
         }
       }
 
+      const appliedExtent = this.expandedPlan.generatedExtent
+        ? deepClone(this.expandedPlan.generatedExtent)
+        : null;
+      if (resolvedZoneId && !isAreaMode && worldState.hasZone(resolvedZoneId) && appliedExtent) {
+        const curZone = worldState.getZone(resolvedZoneId);
+        const curMeta = deepClone(curZone?.metadata || {});
+        const prevExtent = curMeta.generatedExtent;
+        const mergeExtent = (a, b) =>
+          a && b && Array.isArray(a.min) && Array.isArray(a.max)
+            ? {
+                min: [
+                  Math.min(a.min[0], b.min[0]),
+                  Math.min(a.min[1], b.min[1]),
+                  Math.min(a.min[2], b.min[2]),
+                ],
+                max: [
+                  Math.max(a.max[0], b.max[0]),
+                  Math.max(a.max[1], b.max[1]),
+                  Math.max(a.max[2], b.max[2]),
+                ],
+              }
+            : deepClone(b);
+        const nextExtent =
+          this.mode === 'whole_zone' || this.mode === 'replace_zone' || this.mode === 'new_zone'
+            ? appliedExtent
+            : mergeExtent(prevExtent, appliedExtent);
+        worldState._patchZone(resolvedZoneId, {
+          metadata: {
+            ...curMeta,
+            ...deepClone(provenanceMeta),
+            generatedExtent: nextExtent,
+            zoneBoundsAtGenerate: deepClone(curZone?.bounds || this.expandedPlan.zoneBoundsAtGenerate || this.expandedPlan.target?.bounds || null),
+            lastGeneratedPlanId: planId,
+            expansionPromptDismissedBounds: null,
+          },
+        });
+      }
+
       worldState._appendPromptHistory({
         promptId,
         planId,
@@ -4687,6 +5820,8 @@ export class ApplyBuildPlanCommand {
         seed,
         mode: this.mode,
         zoneId: resolvedZoneId,
+        generatedExtent: appliedExtent,
+        zoneBoundsAtGenerate: deepClone(this.expandedPlan.zoneBoundsAtGenerate || this.expandedPlan.target?.bounds || null),
         createdObjectIds,
         createdInstanceGroupIds,
         createdInstanceCount,
@@ -4709,6 +5844,7 @@ export class ApplyBuildPlanCommand {
         seed,
         zoneId: resolvedZoneId,
         createdZoneId,
+        generatedExtent: appliedExtent,
         createdObjectIds,
         createdInstanceGroupIds,
         createdInstanceCount,
@@ -4740,6 +5876,446 @@ export class ApplyBuildPlanCommand {
       activeZoneId: this._beforeActiveZoneId,
       selection: this._beforeSelection || [],
       reason: 'undo-apply-build-plan',
+    });
+  }
+}
+
+export class ApplyZoneTileFillCommand {
+  constructor({
+    expandedTiles = [],
+    prompt = '',
+    mode = 'whole_zone',
+    targetZoneId = null,
+    seed = 12345,
+    replaceEdited = false,
+    preserveEdited = false,
+    replaceExisting = true,
+  } = {}) {
+    this.label = 'Fill Zone (Tiled)';
+    this.expandedTiles = Array.isArray(expandedTiles) ? expandedTiles : [];
+    this.prompt = String(prompt || '').trim();
+    this.mode = mode || 'whole_zone';
+    this.targetZoneId = targetZoneId;
+    this.seed = Number(seed) || 12345;
+    this.replaceEdited = Boolean(replaceEdited);
+    this.preserveEdited = Boolean(preserveEdited);
+    this.replaceExisting = Boolean(replaceExisting);
+
+    this._beforeWorld = null;
+    this._beforeActiveZoneId = null;
+    this._beforeSelection = null;
+    this._afterWorld = null;
+    this._afterActiveZoneId = null;
+    this._resultSummary = null;
+
+    this._planId = null;
+    this._promptId = null;
+    this._started = false;
+    this._finalized = false;
+    this._committedTiles = 0;
+    this._createdObjectIds = [];
+    this._createdProceduralIds = [];
+    this._createdLightIds = [];
+    this._createdSpawnIds = [];
+    this._createdTriggerIds = [];
+    this._createdMaterialIds = [];
+    this._createdInstanceGroupIds = [];
+    this._createdInstanceCount = 0;
+    this._environmentApplied = false;
+    this._mergedExtent = null;
+  }
+
+  _mergeExtent(a, b) {
+    if (!a || !Array.isArray(a.min) || !Array.isArray(a.max)) return b ? deepClone(b) : null;
+    if (!b || !Array.isArray(b.min) || !Array.isArray(b.max)) return deepClone(a);
+    return {
+      min: [
+        Math.min(a.min[0], b.min[0]),
+        Math.min(a.min[1], b.min[1]),
+        Math.min(a.min[2], b.min[2]),
+      ],
+      max: [
+        Math.max(a.max[0], b.max[0]),
+        Math.max(a.max[1], b.max[1]),
+        Math.max(a.max[2], b.max[2]),
+      ],
+    };
+  }
+
+  begin(worldState) {
+    if (this._started) return;
+    const zoneId = this.targetZoneId || worldState.getActiveZoneId();
+    if (!worldState.hasZone(zoneId)) {
+      throw new Error(`Zone đích "${zoneId}" không tồn tại.`);
+    }
+    this.targetZoneId = zoneId;
+    this._beforeWorld = worldState.serializeWorld();
+    this._beforeActiveZoneId = worldState.getActiveZoneId();
+    this._beforeSelection = worldState.getSelection();
+    this._planId = worldState.generatePlanId();
+    this._promptId = worldState.generatePromptId();
+    this._started = true;
+
+    if (this.replaceExisting) {
+      const targets = collectZoneReplaceTargets(worldState, zoneId, {
+        includeEdited: this.replaceEdited,
+      });
+      if (targets.editedCount > 0 && !this.replaceEdited && !this.preserveEdited) {
+        throw new Error(
+          `Zone đang có ${targets.editedCount} AI Object đã chỉnh tay. Hãy xác nhận ghi đè để tiếp tục.`
+        );
+      }
+      if (
+        targets.removableObjectIds.length > 0 ||
+        targets.removableLightIds.length > 0 ||
+        targets.removableSpawnIds.length > 0 ||
+        targets.removableTriggerIds.length > 0
+      ) {
+        runWorldTransaction(worldState, () => {
+          if (targets.removableObjectIds.length > 0) {
+            worldState._removeObjectsByIds(new Set(targets.removableObjectIds));
+          }
+          for (const lid of targets.removableLightIds) worldState._removeLightById(lid);
+          for (const sid of targets.removableSpawnIds) worldState._removeSpawnPointById(sid);
+          for (const tid of targets.removableTriggerIds) worldState._removeTriggerById(tid);
+        });
+      }
+    }
+  }
+
+  commitTile(worldState, expandedPlan) {
+    if (!this._started) this.begin(worldState);
+    if (!expandedPlan || !expandedPlan.ok) return null;
+
+    const resolvedZoneId = this.targetZoneId;
+    const planId = this._planId;
+    const promptId = this._promptId;
+    const seed = Number(expandedPlan.seed) || this.seed;
+    const provenanceMeta = {
+      generatedBy: buildGeneratedByMeta({ planId, promptId, seed, edited: false }),
+    };
+
+    const tileCreatedObjectIds = [];
+    const tileObjRoleById = new Map();
+    const foliageInstances = [];
+
+    runWorldTransaction(worldState, () => {
+      if (expandedPlan.environment && !this._environmentApplied) {
+        worldState._setEnvironment({
+          ...deepClone(expandedPlan.environment),
+          metadata: deepClone(provenanceMeta),
+        });
+        this._environmentApplied = true;
+      }
+
+      for (const proc of expandedPlan.proceduralObjects || []) {
+        const objectId = worldState.generateObjectId();
+        const pos = Array.isArray(proc.position) ? proc.position : [0, 0, 0];
+        const rot = Array.isArray(proc.rotation) ? proc.rotation : [0, 0, 0];
+        const scale = Array.isArray(proc.scale) ? proc.scale : [1, 1, 1];
+        const col =
+          proc.type === 'primitive'
+            ? createDefaultCollision(
+                computeCollisionBoxSize(proc.generator?.params?.size || [1, 1, 1], rot, scale)
+              )
+            : { type: 'none', size: [0, 0, 0] };
+        worldState._insertObject({
+          objectId,
+          type: proc.type,
+          name: proc.name || worldState.generateObjectName(),
+          assetId: null,
+          zoneId: resolvedZoneId,
+          parentId: null,
+          materialRef: null,
+          prefabRef: null,
+          collision: col,
+          transform: { position: [...pos], rotation: [...rot], scale: [...scale] },
+          visible: true,
+          generator: deepClone(proc.generator),
+          ...(Array.isArray(proc.edits) && proc.edits.length > 0 ? { edits: deepClone(proc.edits) } : {}),
+          metadata: {
+            ...deepClone(provenanceMeta),
+            ...(proc.snapped ? { snapped: true } : {}),
+          },
+        });
+        tileCreatedObjectIds.push(objectId);
+        this._createdObjectIds.push(objectId);
+        this._createdProceduralIds.push(objectId);
+      }
+
+      const tempIdMap = new Map();
+      for (const item of expandedPlan.objects || []) {
+        if (worldState.isOpenWorld && item.foliageCandidate && !item.parentTempId) {
+          const position = [...item.position];
+          const cellKey = getCellKey(position[0], position[2], worldState.getCellSize());
+          foliageInstances.push({
+            assetId: item.assetId,
+            layerId: worldState.getActiveLayerId(),
+            position,
+            rotationY: (Number(item.rotation?.[1]) || 0) * (Math.PI / 180),
+            scale: Array.isArray(item.scale) ? [...item.scale] : [1, 1, 1],
+            cellKey,
+            source: 'ai',
+            generatedBy: {
+              ...buildGeneratedByMeta({ planId, promptId, seed, edited: false }),
+              source: 'ai',
+              cellKey,
+            },
+          });
+          continue;
+        }
+        const isContainer = item.type === 'building' || item.type === 'group';
+        if (!isContainer && !worldState.hasAsset(item.assetId)) {
+          continue;
+        }
+        const objectId = worldState.generateObjectId();
+        if (item.tempId) tempIdMap.set(item.tempId, objectId);
+        const parentId = item.parentTempId ? tempIdMap.get(item.parentTempId) || null : null;
+        const pos = parentId && Array.isArray(item.localPosition) ? item.localPosition : item.position;
+        const rot = parentId && Array.isArray(item.localRotation) ? item.localRotation : item.rotation;
+        const scale = Array.isArray(item.scale) ? item.scale : [1, 1, 1];
+        if (isContainer) {
+          worldState._insertObject({
+            objectId,
+            type: item.type,
+            name: item.name || (item.type === 'building' ? worldState.generateBuildingName() : worldState.generateGroupName()),
+            assetId: null,
+            zoneId: resolvedZoneId,
+            parentId,
+            materialRef: null,
+            prefabRef: null,
+            collision: null,
+            transform: { position: [...pos], rotation: [...rot], scale: [...scale] },
+            visible: true,
+            metadata: {
+              ...deepClone(provenanceMeta),
+              ...(item.snapped ? { snapped: true } : {}),
+            },
+          });
+        } else {
+          const asset = worldState.getAsset(item.assetId);
+          const baseSize = item.assetSize || asset?.size || [1, 1, 1];
+          worldState._insertObject({
+            objectId,
+            type: 'object',
+            name: item.name || worldState.generateObjectName(),
+            assetId: item.assetId,
+            zoneId: resolvedZoneId,
+            parentId,
+            materialRef: null,
+            prefabRef: null,
+            collision: createDefaultCollision(computeCollisionBoxSize(baseSize, rot, scale)),
+            transform: { position: [...pos], rotation: [...rot], scale: [...scale] },
+            visible: true,
+            metadata: {
+              ...deepClone(provenanceMeta),
+              ...(item.snapped ? { snapped: true } : {}),
+            },
+          });
+          tileObjRoleById.set(objectId, item.role || asset?.role || null);
+        }
+        tileCreatedObjectIds.push(objectId);
+        this._createdObjectIds.push(objectId);
+      }
+
+      if (foliageInstances.length > 0) {
+        const res = new AddFoliageInstancesCommand({
+          instances: foliageInstances,
+          source: 'ai',
+          label: 'AI Tile Foliage',
+        }).execute(worldState);
+        this._createdInstanceCount += res.instanceCount;
+        this._createdInstanceGroupIds.push(...res.groupIds);
+      }
+
+      for (const l of expandedPlan.lights || []) {
+        const lightId = worldState.generateLightId();
+        worldState._insertLight({
+          lightId,
+          name: l.name || worldState.generateLightName(),
+          kind: l.kind || 'directional',
+          zoneId: resolvedZoneId,
+          color: l.color || '#fff4d6',
+          intensity: Number.isFinite(l.intensity) ? l.intensity : 1,
+          position: [...(l.position || [10, 18, 12])],
+          rotation: [...(l.rotation || [-45, 30, 0])],
+          visible: true,
+          metadata: deepClone(provenanceMeta),
+        });
+        this._createdLightIds.push(lightId);
+      }
+
+      for (const sp of expandedPlan.spawnPoints || []) {
+        const spawnId = worldState.generateSpawnId();
+        worldState._insertSpawnPoint({
+          spawnId,
+          name: sp.name || worldState.generateSpawnName(),
+          zoneId: resolvedZoneId,
+          position: [...(sp.position || [0, 0, 0])],
+          rotation: [...(sp.rotation || [0, 0, 0])],
+          tag: sp.tag || 'player',
+          metadata: deepClone(provenanceMeta),
+        });
+        this._createdSpawnIds.push(spawnId);
+      }
+
+      for (const tr of expandedPlan.triggers || []) {
+        const triggerId = worldState.generateTriggerId();
+        worldState._insertTrigger({
+          triggerId,
+          name: tr.name || worldState.generateTriggerName(),
+          zoneId: resolvedZoneId,
+          bounds: deepClone(tr.bounds),
+          onEnter: tr.onEnter || '',
+          onExit: tr.onExit || '',
+          metadata: deepClone(provenanceMeta),
+        });
+        this._createdTriggerIds.push(triggerId);
+      }
+
+      const createdSet = new Set(tileCreatedObjectIds);
+      for (const mOp of expandedPlan.materialOps || []) {
+        let resolvedMatId = mOp.materialId && worldState.hasMaterial(mOp.materialId) ? mOp.materialId : null;
+        if (!resolvedMatId) {
+          resolvedMatId = worldState.generateMaterialId();
+          worldState._insertMaterial({
+            materialId: resolvedMatId,
+            name: mOp.name || worldState.generateMaterialName(),
+            color: mOp.color || '#94a3b8',
+            roughness: Number.isFinite(mOp.roughness) ? mOp.roughness : 0.65,
+            metalness: Number.isFinite(mOp.metalness) ? mOp.metalness : 0.08,
+            metadata: deepClone(provenanceMeta),
+          });
+          this._createdMaterialIds.push(resolvedMatId);
+        }
+        for (const objId of createdSet) {
+          const obj = worldState.getObject(objId);
+          if (!obj || obj.type === 'building' || obj.type === 'group' || isProceduralObjType(obj.type)) continue;
+          if (mOp.assetId && obj.assetId !== mOp.assetId) continue;
+          if (mOp.role) {
+            const r = tileObjRoleById.get(objId) || worldState.getAsset(obj.assetId)?.role;
+            if (r !== mOp.role) continue;
+          }
+          worldState._patchObject(objId, { materialRef: resolvedMatId });
+        }
+      }
+
+      if (expandedPlan.generatedExtent) {
+        this._mergedExtent = this._mergeExtent(this._mergedExtent, expandedPlan.generatedExtent);
+      }
+      this._committedTiles += 1;
+    });
+
+    worldState.emit('world:changed', {
+      reason: 'apply-zone-tile-progress',
+      planId,
+      zoneId: resolvedZoneId,
+      objectIds: tileCreatedObjectIds,
+    });
+    return tileCreatedObjectIds.length;
+  }
+
+  finalize(worldState, { cancelled = false } = {}) {
+    if (this._finalized) return deepClone(this._resultSummary);
+    const resolvedZoneId = this.targetZoneId;
+    runWorldTransaction(worldState, () => {
+      if (resolvedZoneId && worldState.hasZone(resolvedZoneId)) {
+        const curZone = worldState.getZone(resolvedZoneId);
+        const curMeta = deepClone(curZone?.metadata || {});
+        const prevExtent = this.replaceExisting && !cancelled ? null : curMeta.generatedExtent;
+        const nextExtent = this._mergeExtent(prevExtent, this._mergedExtent);
+        worldState._patchZone(resolvedZoneId, {
+          metadata: {
+            ...curMeta,
+            generatedExtent: nextExtent,
+            zoneBoundsAtGenerate: deepClone(curZone.bounds),
+            lastGeneratedPlanId: this._planId,
+            expansionPromptDismissedBounds: null,
+          },
+        });
+      }
+
+      worldState._appendPromptHistory({
+        promptId: this._promptId,
+        planId: this._planId,
+        prompt: this.prompt || 'Tiled Zone Fill',
+        summary: `Tiled Zone Fill (${this._committedTiles} tiles${cancelled ? ', cancelled' : ''})`,
+        seed: this.seed,
+        mode: this.mode,
+        zoneId: resolvedZoneId,
+        generatedExtent: deepClone(this._mergedExtent),
+        zoneBoundsAtGenerate: deepClone(worldState.getZone(resolvedZoneId)?.bounds || null),
+        createdObjectIds: [...this._createdObjectIds],
+        createdInstanceGroupIds: [...this._createdInstanceGroupIds],
+        createdInstanceCount: this._createdInstanceCount,
+        createdProceduralIds: [...this._createdProceduralIds],
+        createdLightIds: [...this._createdLightIds],
+        createdSpawnIds: [...this._createdSpawnIds],
+        createdTriggerIds: [...this._createdTriggerIds],
+        createdMaterialIds: [...this._createdMaterialIds],
+        environmentApplied: this._environmentApplied,
+        objectCount: this._createdObjectIds.length,
+        instanceCount: this._createdInstanceCount,
+        createdAt: Date.now(),
+      });
+    });
+
+    this._afterWorld = worldState.serializeWorld();
+    this._afterActiveZoneId = resolvedZoneId;
+    this._finalized = true;
+    this._resultSummary = {
+      planId: this._planId,
+      promptId: this._promptId,
+      seed: this.seed,
+      zoneId: resolvedZoneId,
+      committedTiles: this._committedTiles,
+      cancelled,
+      generatedExtent: deepClone(this._mergedExtent),
+      createdObjectIds: [...this._createdObjectIds],
+      createdProceduralIds: [...this._createdProceduralIds],
+      createdInstanceCount: this._createdInstanceCount,
+      objectCount: this._createdObjectIds.length,
+    };
+
+    worldState.emit('world:changed', {
+      reason: 'apply-zone-tile-fill',
+      planId: this._planId,
+      zoneId: resolvedZoneId,
+      objectIds: this._createdObjectIds,
+    });
+    return deepClone(this._resultSummary);
+  }
+
+  rollback(worldState) {
+    if (!this._beforeWorld) return;
+    worldState.replaceWorldData(this._beforeWorld, {
+      activeZoneId: this._beforeActiveZoneId,
+      selection: this._beforeSelection || [],
+      reason: 'rollback-zone-tile-fill',
+    });
+  }
+
+  execute(worldState) {
+    if (this._afterWorld) {
+      worldState.replaceWorldData(this._afterWorld, {
+        activeZoneId: this._afterActiveZoneId,
+        reason: 'redo-zone-tile-fill',
+      });
+      return deepClone(this._resultSummary);
+    }
+    this.begin(worldState);
+    for (const tilePlan of this.expandedTiles) {
+      this.commitTile(worldState, tilePlan);
+    }
+    return this.finalize(worldState);
+  }
+
+  undo(worldState) {
+    if (!this._beforeWorld) return;
+    worldState.replaceWorldData(this._beforeWorld, {
+      activeZoneId: this._beforeActiveZoneId,
+      selection: this._beforeSelection || [],
+      reason: 'undo-zone-tile-fill',
     });
   }
 }
@@ -5387,41 +6963,407 @@ export class SmartAssignAssetsCommand {
     this.assignments = deepClone(assignments);
     this.overwrite = Boolean(overwrite);
     this._beforeEnvironment = undefined;
-    this._beforeAudio = null;
+    this._beforeObjects = null;
+    this._beforeMaterials = null;
+    this._beforeTerrains = null;
+    this._beforeTileSets = null;
+    this._beforeRegions = null;
+    this._createdMatCommands = null;
   }
 
   execute(worldState) {
-    if (!Array.isArray(this.assignments) || this.assignments.length === 0) throw new Error('Smart Assign plan không có mục hợp lệ.');
+    if (!Array.isArray(this.assignments) || this.assignments.length === 0) {
+      throw new Error('Smart Assign plan không có mục hợp lệ.');
+    }
     if (this._beforeEnvironment === undefined) this._beforeEnvironment = worldState.getEnvironment();
-    if (!this._beforeAudio) this._beforeAudio = new Map();
+    if (!this._beforeObjects) this._beforeObjects = new Map();
+    if (!this._beforeMaterials) this._beforeMaterials = new Map();
+    if (!this._beforeTerrains) this._beforeTerrains = new Map();
+    if (!this._beforeTileSets) this._beforeTileSets = new Map();
+    if (!this._beforeRegions) this._beforeRegions = new Map();
+    const isFirstRun = this._createdMatCommands === null;
+    if (isFirstRun) this._createdMatCommands = [];
+    let createdIdx = 0;
+
+    const snapshotObject = (obj) => {
+      if (!this._beforeObjects.has(obj.objectId)) {
+        this._beforeObjects.set(obj.objectId, {
+          audio: obj.audio ? deepClone(obj.audio) : null,
+          materialRef: obj.materialRef ?? null,
+          materialSlots: obj.materialSlots ? deepClone(obj.materialSlots) : null,
+          generator: obj.generator ? deepClone(obj.generator) : undefined,
+        });
+      }
+    };
+
+    const resolveOrCreateMaterialForTexture = (texAsset) => {
+      // Reuse existing material created directly from this albedo texture if present
+      const existing = worldState.getMaterials().find(
+        (m) => m.maps?.albedo?.textureAssetId === texAsset.assetId
+      );
+      if (existing) return existing;
+
+      if (!isFirstRun && this._createdMatCommands[createdIdx]) {
+        const cmd = this._createdMatCommands[createdIdx++];
+        return cmd.execute(worldState);
+      }
+      const cmd = new CreateMaterialCommand({
+        name: `${texAsset.name}_Mat`,
+        color: '#ffffff',
+        roughness: 0.85,
+        metalness: 0.02,
+        maps: { albedo: { textureAssetId: texAsset.assetId, texCoord: 0 } },
+      });
+      this._createdMatCommands.push(cmd);
+      createdIdx += 1;
+      return cmd.execute(worldState);
+    };
+
+    const touchedObjIds = new Set();
+    let assetsMutated = false;
+
     return runWorldTransaction(worldState, () => {
       for (const item of this.assignments) {
-        const asset = worldState.getAsset(item.assetId);
+        const asset = item.assetId ? worldState.getAsset(item.assetId) : null;
+
         if (item.kind === 'sky') {
-          if (!asset || asset.type !== 'texture' || asset.usage !== 'Panorama (bầu trời)') throw new Error(`Asset "${item.assetId}" không tương thích với Sky.`);
+          if (!asset || asset.type !== 'texture' || asset.usage !== 'Panorama (bầu trời)') {
+            throw new Error(`Asset "${item.assetId}" không tương thích với Sky.`);
+          }
           const current = worldState.getEnvironment() || {};
-          if (!this.overwrite && current.sky?.textureAssetId) throw new Error('Sky đã có texture; bật Overwrite để thay thế.');
-          const { params } = validateEnvironmentParams({ ...current, sky: { ...(current.sky || {}), mode: 'panorama', textureAssetId: asset.assetId, textureHash: asset.hash, rotation: item.rotation ?? 0 }, ambientSettings: { ...(current.ambientSettings || {}), ibl: true } });
-          worldState._setEnvironment({ ...params, ...(current.metadata ? { metadata: deepClone(current.metadata) } : {}) });
+          if (!this.overwrite && current.sky?.textureAssetId && current.sky.textureAssetId !== asset.assetId) {
+            throw new Error('Sky đã có texture; bật Overwrite để thay thế.');
+          }
+          const { params } = validateEnvironmentParams({
+            ...current,
+            sky: {
+              ...(current.sky || {}),
+              mode: 'panorama',
+              textureAssetId: asset.assetId,
+              textureHash: asset.hash,
+              rotation: item.rotation ?? 0,
+            },
+            ambientSettings: { ...(current.ambientSettings || {}), ibl: true },
+          });
+          worldState._setEnvironment({
+            ...params,
+            ...(current.metadata ? { metadata: deepClone(current.metadata) } : {}),
+          });
         } else if (item.kind === 'audio') {
           if (!asset || asset.type !== 'audio') throw new Error(`Asset "${item.assetId}" không phải Audio.`);
           const object = worldState.getObject(item.objectId);
           if (!object || object.type !== 'object') throw new Error(`Object đích "${item.objectId}" không tồn tại.`);
           const audioClass = asset.importSettings?.class || 'SFX';
           if (audioClass === 'Music') throw new Error('Music không tương thích với nguồn âm thanh 3D.');
-          if (!this.overwrite && object.audio) throw new Error(`Object "${object.name}" đã có Audio Source.`);
-          if (!this._beforeAudio.has(object.objectId)) this._beforeAudio.set(object.objectId, object.audio ? deepClone(object.audio) : null);
-          worldState._patchObject(object.objectId, { audio: { assetId: asset.assetId, bus: ['SFX', 'Ambient', 'UI'].includes(audioClass) ? audioClass : 'SFX', class: audioClass, volume: 1, pitch: 1, loop: false, autoplay: false, spatial: true, distanceModel: 'inverse', refDistance: 5, maxDistance: 80, rolloff: 1, cullBeyondMax: true, cone: { inner: 360, outer: 360, outerGain: 0 }, trigger: { mode: 'manual', radius: 0, event: '', cooldown: 0.5, oneShot: true }, randomPitch: 0, randomVolume: 0, priority: 50 } });
-        } else throw new Error(`Smart Assign op không hỗ trợ: ${item.kind}.`);
+          if (!this.overwrite && object.audio && object.audio.assetId !== asset.assetId) {
+            throw new Error(`Object "${object.name}" đã có Audio Source.`);
+          }
+          snapshotObject(object);
+          touchedObjIds.add(object.objectId);
+          worldState._patchObject(object.objectId, {
+            audio: {
+              assetId: asset.assetId,
+              bus: ['SFX', 'Ambient', 'UI'].includes(audioClass) ? audioClass : 'SFX',
+              class: audioClass,
+              volume: 1,
+              pitch: 1,
+              loop: audioClass === 'Ambient',
+              autoplay: false,
+              spatial: true,
+              distanceModel: 'inverse',
+              refDistance: 5,
+              maxDistance: 80,
+              rolloff: 1,
+              cullBeyondMax: true,
+              cone: { inner: 360, outer: 360, outerGain: 0 },
+              trigger: { mode: 'manual', radius: 0, event: '', cooldown: 0.5, oneShot: true },
+              randomPitch: 0,
+              randomVolume: 0,
+              priority: 50,
+            },
+          });
+        } else if (item.kind === 'region-audio') {
+          if (!asset || asset.type !== 'audio') throw new Error(`Asset "${item.assetId}" không phải Audio.`);
+          const region = worldState.getRegions?.().find((r) => r.regionId === item.regionId);
+          if (!region) throw new Error(`Region "${item.regionId}" không tồn tại.`);
+          if (!this.overwrite && region.audio?.assetId && region.audio.assetId !== asset.assetId) {
+            throw new Error(`Region "${region.name}" đã có Audio.`);
+          }
+          if (!this._beforeRegions.has(region.regionId)) {
+            this._beforeRegions.set(region.regionId, region.audio ? deepClone(region.audio) : undefined);
+          }
+          const audioClass = asset.importSettings?.class || 'Ambient';
+          worldState._patchRegion(region.regionId, {
+            audio: {
+              assetId: asset.assetId,
+              class: audioClass,
+              bus: ['Music', 'Ambient', 'SFX'].includes(audioClass) ? audioClass : 'Ambient',
+              loop: true,
+              volume: 0.8,
+            },
+          });
+        } else if (item.kind === 'material-channel') {
+          if (!asset || asset.type !== 'texture') throw new Error(`Asset "${item.assetId}" không phải Texture.`);
+          const mat = worldState.getMaterial(item.materialId);
+          if (!mat) throw new Error(`Material "${item.materialId}" không tồn tại.`);
+          const channel = item.channel || 'albedo';
+          const existingMap = mat.maps?.[channel];
+          if (!this.overwrite && existingMap?.textureAssetId && existingMap.textureAssetId !== asset.assetId) {
+            throw new Error(`Material "${mat.name}" [${channel}] đã có Texture.`);
+          }
+          if (!this._beforeMaterials.has(mat.materialId)) {
+            const linkedAsset = (mat.assetId && worldState.getAsset(mat.assetId))
+              || worldState.getAssets().find((a) => a.type === 'material' && a.materialId === mat.materialId);
+            this._beforeMaterials.set(mat.materialId, {
+              maps: deepClone(mat.maps || {}),
+              assetId: linkedAsset?.assetId || null,
+              assetParams: linkedAsset?.materialParams ? deepClone(linkedAsset.materialParams) : null,
+            });
+          }
+          const nextMaps = { ...(mat.maps || {}), [channel]: { textureAssetId: asset.assetId, texCoord: 0 } };
+          worldState._patchMaterial(mat.materialId, { maps: nextMaps });
+          const linkedAssetId = this._beforeMaterials.get(mat.materialId).assetId;
+          if (linkedAssetId) {
+            const curAsset = worldState.getAsset(linkedAssetId);
+            worldState._patchAsset(linkedAssetId, {
+              materialParams: { ...(curAsset?.materialParams || {}), maps: deepClone(nextMaps) },
+            });
+            assetsMutated = true;
+          }
+        } else if (item.kind === 'ground-material' || item.kind === 'ground-texture') {
+          const groundObj = worldState.getObject(item.objectId);
+          if (!groundObj || groundObj.type !== 'ground') {
+            throw new Error(`Ground "${item.objectId}" không tồn tại.`);
+          }
+          const curMatId = groundObj.generator?.params?.materialId || null;
+          let targetMatId = item.materialId || null;
+          if (item.kind === 'ground-texture') {
+            if (!asset || asset.type !== 'texture') throw new Error(`Texture "${item.assetId}" không tồn tại.`);
+            const createdMat = resolveOrCreateMaterialForTexture(asset);
+            targetMatId = createdMat.materialId;
+            assetsMutated = true;
+          } else {
+            const mat = worldState.getMaterial(targetMatId);
+            if (!mat) throw new Error(`Material "${targetMatId}" không tồn tại.`);
+            targetMatId = mat.materialId;
+          }
+          if (!this.overwrite && curMatId && curMatId !== targetMatId) {
+            throw new Error(`${groundObj.name} đã được gán Material; bật Overwrite để thay.`);
+          }
+          snapshotObject(groundObj);
+          touchedObjIds.add(groundObj.objectId);
+          worldState._patchObject(groundObj.objectId, {
+            generator: {
+              ...groundObj.generator,
+              params: {
+                ...deepClone(groundObj.generator?.params || {}),
+                materialId: targetMatId,
+              },
+            },
+          });
+        } else if (item.kind === 'terrain-layer') {
+          const isTileSet = Boolean(item.terrainSetId);
+          const target = isTileSet
+            ? worldState.getTerrainTileSet(item.terrainSetId)
+            : worldState.getTerrain(item.terrainId);
+          if (!target) {
+            throw new Error(`Terrain đích không tồn tại.`);
+          }
+          let targetMatId = item.materialId || null;
+          if (!targetMatId) {
+            if (!asset || asset.type !== 'texture') throw new Error(`Asset "${item.assetId}" không hợp lệ cho Terrain layer.`);
+            const createdMat = resolveOrCreateMaterialForTexture(asset);
+            targetMatId = createdMat.materialId;
+            assetsMutated = true;
+          } else {
+            const mat = worldState.getMaterial(targetMatId);
+            if (!mat) throw new Error(`Material "${targetMatId}" không tồn tại.`);
+            targetMatId = mat.materialId;
+          }
+          const prevLayers = normalizeTerrainBlendLayers(target.layers || []);
+          if (isTileSet && !this._beforeTileSets.has(target.terrainSetId)) {
+            this._beforeTileSets.set(target.terrainSetId, deepClone(target.layers || []));
+          } else if (!isTileSet && !this._beforeTerrains.has(target.terrainId)) {
+            this._beforeTerrains.set(target.terrainId, deepClone(target.layers || []));
+          }
+          if (prevLayers.some((l) => l.materialId === targetMatId)) {
+            continue;
+          }
+          if (prevLayers.length >= MAX_TERRAIN_BLEND_LAYERS) {
+            if (!this.overwrite) throw new Error('Terrain đã đạt tối đa 4 layer; bật Overwrite để thay layer cuối.');
+            prevLayers[MAX_TERRAIN_BLEND_LAYERS - 1] = {
+              ...prevLayers[MAX_TERRAIN_BLEND_LAYERS - 1],
+              materialId: targetMatId,
+              name: asset?.name || `Layer ${MAX_TERRAIN_BLEND_LAYERS}`,
+            };
+          } else {
+            prevLayers.push({
+              layerIndex: prevLayers.length,
+              name: asset?.name || `Layer ${prevLayers.length + 1}`,
+              materialId: targetMatId,
+              tile: 8,
+              tint: '#ffffff',
+              heightMin: -10000,
+              heightMax: 10000,
+              slopeMin: 0,
+              slopeMax: 90,
+              blendSharpness: 4,
+              weight: 1,
+              triplanar: true,
+            });
+          }
+          const nextLayers = normalizeTerrainBlendLayers(prevLayers);
+          if (isTileSet) {
+            worldState._patchTerrainTileSet(target.terrainSetId, { layers: nextLayers });
+          } else {
+            worldState._patchTerrain(target.terrainId, { layers: nextLayers });
+          }
+        } else if (item.kind === 'object-slot') {
+          const object = worldState.getObject(item.objectId);
+          if (!object || object.type !== 'object') throw new Error(`Object "${item.objectId}" không tồn tại.`);
+          const mat = worldState.getMaterial(item.materialId || item.assetId);
+          if (!mat) throw new Error(`Material "${item.materialId || item.assetId}" không tồn tại.`);
+          const slotIdx = Number.isInteger(item.slotIndex) ? item.slotIndex : 0;
+          const existingSlot = object.materialSlots?.[slotIdx] ?? object.materialSlots?.[String(slotIdx)] ?? object.materialRef ?? null;
+          if (!this.overwrite && existingSlot && existingSlot !== mat.materialId) {
+            throw new Error(`${object.name}[${slotIdx}] đã có Material; bật Overwrite để thay.`);
+          }
+          snapshotObject(object);
+          touchedObjIds.add(object.objectId);
+          const nextSlots = { ...(object.materialSlots || {}), [slotIdx]: mat.materialId };
+          worldState._patchObject(object.objectId, { materialSlots: nextSlots });
+        } else {
+          throw new Error(`Smart Assign op không hỗ trợ: ${item.kind}.`);
+        }
       }
-      worldState.emit('world:changed', { reason: 'smart-assign-assets' });
+      if (assetsMutated) {
+        worldState.emit('assets:changed', { reason: 'smart-assign-assets' });
+      }
+      worldState.emit('world:changed', {
+        reason: 'smart-assign-assets',
+        objectIds: [...touchedObjIds],
+      });
       return true;
     });
   }
 
   undo(worldState) {
-    if (this._beforeEnvironment !== undefined) worldState._setEnvironment(this._beforeEnvironment);
-    for (const [objectId, audio] of this._beforeAudio || []) worldState._patchObject(objectId, { audio });
-    worldState.emit('world:changed', { reason: 'undo-smart-assign-assets', objectIds: [...(this._beforeAudio?.keys() || [])] });
+    return runWorldTransaction(worldState, () => {
+      if (this._beforeEnvironment !== undefined) {
+        worldState._setEnvironment(this._beforeEnvironment);
+      }
+      for (const [objectId, snap] of this._beforeObjects || []) {
+        const patch = {
+          audio: snap.audio ?? null,
+          materialRef: snap.materialRef ?? null,
+          materialSlots: snap.materialSlots ?? null,
+        };
+        if (snap.generator !== undefined) patch.generator = deepClone(snap.generator);
+        worldState._patchObject(objectId, patch);
+      }
+      for (const [materialId, snap] of this._beforeMaterials || []) {
+        worldState._patchMaterial(materialId, { maps: deepClone(snap.maps) });
+        if (snap.assetId && snap.assetParams) {
+          worldState._patchAsset(snap.assetId, { materialParams: deepClone(snap.assetParams) });
+        }
+      }
+      for (const [terrainId, prevLayers] of this._beforeTerrains || []) {
+        worldState._patchTerrain(terrainId, { layers: deepClone(prevLayers) });
+      }
+      for (const [terrainSetId, prevLayers] of this._beforeTileSets || []) {
+        worldState._patchTerrainTileSet(terrainSetId, { layers: deepClone(prevLayers) });
+      }
+      for (const [regionId, prevAudio] of this._beforeRegions || []) {
+        worldState._patchRegion(regionId, { audio: prevAudio });
+      }
+      for (let i = (this._createdMatCommands?.length || 0) - 1; i >= 0; i -= 1) {
+        this._createdMatCommands[i].undo(worldState);
+      }
+      worldState.emit('assets:changed', { reason: 'undo-smart-assign-assets' });
+      worldState.emit('world:changed', {
+        reason: 'undo-smart-assign-assets',
+        objectIds: [...(this._beforeObjects?.keys() || [])],
+      });
+    });
   }
 }
+
+export class MergeProjectPackageCommand {
+  constructor({ mergedWorldData, label = 'Merge Project Package' } = {}) {
+    this.label = label;
+    this.mergedWorldData = deepClone(mergedWorldData);
+    this._beforeSnapshot = null;
+    this._beforeActiveZoneId = null;
+    this._beforeSelection = null;
+  }
+
+  execute(worldState) {
+    if (!this._beforeSnapshot) {
+      this._beforeSnapshot = worldState.serializeWorld();
+      this._beforeActiveZoneId = worldState.getActiveZoneId();
+      this._beforeSelection = worldState.getSelection();
+    }
+    return runWorldTransaction(worldState, () => {
+      worldState.replaceWorldData(this.mergedWorldData, {
+        activeZoneId: this._beforeActiveZoneId,
+        selection: this._beforeSelection,
+        reason: 'merge-project-package',
+      });
+      return true;
+    });
+  }
+
+  undo(worldState) {
+    if (!this._beforeSnapshot) return;
+    worldState.replaceWorldData(this._beforeSnapshot, {
+      activeZoneId: this._beforeActiveZoneId,
+      selection: this._beforeSelection,
+      reason: 'undo-merge-project-package',
+    });
+  }
+}
+
+export class RelinkAssetsCommand {
+  constructor({ updates = [], label = 'Relink Missing Assets' } = {}) {
+    this.label = label;
+    this.updates = deepClone(updates);
+    this._before = null;
+  }
+
+  execute(worldState) {
+    if (!Array.isArray(this.updates) || this.updates.length === 0) {
+      return [];
+    }
+    return runWorldTransaction(worldState, () => {
+      if (!this._before) {
+        this._before = this.updates.map((u) => {
+          const cur = worldState.getAsset(u.assetId);
+          return {
+            assetId: u.assetId,
+            snapshot: cur ? deepClone(cur) : null,
+          };
+        });
+      }
+      const touched = [];
+      for (const item of this.updates) {
+        if (!worldState.hasAsset(item.assetId)) continue;
+        worldState._patchAsset(item.assetId, item.patch);
+        touched.push(item.assetId);
+      }
+      worldState.emit('assets:changed', { reason: 'relink-assets', assetIds: touched });
+      return touched;
+    });
+  }
+
+  undo(worldState) {
+    if (!this._before) return;
+    const touched = [];
+    for (const prev of this._before) {
+      if (!prev.snapshot || !worldState.hasAsset(prev.assetId)) continue;
+      worldState._patchAsset(prev.assetId, prev.snapshot);
+      touched.push(prev.assetId);
+    }
+    worldState.emit('assets:changed', { reason: 'undo-relink-assets', assetIds: touched });
+  }
+}
+

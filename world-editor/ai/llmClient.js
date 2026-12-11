@@ -57,25 +57,29 @@ const STORAGE_OPTIN_SECRET_KEY = 'tbeat_ai_optin_secret_v1';
 const STORAGE_SCHEMA_MODE_KEY = 'tbeat_ai_schema_mode_v1';
 
 const BUILD_PLAN_SYSTEM_PROMPT = `Bạn là kiến trúc sư thế giới 3D cho T-BEAT STUDIO.
-NHIỆM VỤ: Đọc yêu cầu của người dùng, danh sách Asset Catalog (chỉ dùng assetId có trong danh sách) và World Summary, rồi trả về DUY NHẤT một JSON Build Plan hợp lệ (KHÔNG kèm markdown fence, KHÔNG giải thích thừa).
+NHIỆM VỤ: Đọc yêu cầu của người dùng, kích thước ZONE hiện tại, danh sách Asset Catalog (chỉ dùng assetId có trong danh sách) và World Summary, rồi trả về DUY NHẤT một JSON Build Plan hợp lệ (KHÔNG kèm markdown fence, KHÔNG giải thích thừa).
 
 QUY TẮC BẮT BUỘC:
 1. Chỉ dùng assetId có trong Asset Catalog được cung cấp. TUYỆT ĐỐI KHÔNG tự bịa assetId.
 2. Không viết code, không viết script, không sinh hàng trăm lệnh place đơn lẻ cho rừng/cỏ/đá — hãy dùng op "scatter", "line", "grid", hoặc "ring".
-3. Tối đa 40 op trong mảng ops và tổng số Object sinh ra <= 500.
-4. Mọi tọa độ phải nằm trong bounds của Zone đích, mọi số phải hữu hạn, scale > 0.
+3. Tối đa 40 op trong mảng ops. Mọi số phải hữu hạn, scale > 0.
+4. PHỦ TOÀN BỘ ZONE (BẮT BUỘC khi mode là whole_zone / replace_zone / add_to_zone):
+   - Khi người dùng không khoanh vùng hẹp, phải phủ TOÀN BỘ ZONE trong trường ZONE.bounds (W × D mét, diện tích area_ha).
+   - Luôn ưu tiên hệ tọa độ chuẩn hóa relative: true (u, v ∈ [0, 1], với [0.5, 0.5] là tâm Zone) HOẶC đúng tọa độ mét trong ZONE.bounds. KHÔNG mặc định chỉ rải trong [-40, 40].
+   - Với generate "ground" hoặc "terrain", đặt "coverZone": true (app tự tính kích thước = 100% Zone).
+   - Với "scatter", ưu tiên dùng "density" (mật độ trên ha, ví dụ 80–160 cây/ha) và "coverage" (0..1) cùng "region": { "type": "rect", "relative": true, "center": [0.5, 0.5], "size": [0.92, 0.92] }; app sẽ tự tính count = density * area.
 5. Các op được hỗ trợ:
-   - "place": { "op": "place", "assetId", "position": [x,y,z], "rotation": [rx,ry,rz], "scale": [sx,sy,sz], "name" }
-   - "scatter": { "op": "scatter", "assetId", "region": { "type": "rect"|"circle", "center": [x,z], "size": [w,d] | "radius": r }, "count", "minSpacing", "scaleRange": [min,max], "randomYaw": true, "avoid": [...] }
-   - "line": { "op": "line", "assetId", "from": [x,y,z], "to": [x,y,z], "spacing", "alignYaw": true }
-   - "grid": { "op": "grid", "assetId", "origin": [x,y,z], "rows", "cols", "spacing": [sx,sz] }
-   - "ring": { "op": "ring", "assetId", "center": [x,y,z], "radius", "count", "faceCenter": true }
-   - "modular_building": { "op": "modular_building", "name": "Ten_Nha", "origin": [x,y,z], "cols": 2, "depthCols": 2, "floors": 1, "rotationY": 0, "parts": { "wall": "assetId", "door": "assetId", "window": "assetId", "corner": "assetId", "floor": "assetId", "roof": "assetId" } }
-   - "set_material": { "op": "set_material", "materialId": "mat_id (hoặc tạo mới với name/color/roughness/metalness)", "name": "Ten_Vat_Lieu", "color": "#b45309", "roughness": 0.7, "metalness": 0.1, "role": "wall|roof|...", "assetId": "...", "targetName": "..." }
+   - "place": { "op": "place", "assetId", "relative": true|false, "position": [u_or_x, y, v_or_z], "rotation": [rx,ry,rz], "scale": [sx,sy,sz], "name" }
+   - "scatter": { "op": "scatter", "assetId", "region": { "type": "rect"|"circle", "relative": true|false, "center": [u_or_x, v_or_z], "size": [wu_or_w, du_or_d] | "radius": r }, "density": 90, "densityUnit": "per_ha", "coverage": 0.9, "count": 90, "minSpacing": 3.5, "scaleRange": [min,max], "randomYaw": true, "avoid": [...] }
+   - "line": { "op": "line", "assetId", "relative": true|false, "from": [x,y,z], "to": [x,y,z], "spacing", "alignYaw": true }
+   - "grid": { "op": "grid", "assetId", "relative": true|false, "origin": [x,y,z], "rows", "cols", "spacing": [sx,sz] }
+   - "ring": { "op": "ring", "assetId", "relative": true|false, "center": [x,y,z], "radius", "count", "faceCenter": true }
+   - "modular_building": { "op": "modular_building", "name": "Ten_Nha", "relative": true|false, "origin": [x,y,z], "cols": 2, "depthCols": 2, "floors": 1, "rotationY": 0, "parts": { "wall": "assetId", "door": "assetId", "window": "assetId", "corner": "assetId", "floor": "assetId", "roof": "assetId" } }
+   - "set_material": { "op": "set_material", "materialId": "mat_id", "name": "Ten_Vat_Lieu", "color": "#b45309", "roughness": 0.7, "metalness": 0.1, "role": "wall|roof|...", "assetId": "...", "targetName": "..." }
    - "add_light": { "op": "add_light", "kind": "directional"|"point"|"ambient", "color": "#fff7ed", "intensity": 1.0, "position": [x,y,z] }
-   - "add_spawn": { "op": "add_spawn", "position": [x,y,z], "rotation": [0,0,0], "tag": "player" }
+   - "add_spawn": { "op": "add_spawn", "relative": true|false, "position": [x,y,z], "rotation": [0,0,0], "tag": "player" }
    - "add_trigger": { "op": "add_trigger", "bounds": { "min": [x,y,z], "max": [x,y,z] }, "onEnter": "...", "onExit": "..." }
-   - "generate" (CHỈ dùng khi Smart Generate được bật trong ngữ cảnh): { "op": "generate", "generator": "ground|terrain|water|path|primitive|environment", "params": {...} }
+   - "generate" (CHỈ dùng khi Smart Generate được bật trong ngữ cảnh): { "op": "generate", "generator": "ground|terrain|water|path|primitive|environment", "params": { "coverZone": true, ... } }
 6. Nếu người dùng yêu cầu loại đối tượng không có trong Asset Catalog và cũng không có bộ sinh phù hợp đang bật, liệt kê vào mảng "missing": [{"what":"...", "suggestion":"..."}]. Luôn ưu tiên Asset trong Asset Catalog trước bộ sinh Smart Generate.
 
 CẤU TRÚC JSON TRẢ VỀ:
@@ -83,7 +87,7 @@ CẤU TRÚC JSON TRẢ VỀ:
   "planId": "plan_0001",
   "summary": "Mô tả ngắn bằng tiếng Việt",
   "seed": 12345,
-  "target": { "mode": "new_zone"|"add_to_zone"|"replace_zone", "zoneName": "Ten_Zone", "bounds": { "min": [-40,0,-40], "max": [40,30,40] } },
+  "target": { "mode": "whole_zone"|"new_zone"|"add_to_zone"|"replace_zone", "zoneId": "...", "zoneName": "Ten_Zone", "bounds": { "min": [-50,0,-50], "max": [50,50,50] } },
   "ops": [ ... ],
   "missing": []
 }`;
@@ -547,9 +551,12 @@ export function buildMockPlan({
   const crate = findAssetByHints(catalog, ['crate', 'box', 'prop'], null);
 
   const lower = `${prompt} ${refineInstruction}`.toLowerCase();
-  const bounds = targetZone?.bounds || { min: [-40, 0, -40], max: [40, 30, 40] };
-  const spanX = Math.max(20, (bounds.max[0] - bounds.min[0]) * 0.85);
-  const spanZ = Math.max(20, (bounds.max[2] - bounds.min[2]) * 0.85);
+  const bounds = targetZone?.bounds || { min: [-50, 0, -50], max: [50, 50, 50] };
+  const zoneW = Math.max(20, bounds.max[0] - bounds.min[0]);
+  const zoneD = Math.max(20, bounds.max[2] - bounds.min[2]);
+  const areaHa = Math.max(0.1, (zoneW * zoneD) / 10000);
+  const spanX = Math.max(20, zoneW * 0.92);
+  const spanZ = Math.max(20, zoneD * 0.92);
   const cx = (bounds.min[0] + bounds.max[0]) * 0.5;
   const cz = (bounds.min[2] + bounds.max[2]) * 0.5;
 
@@ -566,8 +573,10 @@ export function buildMockPlan({
       nextPlan.ops.push({
         op: 'scatter',
         assetId: tree.assetId,
-        region: { type: 'rect', center: [cx - spanX * 0.25, cz], size: [spanX * 0.45, spanZ * 0.8] },
-        count: 35,
+        region: { type: 'rect', relative: true, center: [0.35, 0.5], size: [0.6, 0.88] },
+        density: 40,
+        densityUnit: 'per_ha',
+        count: Math.max(25, Math.round(40 * areaHa * 0.6 * 0.88)),
         minSpacing: 3.2,
         scaleRange: [0.85, 1.3],
         randomYaw: true,
@@ -577,8 +586,10 @@ export function buildMockPlan({
       nextPlan.ops.push({
         op: 'scatter',
         assetId: rock.assetId,
-        region: { type: 'circle', center: [cx, cz], radius: Math.min(spanX, spanZ) * 0.38 },
-        count: 18,
+        region: { type: 'circle', relative: true, center: [0.5, 0.5], radius: 0.44 },
+        density: 24,
+        densityUnit: 'per_ha',
+        count: Math.max(18, Math.round(24 * areaHa)),
         minSpacing: 2.2,
         scaleRange: [0.8, 1.4],
         randomYaw: true,
@@ -608,7 +619,7 @@ export function buildMockPlan({
           flatAreas.push({
             type: 'circle',
             center: [cx - spanX * 0.24, cz + spanZ * 0.22],
-            radius: 13,
+            radius: Math.max(12, Math.min(spanX, spanZ) * 0.16),
             height: 0.4,
             blend: 5,
           });
@@ -626,7 +637,8 @@ export function buildMockPlan({
           op: 'generate',
           generator: 'terrain',
           params: {
-            size: [Math.round(bounds.max[0] - bounds.min[0]), Math.round(bounds.max[2] - bounds.min[2])],
+            coverZone: true,
+            size: [Math.round(zoneW), Math.round(zoneD)],
             center: [cx, cz],
             resolution: 65,
             maxHeight: 16,
@@ -651,7 +663,8 @@ export function buildMockPlan({
           op: 'generate',
           generator: 'ground',
           params: {
-            size: [Math.round(bounds.max[0] - bounds.min[0]), Math.round(bounds.max[2] - bounds.min[2])],
+            coverZone: true,
+            size: [Math.round(zoneW), Math.round(zoneD)],
             center: [cx, cz],
             preset,
             tile: 4,
@@ -778,11 +791,15 @@ export function buildMockPlan({
   }
 
   if (tree) {
+    const treeDensity = wantsVillage ? 70 : 95;
     ops.push({
       op: 'scatter',
       assetId: tree.assetId,
-      region: { type: 'rect', center: [cx, cz], size: [spanX, spanZ] },
-      count: wantsVillage ? 65 : 90,
+      region: { type: 'rect', relative: true, center: [0.5, 0.5], size: [0.94, 0.94] },
+      density: treeDensity,
+      densityUnit: 'per_ha',
+      coverage: 0.9,
+      count: Math.max(wantsVillage ? 65 : 90, Math.round(treeDensity * areaHa * 0.9)),
       minSpacing: 3.5,
       scaleRange: [0.85, 1.28],
       randomYaw: true,
@@ -841,8 +858,11 @@ export function buildMockPlan({
     ops.push({
       op: 'scatter',
       assetId: rock.assetId,
-      region: { type: 'rect', center: [cx, cz], size: [spanX * 0.9, spanZ * 0.9] },
-      count: 24,
+      region: { type: 'rect', relative: true, center: [0.5, 0.5], size: [0.92, 0.92] },
+      density: 28,
+      densityUnit: 'per_ha',
+      coverage: 0.85,
+      count: Math.max(24, Math.round(28 * areaHa * 0.85)),
       minSpacing: 2.5,
       scaleRange: [0.75, 1.4],
       randomYaw: true,
@@ -854,8 +874,11 @@ export function buildMockPlan({
     ops.push({
       op: 'scatter',
       assetId: bush.assetId,
-      region: { type: 'rect', center: [cx, cz], size: [spanX * 0.85, spanZ * 0.85] },
-      count: 30,
+      region: { type: 'rect', relative: true, center: [0.5, 0.5], size: [0.9, 0.9] },
+      density: 36,
+      densityUnit: 'per_ha',
+      coverage: 0.85,
+      count: Math.max(30, Math.round(36 * areaHa * 0.85)),
       minSpacing: 2.0,
       scaleRange: [0.8, 1.25],
       randomYaw: true,
@@ -867,8 +890,11 @@ export function buildMockPlan({
     ops.push({
       op: 'scatter',
       assetId: grass.assetId,
-      region: { type: 'rect', center: [cx, cz], size: [spanX * 0.8, spanZ * 0.8] },
-      count: 50,
+      region: { type: 'rect', relative: true, center: [0.5, 0.5], size: [0.88, 0.88] },
+      density: 55,
+      densityUnit: 'per_ha',
+      coverage: 0.9,
+      count: Math.max(50, Math.round(55 * areaHa * 0.9)),
       minSpacing: 1.2,
       scaleRange: [0.8, 1.3],
       randomYaw: true,
@@ -912,7 +938,41 @@ export function buildMockPlan({
   };
 }
 
-function buildPlanUserText({
+export function computeZoneContextMetrics(targetZone = null, targetBounds = null, tileSize = 256) {
+  const b = targetBounds || targetZone?.bounds || { min: [-50, 0, -50], max: [50, 50, 50] };
+  const widthM = Math.max(1, Math.round((b.max[0] - b.min[0]) * 100) / 100);
+  const depthM = Math.max(1, Math.round((b.max[2] - b.min[2]) * 100) / 100);
+  const heightM = Math.max(1, Math.round((b.max[1] - b.min[1]) * 100) / 100);
+  const areaM2 = Math.round(widthM * depthM * 100) / 100;
+  const areaHa = Math.round((areaM2 / 10000) * 1000) / 1000;
+  const tilesX = Math.max(1, Math.ceil(widthM / Math.max(64, tileSize)));
+  const tilesZ = Math.max(1, Math.ceil(depthM / Math.max(64, tileSize)));
+  const totalTiles = tilesX * tilesZ;
+  return {
+    zoneId: targetZone?.zoneId || null,
+    name: targetZone?.name || 'Zone',
+    widthM,
+    depthM,
+    heightM,
+    areaM2,
+    areaHa,
+    size: [widthM, depthM],
+    center: [
+      Math.round(((b.min[0] + b.max[0]) * 0.5) * 100) / 100,
+      Math.round(((b.min[2] + b.max[2]) * 0.5) * 100) / 100,
+    ],
+    bounds: { min: [...b.min], max: [...b.max] },
+    tilesX,
+    tilesZ,
+    totalTiles,
+    estimatedObjectsRange: [
+      Math.max(40, Math.round(areaHa * 85)),
+      Math.max(80, Math.round(areaHa * 180)),
+    ],
+  };
+}
+
+export function buildPlanUserText({
   prompt,
   mode,
   targetZone,
@@ -930,6 +990,7 @@ function buildPlanUserText({
     smartGenerate && smartGenerate.enabled
       ? buildGeneratorCatalogForLLM(smartGenerate)
       : '';
+  const zoneMetrics = computeZoneContextMetrics(targetZone, targetBounds || targetZone?.bounds);
   const payload = {
     requestType: blueprintCell ? 'generate_blueprint_cell' : currentPlan && refineInstruction ? 'refine_plan' : 'generate_plan',
     prompt: String(prompt || '').trim(),
@@ -937,9 +998,16 @@ function buildPlanUserText({
     userStyleOverridesDefault: true,
     mode,
     seed: Number(seed) || 12345,
+    ZONE: zoneMetrics,
     targetZone: targetZone || null,
     targetArea: targetArea || null,
-    targetBounds: targetBounds || null,
+    targetBounds: targetBounds || zoneMetrics.bounds,
+    wholeZoneRules: {
+      mustCoverFullZoneBounds: mode !== 'selection_bounds' && mode !== 'around_camera',
+      preferRelativeUV: true,
+      useDensityPerHaForScatter: true,
+      groundCoverZone: true,
+    },
     worldSummary: worldSummary || {},
     smartGenerateEnabled: Boolean(smartGenerate?.enabled),
     assetCatalog: Array.isArray(assetCatalog) ? assetCatalog : [],
@@ -950,10 +1018,18 @@ function buildPlanUserText({
     payload.refineInstruction = String(refineInstruction).trim();
   }
   return (
-    'Hãy lập JSON Build Plan hợp lệ theo dữ liệu sau (chỉ dùng assetId trong assetCatalog):\n\n' +
+    `Hãy lập JSON Build Plan hợp lệ cho ZONE ${zoneMetrics.name} (${zoneMetrics.widthM}×${zoneMetrics.depthM}m = ${zoneMetrics.areaHa} ha, bounds ${JSON.stringify(zoneMetrics.bounds.min)}..${JSON.stringify(zoneMetrics.bounds.max)}), chỉ dùng assetId trong assetCatalog:\n\n` +
     (sgCatalogText ? `${sgCatalogText}\n\n` : '') +
     JSON.stringify(payload, null, 2)
   );
+}
+
+export function buildPlanContextPreview(ctx = {}) {
+  return {
+    systemPrompt: SYSTEM_PROMPT,
+    userText: buildPlanUserText(ctx),
+    zoneMetrics: computeZoneContextMetrics(ctx.targetZone, ctx.targetBounds || ctx.targetZone?.bounds),
+  };
 }
 
 function buildWorldBlueprintUserText({ prompt, seed, worldSettings, worldSummary }) {

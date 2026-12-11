@@ -7,7 +7,7 @@
 
 import { createDockview, themeAbyss } from 'dockview-core';
 
-export const DOCKVIEW_STORAGE_KEY = 'tbeat_dockview_layout_v1';
+export const DOCKVIEW_STORAGE_KEY = 'tbeat_dockview_layout_v2';
 
 export const DOCK_PANEL_DEFS = {
   viewport: {
@@ -260,12 +260,14 @@ export class DockManager {
 
   _applyPanelConstraints() {
     if (!this.api) return;
+    const totalW = Math.round(this.hostEl?.clientWidth || window.innerWidth || 1280);
+    const isNarrow = totalW < 768;
     for (const def of Object.values(DOCK_PANEL_DEFS)) {
       const panel = this.api.getPanel(def.id);
       if (!panel) continue;
       panel.api?.setConstraints?.({
-        minimumWidth: def.minWidth,
-        minimumHeight: def.minHeight,
+        minimumWidth: isNarrow ? Math.min(def.minWidth, 120) : def.minWidth,
+        minimumHeight: isNarrow ? Math.min(def.minHeight, 100) : def.minHeight,
       });
     }
   }
@@ -277,13 +279,16 @@ export class DockManager {
       this._stageAllPanels();
       this.api.clear();
 
+      const totalW = Math.round(this.hostEl?.clientWidth || window.innerWidth || 1280);
+      const isPhone = totalW < 640;
+
       const vp = this.api.addPanel({
         id: 'viewport',
         title: 'Viewport',
         component: 'tbeatPanel',
         params: { id: 'viewport', domId: 'panel-viewport' },
-        minimumWidth: DOCK_PANEL_DEFS.viewport.minWidth,
-        minimumHeight: DOCK_PANEL_DEFS.viewport.minHeight,
+        minimumWidth: isPhone ? 120 : DOCK_PANEL_DEFS.viewport.minWidth,
+        minimumHeight: isPhone ? 120 : DOCK_PANEL_DEFS.viewport.minHeight,
       });
 
       const outliner = this.api.addPanel({
@@ -291,37 +296,49 @@ export class DockManager {
         title: 'Hierarchy',
         component: 'tbeatPanel',
         params: { id: 'outliner', domId: 'panel-hierarchy' },
-        position: { referencePanel: vp, direction: 'right' },
-        minimumWidth: DOCK_PANEL_DEFS.outliner.minWidth,
-        minimumHeight: DOCK_PANEL_DEFS.outliner.minHeight,
-        initialWidth: 320,
+        position: isPhone
+          ? { referencePanel: vp, direction: 'below' }
+          : { referencePanel: vp, direction: 'right' },
+        minimumWidth: isPhone ? 120 : DOCK_PANEL_DEFS.outliner.minWidth,
+        minimumHeight: isPhone ? 120 : DOCK_PANEL_DEFS.outliner.minHeight,
+        initialWidth: isPhone ? undefined : 320,
       });
 
-      this.api.addPanel({
+      const bottom = this.api.addPanel({
         id: 'bottom',
         title: 'Assets',
         component: 'tbeatPanel',
         params: { id: 'bottom', domId: 'bottom-dock' },
-        position: { referencePanel: vp, direction: 'below' },
-        minimumWidth: DOCK_PANEL_DEFS.bottom.minWidth,
-        minimumHeight: DOCK_PANEL_DEFS.bottom.minHeight,
-        initialHeight: 240,
+        position: isPhone
+          ? { referencePanel: outliner, direction: 'within' }
+          : { referencePanel: vp, direction: 'below' },
+        minimumWidth: isPhone ? 120 : DOCK_PANEL_DEFS.bottom.minWidth,
+        minimumHeight: isPhone ? 120 : DOCK_PANEL_DEFS.bottom.minHeight,
+        initialHeight: isPhone ? 320 : 240,
       });
 
-      this.api.addPanel({
+      const inspector = this.api.addPanel({
         id: 'inspector',
         title: 'Details',
         component: 'tbeatPanel',
         params: { id: 'inspector', domId: 'panel-inspector' },
-        position: { referencePanel: outliner, direction: 'below' },
-        minimumWidth: DOCK_PANEL_DEFS.inspector.minWidth,
-        minimumHeight: DOCK_PANEL_DEFS.inspector.minHeight,
+        position: isPhone
+          ? { referencePanel: bottom, direction: 'within' }
+          : { referencePanel: outliner, direction: 'below' },
+        minimumWidth: isPhone ? 120 : DOCK_PANEL_DEFS.inspector.minWidth,
+        minimumHeight: isPhone ? 120 : DOCK_PANEL_DEFS.inspector.minHeight,
       });
 
       vp.api.setActive();
+      if (isPhone) bottom.api.setActive();
       const rect = this.hostEl?.getBoundingClientRect();
       if (rect && rect.width > 0 && rect.height > 0) {
         this.api.layout(Math.round(rect.width), Math.round(rect.height), true);
+        if (!isPhone) {
+          const halfH = Math.round(rect.height * 0.48);
+          outliner.api.setSize({ height: halfH });
+          inspector.api.setSize({ height: Math.max(160, Math.round(rect.height - halfH)) });
+        }
       }
       this.syncFromLayoutState();
     } finally {
@@ -348,10 +365,13 @@ export class DockManager {
     const aiPanel = this.api.getPanel('ai-builder');
 
     const aiInGrid = Boolean(aiPanel?.group && aiPanel.group.api.location?.type === 'grid');
-    let safeRightW = Math.min(state.rightWidth || 320, Math.round(totalW * (aiInGrid ? 0.28 : 0.4)));
-    safeRightW = Math.max(240, safeRightW);
-    let safeAiW = Math.min(state.aiWidth || 300, Math.round(totalW * 0.26));
-    safeAiW = Math.max(260, safeAiW);
+    const isNarrow = totalW < 768;
+    let safeRightW = isNarrow
+      ? Math.max(130, Math.round(totalW * 0.38))
+      : Math.max(240, Math.min(state.rightWidth || 320, Math.round(totalW * (aiInGrid ? 0.28 : 0.4))));
+    let safeAiW = isNarrow
+      ? Math.max(160, Math.round(totalW * 0.52))
+      : Math.max(260, Math.min(state.aiWidth || 300, Math.round(totalW * 0.26)));
     if (aiInGrid && totalW >= 820 && safeAiW + safeRightW > totalW - 340) {
       const availSide = totalW - 340;
       safeRightW = Math.max(240, Math.round(availSide * 0.48));
@@ -362,7 +382,7 @@ export class DockManager {
       ? 34
       : Math.min(state.bottomHeight || 240, Math.round(totalH * 0.45));
 
-    if (aiInGrid) {
+    if (aiInGrid && (!isNarrow || aiPanel.group !== viewportPanel?.group)) {
       aiPanel.group.api.setSize({ width: safeAiW });
     }
     if (outlinerPanel?.group && outlinerPanel.group.api.location?.type === 'grid') {
@@ -372,7 +392,12 @@ export class DockManager {
       inspectorPanel.group.api.setSize({ width: safeRightW });
     }
     if (outlinerPanel?.group && inspectorPanel?.group && outlinerPanel.group !== inspectorPanel.group) {
-      const outlinerH = Math.max(120, Math.round((totalH * (state.outlinerPct || 40)) / 100));
+      const effectivePct =
+        state.outlinerPct === 40 && totalH >= 600 ? 48 : state.outlinerPct || 48;
+      const outlinerH = Math.max(
+        totalH >= 650 ? 340 : 120,
+        Math.round((totalH * effectivePct) / 100)
+      );
       outlinerPanel.group.api.setSize({ height: outlinerH });
     }
     if (bottomPanel?.group && bottomPanel.group.api.location?.type === 'grid') {
@@ -401,10 +426,14 @@ export class DockManager {
     const def = DOCK_PANEL_DEFS[panelId];
     if (!def) return null;
 
+    const totalW = Math.round(this.hostEl?.clientWidth || window.innerWidth || 1280);
+    const isNarrow = totalW < 768;
     const vp = this.api.getPanel('viewport');
     let position;
     if (panelId === 'ai-builder') {
-      position = vp ? { referencePanel: vp, direction: 'left' } : { direction: 'left' };
+      position = vp
+        ? { referencePanel: vp, direction: isNarrow ? 'within' : 'left' }
+        : { direction: 'left' };
     } else if (panelId === 'outliner') {
       position = vp ? { referencePanel: vp, direction: 'right' } : { direction: 'right' };
     } else if (panelId === 'inspector') {
@@ -424,9 +453,9 @@ export class DockManager {
       component: 'tbeatPanel',
       params: { id: def.id, domId: def.domId },
       position,
-      minimumWidth: def.minWidth,
-      minimumHeight: def.minHeight,
-      initialWidth: panelId === 'ai-builder' ? Math.min(this.layoutManager?.state?.aiWidth || 300, 320) : undefined,
+      minimumWidth: isNarrow ? Math.min(def.minWidth, 120) : def.minWidth,
+      minimumHeight: isNarrow ? Math.min(def.minHeight, 100) : def.minHeight,
+      initialWidth: panelId === 'ai-builder' && !isNarrow ? Math.min(this.layoutManager?.state?.aiWidth || 300, 320) : undefined,
     });
     this.syncFromLayoutState();
     setTimeout(() => this.ui?.viewport?.resize?.(), 20);

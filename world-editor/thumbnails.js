@@ -149,6 +149,10 @@ export class ThumbnailManager {
 
   enqueue(asset, onReady) {
     if (!asset) return;
+    const assetType = String(asset.type || 'model').toLowerCase();
+    if (assetType !== 'model' && assetType !== 'mesh' && assetType !== 'texture') {
+      return;
+    }
     const mem = this.getMemoryCached(asset);
     if (mem) {
       onReady(mem);
@@ -222,6 +226,11 @@ export class ThumbnailManager {
       } finally {
         bitmap?.close?.();
       }
+    }
+
+    const assetType = String(asset.type || 'model').toLowerCase();
+    if ((assetType !== 'model' && assetType !== 'mesh') || String(asset.path || '').startsWith('asset://')) {
+      return null;
     }
 
     const modelClone = await this.viewport.acquireTempModelForThumbnail(asset);

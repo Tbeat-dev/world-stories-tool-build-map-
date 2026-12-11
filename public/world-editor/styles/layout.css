@@ -320,6 +320,37 @@
   }
 }
 
+@media (max-width: 680px) {
+  .window-dots,
+  .kbd-hint {
+    display: none;
+  }
+
+  .brand-title-sm {
+    font-size: 11px;
+    letter-spacing: 0.2px;
+  }
+
+  .project-pill-compact {
+    max-width: 96px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .status-cmd-form input {
+    width: 82px;
+  }
+
+  .status-bar-left {
+    flex-shrink: 0;
+  }
+
+  .status-bar-right {
+    gap: 4px;
+    font-size: 10px;
+  }
+}
+
 /* Compact vertical proportions on 720p laptop viewports while keeping Assets unclipped */
 @media (max-height: 820px) and (min-width: 1100px) {
   .app-shell:not(.bottom-collapsed):not(.viewport-maximized):not(.dockview-active) {

@@ -291,8 +291,10 @@ export async function exportWorldCellsZip(worldStateOrData) {
   }
   const fileList = [];
   const descriptors = [];
+  const exportedObjects = [];
   for (const [cellKey, objects] of [...cells].sort(([a], [b]) => a.localeCompare(b))) {
     objects.sort((a, b) => a.objectId.localeCompare(b.objectId));
+    exportedObjects.push(...objects);
     const path = `cells/${cellKey}.json`;
     fileList.push([path, JSON.stringify({ cellKey, objects })]);
     descriptors.push({ cellKey, path, checksum: fnv1aHex(JSON.stringify(objects)) });
@@ -324,20 +326,26 @@ export async function exportWorldCellsZip(worldStateOrData) {
     instanceGroups.get(group.cellKey).push(group);
   }
   const instanceGroupCells = [];
+  const exportedInstanceGroups = [];
   for (const [cellKey, groups] of [...instanceGroups].sort(([a], [b]) => a.localeCompare(b))) {
     groups.sort((a, b) => a.groupId.localeCompare(b.groupId));
+    exportedInstanceGroups.push(...groups);
     const path = `groups/${cellKey}.json`;
     const text = JSON.stringify({ cellKey, groups });
     fileList.push([path, text]);
     instanceGroupCells.push({ cellKey, path, checksum: fnv1aHex(JSON.stringify(groups)) });
   }
-  const instanceGroupHeaders = (worldData.instanceGroups || []).map(({ transforms, instanceIds, provenance, ...header }) => ({
+  const instanceGroupHeaders = (worldData.instanceGroups || []).map(({ transforms, instanceIds, tilts, tintColors, provenance, ...header }) => ({
     ...header,
     transforms: [],
     instanceIds: [],
     provenance: [],
   }));
-  const projectManifest = await buildManifest(worldData);
+  const projectManifest = await buildManifest({
+    ...worldData,
+    objects: exportedObjects,
+    instanceGroups: exportedInstanceGroups,
+  });
   fileList.unshift(['manifest.json', JSON.stringify({
     format: 'world-editor-open-world',
     archiveVersion: 1,

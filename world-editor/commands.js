@@ -1685,9 +1685,12 @@ export class RemoveAssetCommand {
     const audioRefs = worldState.getObjects().filter((object) => object.audio?.assetId === this.assetId);
     const environment = worldState.getEnvironment();
     const usesSky = environment?.sky?.textureAssetId === this.assetId || environment?.sky?.hdriAssetId === this.assetId;
-    if ((instances.length > 0 || audioRefs.length > 0 || usesSky) && !this.removeInstances) {
+    const usesMoonTex = environment?.celestial?.moon?.textureAssetId === this.assetId;
+    const usesMilkyTex = environment?.celestial?.stars?.milkyWayAssetId === this.assetId;
+    const envRefCount = Number(usesSky) + Number(usesMoonTex) + Number(usesMilkyTex);
+    if ((instances.length > 0 || audioRefs.length > 0 || envRefCount > 0) && !this.removeInstances) {
       throw new Error(
-        `Asset "${asset.name}" đang được dùng bởi ${instances.length + audioRefs.length + Number(usesSky)} tham chiếu.`
+        `Asset "${asset.name}" đang được dùng bởi ${instances.length + audioRefs.length + envRefCount} tham chiếu.`
       );
     }
 
@@ -1714,7 +1717,7 @@ export class RemoveAssetCommand {
       }
       this._removedObjects = orderedRemoved;
       this._removedAudioRefs = audioRefs.map((object) => ({ objectId: object.objectId, audio: deepClone(object.audio) }));
-      this._removedSky = usesSky ? deepClone(environment) : null;
+      this._removedSky = envRefCount > 0 ? deepClone(environment) : null;
 
       this._reparentedChildren = [];
       for (const obj of allObjects) {
@@ -1743,7 +1746,19 @@ export class RemoveAssetCommand {
       for (const ref of this._removedAudioRefs || []) {
         if (!removeIds.has(ref.objectId)) worldState._patchObject(ref.objectId, { audio: null });
       }
-      if (usesSky) worldState._setEnvironment({ ...environment, sky: { ...environment.sky, mode: 'gradient', textureAssetId: null, textureHash: null, hdriAssetId: null } });
+      if (envRefCount > 0 && environment) {
+        const nextEnv = deepClone(environment);
+        if (usesSky) {
+          nextEnv.sky = { ...nextEnv.sky, mode: 'gradient', textureAssetId: null, textureHash: null, hdriAssetId: null };
+        }
+        if (usesMoonTex && nextEnv.celestial?.moon) {
+          nextEnv.celestial.moon.textureAssetId = null;
+        }
+        if (usesMilkyTex && nextEnv.celestial?.stars) {
+          nextEnv.celestial.stars.milkyWayAssetId = null;
+        }
+        worldState._setEnvironment(nextEnv);
+      }
       if (removeIds.size > 0) {
         worldState._removeObjectsByIds(removeIds);
       }
@@ -3204,6 +3219,283 @@ export class AssignObjectMaterialCommand {
   }
 }
 
+export class ApplyDetailsMaterialCommand {
+  constructor({
+    objectId = null,
+    objectIds = null,
+    terrainId = null,
+    terrainSetId = null,
+    patch = {},
+    defaultRepeat = null,
+    defaultColor = '#ffffff',
+    defaultRoughness = 0.6,
+    label = 'Edit Material',
+  } = {}) {
+    this.label = label;
+    this.targetObjectIds = Array.isArray(objectIds)
+      ? [...new Set(objectIds.filter(Boolean))]
+      : objectId
+      ? [objectId]
+      : [];
+    this.terrainId = terrainId || null;
+    this.terrainSetId = terrainSetId || null;
+    this.patch = deepClone(patch || {});
+    this.defaultRepeat = Array.isArray(defaultRepeat) && defaultRepeat.length >= 2
+      ? [Number(defaultRepeat[0]) || 1, Number(defaultRepeat[1]) || 1]
+      : null;
+    this.defaultColor = typeof defaultColor === 'string' && /^#[0-9a-fA-F]{6}$/.test(defaultColor)
+      ? defaultColor.toLowerCase()
+      : '#ffffff';
+    this.defaultRoughness = Number.isFinite(Number(defaultRoughness))
+      ? Math.max(0, Math.min(1, Number(defaultRoughness)))
+      : 0.6;
+    this._plan = null;
+  }
+
+  execute(worldState) {
+    if (this.targetObjectIds.length === 0 && !this.terrainId && !this.terrainSetId) {
+      throw new Error('Không có đối tượng nào để cập nhật Material.');
+    }
+
+    if (this.patch.roughness !== undefined) {
+      const r = Number(this.patch.roughness);
+      if (!Number.isFinite(r) || r < 0 || r > 1) {
+        throw new Error('Roughness phải nằm trong [0, 1].');
+      }
+      this.patch.roughness = round4(r);
+    }
+    if (this.patch.color !== undefined) {
+      const c = String(this.patch.color || '').trim();
+      if (!/^#[0-9a-fA-F]{6}$/.test(c)) {
+        throw new Error('Base Color phải có định dạng #rrggbb.');
+      }
+      this.patch.color = c.toLowerCase();
+    }
+    if (this.patch.uvTile !== undefined) {
+      const rx = Number(this.patch.uvTile?.[0]);
+      const ry = Number(this.patch.uvTile?.[1]);
+      if (!Number.isFinite(rx) || rx <= 0 || !Number.isFinite(ry) || ry <= 0) {
+        throw new Error('Repeat X / Y phải là số dương.');
+      }
+      this.patch.uvTile = [
+        round4(Math.max(0.01, Math.min(256, rx))),
+        round4(Math.max(0.01, Math.min(256, ry))),
+      ];
+    }
+    if (this.patch.textureAssetId !== undefined && this.patch.textureAssetId !== null) {
+      const tex = worldState.getAsset(this.patch.textureAssetId);
+      if (!tex || tex.type !== 'texture') {
+        throw new Error(`Texture không tồn tại: "${this.patch.textureAssetId}".`);
+      }
+    }
+
+    if (!this._plan) {
+      const targets = [];
+      for (const id of this.targetObjectIds) {
+        const obj = worldState.getObject(id);
+        if (!obj) throw new Error(`Object "${id}" không tồn tại.`);
+        const curRef = obj.materialRef || (obj.type === 'ground' ? obj.generator?.params?.materialId : null) || null;
+        targets.push({ kind: 'object', id, record: obj, currentMatRef: curRef, name: obj.name });
+      }
+      if (this.terrainId) {
+        const tr = worldState.getTerrain(this.terrainId);
+        if (!tr) throw new Error(`Terrain "${this.terrainId}" không tồn tại.`);
+        targets.push({ kind: 'terrain', id: tr.terrainId, record: tr, currentMatRef: tr.materialRef || null, name: tr.name });
+      }
+      if (this.terrainSetId) {
+        const ts = worldState.getTerrainTileSet(this.terrainSetId);
+        if (!ts) throw new Error(`TerrainTileSet "${this.terrainSetId}" không tồn tại.`);
+        targets.push({ kind: 'terrainSet', id: ts.terrainSetId, record: ts, currentMatRef: ts.materialRef || null, name: ts.name });
+      }
+
+      const refCountsInTargets = new Map();
+      for (const t of targets) {
+        if (t.currentMatRef) {
+          refCountsInTargets.set(t.currentMatRef, (refCountsInTargets.get(t.currentMatRef) || 0) + 1);
+        }
+      }
+
+      const applyPatchToMat = (matObj, { isTerrainTarget = false } = {}) => {
+        const next = deepClone(matObj);
+        if (this.patch.color !== undefined) next.color = this.patch.color;
+        if (this.patch.roughness !== undefined) next.roughness = this.patch.roughness;
+        if (this.patch.uvTile !== undefined) {
+          next.uvTile = [...this.patch.uvTile];
+        } else if (!Array.isArray(next.uvTile)) {
+          next.uvTile = isTerrainTarget ? [20, 20] : (this.defaultRepeat ? [...this.defaultRepeat] : [1, 1]);
+        }
+        if (this.patch.textureAssetId !== undefined) {
+          const maps = next.maps && typeof next.maps === 'object' ? { ...next.maps } : {};
+          maps.albedo = this.patch.textureAssetId
+            ? { textureAssetId: this.patch.textureAssetId, texCoord: 0 }
+            : null;
+          next.maps = maps;
+        }
+        return next;
+      };
+
+      const createdMaterials = [];
+      const updatedMatById = new Map();
+      const objectUpdates = [];
+      const terrainUpdates = [];
+      const tileSetUpdates = [];
+      const allocatedIds = new Set();
+
+      const allocMatId = () => {
+        let cand = worldState.generateMaterialId();
+        while (allocatedIds.has(cand) || worldState.hasAnyEntityId(cand)) {
+          const m = /^mat_(\d+)$/.exec(cand);
+          const n = m ? Number.parseInt(m[1], 10) + 1 : 1;
+          cand = `mat_${String(n).padStart(4, '0')}`;
+        }
+        allocatedIds.add(cand);
+        return cand;
+      };
+
+      for (const t of targets) {
+        const isTerrainTarget = t.kind !== 'object'
+          || t.record?.type === 'terrain'
+          || /^terrain/i.test(String(t.name || ''));
+        const curMat = t.currentMatRef ? worldState.getMaterial(t.currentMatRef) : null;
+        const canEditInPlace = Boolean(
+          curMat &&
+          !curMat.assetId &&
+          worldState.getMaterialUsageCount(curMat.materialId) <= (refCountsInTargets.get(t.currentMatRef) || 0)
+        );
+
+        let targetMatId;
+        if (canEditInPlace) {
+          targetMatId = curMat.materialId;
+          if (!updatedMatById.has(targetMatId)) {
+            updatedMatById.set(targetMatId, {
+              materialId: targetMatId,
+              before: deepClone(curMat),
+              after: applyPatchToMat(curMat, { isTerrainTarget }),
+            });
+          }
+        } else {
+          targetMatId = allocMatId();
+          const fallbackRep = this.defaultRepeat
+            ? [...this.defaultRepeat]
+            : (isTerrainTarget ? [20, 20] : [1, 1]);
+          const base = curMat
+            ? deepClone(curMat)
+            : {
+                color: this.defaultColor,
+                roughness: this.defaultRoughness,
+                metalness: 0.1,
+                uvTile: fallbackRep,
+                maps: { albedo: null },
+              };
+          delete base.assetId;
+          base.materialId = targetMatId;
+          base.name = `${t.name}_Mat`;
+          createdMaterials.push(applyPatchToMat(base, { isTerrainTarget }));
+        }
+
+        if (t.kind === 'object') {
+          const obj = t.record;
+          objectUpdates.push({
+            objectId: obj.objectId,
+            beforeMaterialRef: obj.materialRef ?? null,
+            afterMaterialRef: targetMatId,
+            prevMetadata: isAiObject(obj) ? deepClone(obj.metadata || {}) : undefined,
+            nextMetadata: isAiObject(obj) && !obj.metadata.generatedBy.edited
+              ? markMetadataEdited(obj.metadata)
+              : undefined,
+          });
+        } else if (t.kind === 'terrain') {
+          terrainUpdates.push({
+            terrainId: t.id,
+            beforeMaterialRef: t.record.materialRef ?? null,
+            afterMaterialRef: targetMatId,
+          });
+        } else if (t.kind === 'terrainSet') {
+          tileSetUpdates.push({
+            terrainSetId: t.id,
+            beforeMaterialRef: t.record.materialRef ?? null,
+            afterMaterialRef: targetMatId,
+          });
+        }
+      }
+
+      this._plan = {
+        createdMaterials,
+        updatedMaterials: [...updatedMatById.values()],
+        objectUpdates,
+        terrainUpdates,
+        tileSetUpdates,
+      };
+    }
+
+    runWorldTransaction(worldState, () => {
+      for (const mat of this._plan.createdMaterials) {
+        if (!worldState.hasMaterial(mat.materialId)) {
+          worldState._insertMaterial(mat);
+        }
+      }
+      for (const item of this._plan.updatedMaterials) {
+        worldState._patchMaterial(item.materialId, item.after);
+      }
+      for (const item of this._plan.objectUpdates) {
+        const patch = { materialRef: item.afterMaterialRef };
+        if (item.nextMetadata) patch.metadata = item.nextMetadata;
+        worldState._patchObject(item.objectId, patch);
+      }
+      for (const item of this._plan.terrainUpdates) {
+        worldState._patchTerrain(item.terrainId, { materialRef: item.afterMaterialRef });
+      }
+      for (const item of this._plan.tileSetUpdates) {
+        worldState._patchTerrainTileSet(item.terrainSetId, { materialRef: item.afterMaterialRef });
+      }
+    });
+
+    worldState.emit('assets:changed', { reason: 'details-material' });
+    worldState.emit('world:changed', {
+      reason: 'details-material',
+      objectIds: this.targetObjectIds,
+      terrainId: this.terrainId,
+      terrainSetId: this.terrainSetId,
+    });
+    return {
+      materialIds: [
+        ...this._plan.createdMaterials.map((m) => m.materialId),
+        ...this._plan.updatedMaterials.map((m) => m.materialId),
+      ],
+    };
+  }
+
+  undo(worldState) {
+    if (!this._plan) return;
+    runWorldTransaction(worldState, () => {
+      for (const item of this._plan.objectUpdates) {
+        const patch = { materialRef: item.beforeMaterialRef };
+        if (item.prevMetadata !== undefined) patch.metadata = item.prevMetadata;
+        worldState._patchObject(item.objectId, patch);
+      }
+      for (const item of this._plan.terrainUpdates) {
+        worldState._patchTerrain(item.terrainId, { materialRef: item.beforeMaterialRef });
+      }
+      for (const item of this._plan.tileSetUpdates) {
+        worldState._patchTerrainTileSet(item.terrainSetId, { materialRef: item.beforeMaterialRef });
+      }
+      for (const item of this._plan.updatedMaterials) {
+        worldState._patchMaterial(item.materialId, item.before);
+      }
+      for (const mat of this._plan.createdMaterials) {
+        worldState._removeMaterialById(mat.materialId);
+      }
+    });
+    worldState.emit('assets:changed', { reason: 'undo-details-material' });
+    worldState.emit('world:changed', {
+      reason: 'undo-details-material',
+      objectIds: this.targetObjectIds,
+      terrainId: this.terrainId,
+      terrainSetId: this.terrainSetId,
+    });
+  }
+}
+
 export class AssignObjectMaterialSlotsCommand {
   constructor({ objectId = null, objectIds = null, slotIndex = null, materialId = null, materialSlots = null } = {}) {
     this.label = 'Assign Material Slot';
@@ -3621,6 +3913,7 @@ export class CreateLightCommand {
     position = [0, 6, 0],
     rotation = [-45, 30, 0],
     zoneId = null,
+    castShadow = false,
     metadata = null,
   } = {}) {
     this.label = 'Create Light';
@@ -3631,6 +3924,7 @@ export class CreateLightCommand {
     this.position = [...position];
     this.rotation = [...rotation];
     this.zoneId = zoneId ?? null;
+    this.castShadow = Boolean(castShadow);
     this.metadata = metadata ? deepClone(metadata) : {};
     this._snapshot = null;
   }
@@ -3661,6 +3955,7 @@ export class CreateLightCommand {
         rotation: this.rotation.map((v) => round4(Number(v) || 0)),
         zoneId: resolvedZoneId,
         visible: true,
+        castShadow: Boolean(this.castShadow),
         metadata: deepClone(this.metadata || {}),
       };
     }
@@ -7364,6 +7659,48 @@ export class RelinkAssetsCommand {
       touched.push(prev.assetId);
     }
     worldState.emit('assets:changed', { reason: 'undo-relink-assets', assetIds: touched });
+  }
+}
+
+export class ImportMapPackageCommand {
+  constructor({
+    nextWorldData,
+    activeZoneId = null,
+    selection = [],
+    label = 'Import Map Package',
+  } = {}) {
+    this.label = label;
+    this.nextWorldData = deepClone(nextWorldData);
+    this.nextActiveZoneId = activeZoneId;
+    this.nextSelection = Array.isArray(selection) ? [...selection] : [];
+    this._beforeSnapshot = null;
+    this._beforeActiveZoneId = null;
+    this._beforeSelection = null;
+  }
+
+  execute(worldState) {
+    if (!this._beforeSnapshot) {
+      this._beforeSnapshot = worldState.serializeWorld();
+      this._beforeActiveZoneId = worldState.getActiveZoneId();
+      this._beforeSelection = worldState.getSelection();
+    }
+    return runWorldTransaction(worldState, () => {
+      worldState.replaceWorldData(this.nextWorldData, {
+        activeZoneId: this.nextActiveZoneId,
+        selection: this.nextSelection,
+        reason: 'import-map-package',
+      });
+      return true;
+    });
+  }
+
+  undo(worldState) {
+    if (!this._beforeSnapshot) return;
+    worldState.replaceWorldData(this._beforeSnapshot, {
+      activeZoneId: this._beforeActiveZoneId,
+      selection: this._beforeSelection,
+      reason: 'undo-import-map-package',
+    });
   }
 }
 

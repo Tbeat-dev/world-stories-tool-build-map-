@@ -181,6 +181,91 @@ export function ensureUv1ForAo(geometry) {
   }
 }
 
+function dominantBoxUvForPoint(x, y, z, nx, ny, nz, min, ex, ey, ez) {
+  const ax = Math.abs(nx);
+  const ay = Math.abs(ny);
+  const az = Math.abs(nz);
+  const px = (x - min.x) / ex;
+  const py = (y - min.y) / ey;
+  const pz = (z - min.z) / ez;
+  if (ax >= ay && ax >= az) return [pz, py];
+  if (ay >= ax && ay >= az) return [px, pz];
+  return [px, py];
+}
+
+/**
+ * Generates UVs using orthogonal box-projection when a geometry lacks `attributes.uv`.
+ * Returns true if UVs were generated, false if already present or invalid geometry.
+ */
+export function ensureBoxProjectionUv(geometry) {
+  const pos = geometry?.attributes?.position;
+  if (!pos || pos.count <= 0) return false;
+  if (geometry.attributes.uv && geometry.attributes.uv.count > 0) return false;
+
+  if (!geometry.boundingBox) geometry.computeBoundingBox();
+  const min = geometry.boundingBox?.min || new THREE.Vector3(0, 0, 0);
+  const size = new THREE.Vector3();
+  if (geometry.boundingBox) geometry.boundingBox.getSize(size);
+  const ex = Math.max(1e-4, size.x);
+  const ey = Math.max(1e-4, size.y);
+  const ez = Math.max(1e-4, size.z);
+
+  const count = pos.count;
+  const uvs = new Float32Array(count * 2);
+
+  if (!geometry.index && count >= 3) {
+    const triLimit = count - (count % 3);
+    for (let i = 0; i < triLimit; i += 3) {
+      const x0 = pos.getX(i), y0 = pos.getY(i), z0 = pos.getZ(i);
+      const x1 = pos.getX(i + 1), y1 = pos.getY(i + 1), z1 = pos.getZ(i + 1);
+      const x2 = pos.getX(i + 2), y2 = pos.getY(i + 2), z2 = pos.getZ(i + 2);
+      const ux = x1 - x0, uy = y1 - y0, uz = z1 - z0;
+      const vx = x2 - x0, vy = y2 - y0, vz = z2 - z0;
+      const nx = uy * vz - uz * vy;
+      const ny = uz * vx - ux * vz;
+      const nz = ux * vy - uy * vx;
+      const coords = [
+        dominantBoxUvForPoint(x0, y0, z0, nx, ny, nz, min, ex, ey, ez),
+        dominantBoxUvForPoint(x1, y1, z1, nx, ny, nz, min, ex, ey, ez),
+        dominantBoxUvForPoint(x2, y2, z2, nx, ny, nz, min, ex, ey, ez),
+      ];
+      for (let k = 0; k < 3; k += 1) {
+        uvs[(i + k) * 2] = coords[k][0];
+        uvs[(i + k) * 2 + 1] = coords[k][1];
+      }
+    }
+    for (let i = triLimit; i < count; i += 1) {
+      const [u, v] = dominantBoxUvForPoint(
+        pos.getX(i), pos.getY(i), pos.getZ(i),
+        0, 1, 0,
+        min, ex, ey, ez
+      );
+      uvs[i * 2] = u;
+      uvs[i * 2 + 1] = v;
+    }
+  } else {
+    if (!geometry.attributes.normal) geometry.computeVertexNormals();
+    const normAttr = geometry.attributes.normal;
+    for (let i = 0; i < count; i += 1) {
+      const nx = normAttr ? normAttr.getX(i) : 0;
+      const ny = normAttr ? normAttr.getY(i) : 1;
+      const nz = normAttr ? normAttr.getZ(i) : 0;
+      const [u, v] = dominantBoxUvForPoint(
+        pos.getX(i), pos.getY(i), pos.getZ(i),
+        nx, ny, nz,
+        min, ex, ey, ez
+      );
+      uvs[i * 2] = u;
+      uvs[i * 2 + 1] = v;
+    }
+  }
+
+  const uvAttr = new THREE.BufferAttribute(uvs, 2);
+  uvAttr.needsUpdate = true;
+  geometry.setAttribute('uv', uvAttr);
+  return true;
+}
+
 function applyUvTransformToTexture(tex, mapRef, matDef) {
   if (!tex) return tex;
   const tileX = Number(matDef?.uvTile?.[0]) || 1;
@@ -259,6 +344,12 @@ export async function buildThreePbrMaterial({
     mat.aoMap = null;
     mat.emissiveMap = null;
     mat.alphaMap = null;
+  } else if (
+    matDef?.maps &&
+    Object.prototype.hasOwnProperty.call(matDef.maps, 'albedo') &&
+    !norm.maps.albedo
+  ) {
+    mat.map = null;
   }
 
   const clonedTransformTextures = [];
@@ -290,8 +381,28 @@ export async function buildThreePbrMaterial({
     ]);
 
     if (albedo?.tex) {
-      mat.map = albedo.tex;
-      if (norm.alphaMode === 'MASK' && albedo.tex.userData?.textureParams?.alphaIsTransparency) {
+      let mapTex = albedo.tex;
+      const repX = norm.uvTile[0];
+      const repY = norm.uvTile[1];
+      if (
+        mapTex.colorSpace !== THREE.SRGBColorSpace ||
+        mapTex.wrapS !== THREE.RepeatWrapping ||
+        mapTex.wrapT !== THREE.RepeatWrapping ||
+        Math.abs((mapTex.repeat?.x ?? 1) - repX) > 1e-6 ||
+        Math.abs((mapTex.repeat?.y ?? 1) - repY) > 1e-6
+      ) {
+        if (!clonedTransformTextures.includes(mapTex)) {
+          mapTex = mapTex.clone();
+          clonedTransformTextures.push(mapTex);
+        }
+        mapTex.colorSpace = THREE.SRGBColorSpace;
+        mapTex.wrapS = THREE.RepeatWrapping;
+        mapTex.wrapT = THREE.RepeatWrapping;
+        mapTex.repeat.set(repX, repY);
+        mapTex.needsUpdate = true;
+      }
+      mat.map = mapTex;
+      if (norm.alphaMode === 'MASK' && mapTex.userData?.textureParams?.alphaIsTransparency) {
         mat.alphaTest = Math.max(0.05, norm.alphaCutoff || 0.5);
       }
     }

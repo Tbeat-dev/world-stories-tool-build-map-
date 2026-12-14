@@ -402,6 +402,15 @@ export class MenuBarController {
             label: 'Import Folder...',
             action: () => this.ui.el.btnImportFolder?.click(),
           },
+          {
+            label: 'Import Map Package…',
+            action: () => {
+              if (this.ui.el.inputImportMapPkg) {
+                this.ui.el.inputImportMapPkg.value = '';
+                this.ui.el.inputImportMapPkg.click();
+              }
+            },
+          },
           { sep: true },
           {
             label: 'Export world.json',
@@ -528,6 +537,13 @@ export class MenuBarController {
               this.ui.setAiPanelOpen(!this.ui.aiPanelOpen);
             },
           },
+          {
+            label: 'Lighting & Time',
+            checked: Boolean(this.ui.lightingPanelOpen),
+            action: () => {
+              this.ui.setLightingPanelOpen(!this.ui.lightingPanelOpen);
+            },
+          },
           { sep: true },
           {
             label: 'Float Details Panel',
@@ -538,6 +554,13 @@ export class MenuBarController {
             action: () => {
               this.ui.setAiPanelOpen(true);
               this.ui.dockManager?.floatPanel('ai-builder');
+            },
+          },
+          {
+            label: 'Float Lighting & Time',
+            action: () => {
+              this.ui.setLightingPanelOpen(true);
+              this.ui.dockManager?.floatPanel('lighting-time');
             },
           },
           {

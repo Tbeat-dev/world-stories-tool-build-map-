@@ -36,6 +36,7 @@ import { isAiObject, isEditedAiObject } from '../ai/provenance.js';
 import { isProceduralObject } from '../state.js';
 import { ICONS, STRINGS, resolveCssVarHex } from '../strings.js';
 import { getContentBlobFromIDB } from '../storage.js';
+import { renderMaterialSectionBody } from './detailsMaterial.js';
 
 const DETAILS_ACCORDION_KEY = 'tbeat_ue5_details_acc_v1';
 
@@ -52,6 +53,7 @@ export class DetailsController {
     this.accordionState = {
       transform: true,
       procedural: true,
+      material: true,
       rendering: true,
       asset: true,
       hierarchy: true,
@@ -552,8 +554,25 @@ export class DetailsController {
       if (audioAcc) body.appendChild(audioAcc);
     }
 
-    // 2. Rendering Section
     const isContainer = obj.type === 'group' || obj.type === 'building';
+    if (!isContainer) {
+      const matAcc = this._buildAccordion(
+        'material',
+        'Material',
+        (accBody) => {
+          renderMaterialSectionBody({
+            container: accBody,
+            ui,
+            ws,
+            objectIds: [obj.objectId],
+          });
+        },
+        { searchTerms: 'material base color map texture repeat x y roughness' }
+      );
+      if (matAcc) body.appendChild(matAcc);
+    }
+
+    // 2. Rendering Section
     const renAcc = this._buildAccordion(
       'rendering',
       'Rendering',
@@ -1256,6 +1275,26 @@ export class DetailsController {
       </div>
     `;
 
+    const nonContainerIds = selectedObjs
+      .filter((o) => o.type !== 'group' && o.type !== 'building')
+      .map((o) => o.objectId);
+    if (nonContainerIds.length > 0) {
+      const multiMatAcc = this._buildAccordion(
+        'material',
+        'Material',
+        (accBody) => {
+          renderMaterialSectionBody({
+            container: accBody,
+            ui,
+            ws,
+            objectIds: nonContainerIds,
+          });
+        },
+        { searchTerms: 'material base color map texture repeat x y roughness' }
+      );
+      if (multiMatAcc) body.appendChild(multiMatAcc);
+    }
+
     const visCheck = body.querySelector('#multi-visible');
     if (visCheck) visCheck.indeterminate = someVis && !allVis;
     const lockCheck = body.querySelector('#multi-locked');
@@ -1472,11 +1511,16 @@ export class DetailsController {
           </div>
         </div>
         <div style="display:flex;gap:4px;margin-top:6px;">
+          <button id="env-open-lt-btn" type="button" data-tooltip="Open Lighting &amp; Time Panel">Day/Night ☀</button>
           <button id="env-apply-btn" class="primary" type="button" style="flex:1;" data-tooltip="Apply Environment">Apply</button>
           <button id="env-reset-btn" class="icon-btn danger" type="button" data-tooltip="Reset Environment" aria-label="Reset Environment">${ICONS.refresh}</button>
         </div>
       </div>
     `;
+
+    card.querySelector('#env-open-lt-btn')?.addEventListener('click', () => {
+      ui.setLightingPanelOpen?.(true);
+    });
 
     const skyDrop = card.querySelector('#env-sky-drop');
     skyDrop?.addEventListener('dragover', (event) => {

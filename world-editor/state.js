@@ -115,6 +115,7 @@ export function migrateWorldToLatest(worldJson) {
       position: [...(l.position || [0, 6, 0])],
       rotation: [...(l.rotation || [-45, 30, 0])],
       visible: l.visible !== undefined ? Boolean(l.visible) : true,
+      ...(l.castShadow ? { castShadow: true } : {}),
       metadata: deepClone(l.metadata || {}),
     })),
     spawnPoints: (cloned.spawnPoints || []).map((s) => ({
@@ -149,10 +150,17 @@ export function migrateWorldToLatest(worldJson) {
       position: [...tr.position],
       heights: [...tr.heights],
       ...(Array.isArray(tr.layers) ? { layers: deepClone(tr.layers) } : {}),
+      ...(tr.materialRef ? { materialRef: tr.materialRef } : {}),
+      ...(tr.splatTextureAssetId ? { splatTextureAssetId: tr.splatTextureAssetId } : {}),
+      ...(Array.isArray(tr.splatRepeat) ? { splatRepeat: [...tr.splatRepeat] } : {}),
+      ...(tr.metadata && Object.keys(tr.metadata).length > 0 ? { metadata: deepClone(tr.metadata) } : {}),
     })),
     promptHistory: Array.isArray(cloned.promptHistory)
       ? deepClone(cloned.promptHistory).slice(0, MAX_PROMPT_HISTORY)
       : [],
+    ...(Array.isArray(cloned.cameraBookmarks) && cloned.cameraBookmarks.length > 0
+      ? { cameraBookmarks: deepClone(cloned.cameraBookmarks) }
+      : {}),
     ...(cloned.environment ? { environment: deepClone(cloned.environment) } : {}),
     objects: (cloned.objects || []).map((o) => {
       const objType = normalizeObjectType(o.type);
@@ -219,6 +227,7 @@ export class WorldState {
     this._instanceGroupCounter = 0;
     this._selectedInstance = null;
     this._promptHistory = [];
+    this._cameraBookmarks = [];
     this._environment = null;
     this._spatialIndex = new SpatialHashIndex({ cellSize: 256 });
 
@@ -467,6 +476,10 @@ export class WorldState {
     return deepClone(this._terrains.filter((t) => t.zoneId === zoneId));
   }
 
+  getCameraBookmarks() {
+    return deepClone(this._cameraBookmarks);
+  }
+
   // ---- Assets & Phase 5 Asset Catalog ----
   getAssets() {
     return deepClone(this._assets);
@@ -671,8 +684,11 @@ export class WorldState {
     for (const asset of this._assets) {
       if (asset.assetId === assetId) continue;
       if (asset.type === 'material') {
-        for (const mapRef of Object.values(asset.materialParams?.maps || {})) {
-          if (mapRef?.textureAssetId === assetId) count += 1;
+        const linkedInMaterials = this._materials.some((m) => m.assetId === asset.assetId);
+        if (!linkedInMaterials) {
+          for (const mapRef of Object.values(asset.materialParams?.maps || {})) {
+            if (mapRef?.textureAssetId === assetId) count += 1;
+          }
         }
       } else if (Array.isArray(asset.materialSlots)) {
         for (const slot of asset.materialSlots) {
@@ -681,16 +697,25 @@ export class WorldState {
       }
     }
     for (const tr of this._terrains) {
+      if (tr.materialRef === assetId) count += 1;
       for (const layer of tr.layers || []) {
         if (layer?.materialId === assetId) count += 1;
       }
     }
     for (const ts of this._terrainTileSets) {
+      if (ts.materialRef === assetId) count += 1;
       for (const layer of ts.layers || []) {
         if (layer?.materialId === assetId) count += 1;
       }
     }
-    if (this._environment?.sky?.textureAssetId === assetId || this._environment?.sky?.hdriAssetId === assetId) count += 1;
+    if (
+      this._environment?.sky?.textureAssetId === assetId ||
+      this._environment?.sky?.hdriAssetId === assetId ||
+      this._environment?.celestial?.moon?.textureAssetId === assetId ||
+      this._environment?.celestial?.stars?.milkyWayAssetId === assetId
+    ) {
+      count += 1;
+    }
     return count;
   }
 
@@ -725,11 +750,13 @@ export class WorldState {
     const ids = new Set([materialId, mat?.materialId, mat?.assetId].filter(Boolean));
     let count = this.getObjectsByMaterial(materialId).length;
     for (const tr of this._terrains) {
+      if (ids.has(tr.materialRef)) count += 1;
       for (const layer of tr.layers || []) {
         if (ids.has(layer?.materialId)) count += 1;
       }
     }
     for (const ts of this._terrainTileSets) {
+      if (ids.has(ts.materialRef)) count += 1;
       for (const layer of ts.layers || []) {
         if (ids.has(layer?.materialId)) count += 1;
       }
@@ -1134,6 +1161,7 @@ export class WorldState {
         position: [...l.position],
         rotation: [...(l.rotation || [-45, 30, 0])],
         visible: l.visible !== undefined ? Boolean(l.visible) : true,
+        ...(l.castShadow ? { castShadow: true } : {}),
         metadata: deepClone(l.metadata || {}),
       })),
       spawnPoints: this._spawnPoints.map((s) => ({
@@ -1168,9 +1196,14 @@ export class WorldState {
         position: [...tr.position],
         heights: [...tr.heights],
         ...(Array.isArray(tr.layers) ? { layers: deepClone(tr.layers) } : {}),
+        ...(tr.materialRef ? { materialRef: tr.materialRef } : {}),
+        ...(tr.splatTextureAssetId ? { splatTextureAssetId: tr.splatTextureAssetId } : {}),
+        ...(Array.isArray(tr.splatRepeat) ? { splatRepeat: [...tr.splatRepeat] } : {}),
+        ...(tr.metadata && Object.keys(tr.metadata).length > 0 ? { metadata: deepClone(tr.metadata) } : {}),
       })),
       promptHistory: deepClone(this._promptHistory),
       ...(this._environment ? { environment: deepClone(this._environment) } : {}),
+      ...(this._cameraBookmarks.length > 0 ? { cameraBookmarks: deepClone(this._cameraBookmarks) } : {}),
       objects: this._objects.map((o) => {
         const objType = normalizeObjectType(o.type);
         const isContainer = objType === 'group' || objType === 'building';
@@ -1553,6 +1586,7 @@ export class WorldState {
     if (patch.position !== undefined) t.position = [...patch.position];
     if (patch.rotation !== undefined) t.rotation = [...patch.rotation];
     if (patch.visible !== undefined) t.visible = Boolean(patch.visible);
+    if (patch.castShadow !== undefined) t.castShadow = Boolean(patch.castShadow);
     if (patch.metadata !== undefined) t.metadata = deepClone(patch.metadata);
     this._syncCounters();
     return true;
@@ -1611,6 +1645,10 @@ export class WorldState {
     if (patch.heights !== undefined) t.heights = [...patch.heights];
     if (patch.position !== undefined) t.position = [...patch.position];
     if (patch.layers !== undefined) t.layers = deepClone(patch.layers);
+    if (patch.materialRef !== undefined) {
+      if (patch.materialRef) t.materialRef = patch.materialRef;
+      else delete t.materialRef;
+    }
     this._syncCounters();
     return true;
   }
@@ -1620,6 +1658,10 @@ export class WorldState {
     if (!t) return false;
     if (patch.name !== undefined) t.name = patch.name;
     if (patch.layers !== undefined) t.layers = deepClone(patch.layers);
+    if (patch.materialRef !== undefined) {
+      if (patch.materialRef) t.materialRef = patch.materialRef;
+      else delete t.materialRef;
+    }
     if (patch.metadata !== undefined) t.metadata = deepClone(patch.metadata);
     const bounds = t.worldBounds || t.legacySource?.bounds;
     for (const key of getTerrainTileKeys(bounds, this.getCellSize(), [0, 0])) this._dirtyCellKeys.add(key);
@@ -1731,6 +1773,7 @@ export class WorldState {
       this._instanceIdCounter = 0;
       this._instanceGroupCounter = 0;
       this._promptHistory = [];
+      this._cameraBookmarks = [];
       this._environment = null;
       this._spatialIndex.setCellSize(256, []);
       this._selection = [];
@@ -1793,6 +1836,7 @@ export class WorldState {
     this._instanceGroups = this.isOpenWorld ? (migrated.instanceGroups || []).map((group) => createInstanceGroup(group)) : [];
     this._selectedInstance = null;
     this._promptHistory = deepClone(migrated.promptHistory || []);
+    this._cameraBookmarks = Array.isArray(migrated.cameraBookmarks) ? deepClone(migrated.cameraBookmarks) : [];
     this._environment = migrated.environment ? deepClone(migrated.environment) : null;
     this._objects = deepClone(migrated.objects || []);
     this._dirtyCellKeys.clear();

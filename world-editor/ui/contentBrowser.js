@@ -25,8 +25,7 @@ function assetFolder(asset) {
 }
 
 function isAssetDraggable(asset) {
-  return !asset?.type || asset.type === 'model' || asset.type === 'audio' ||
-    (asset.type === 'texture' && asset.usage === 'Panorama (bầu trời)');
+  return !asset?.type || asset.type === 'model' || asset.type === 'audio' || asset.type === 'texture';
 }
 
 export class ContentBrowserController {
@@ -232,6 +231,30 @@ export class ContentBrowserController {
         // Ignore storage errors
       }
     });
+
+    const panelAssets = this.el.panelAssets;
+    if (panelAssets) {
+      panelAssets.addEventListener('dragover', (e) => {
+        if (!e.dataTransfer?.types?.includes('Files')) return;
+        e.preventDefault();
+        if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+        panelAssets.classList.add('drop-active');
+      });
+      panelAssets.addEventListener('dragleave', (e) => {
+        if (!panelAssets.contains(e.relatedTarget)) {
+          panelAssets.classList.remove('drop-active');
+        }
+      });
+      panelAssets.addEventListener('drop', (e) => {
+        panelAssets.classList.remove('drop-active');
+        const files = Array.from(e.dataTransfer?.files || []);
+        const zipFile = files.find((f) => /\.(zip|tbeat)$/i.test(f.name || ''));
+        if (!zipFile) return;
+        e.preventDefault();
+        e.stopPropagation();
+        this.ui.openZipOrMapPackage?.(zipFile);
+      });
+    }
   }
 
   _bindDrawer() {

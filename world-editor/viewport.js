@@ -31,12 +31,15 @@ import { getHeightAt } from './ai/generators/heightQuery.js';
 import { buildInstanceMatrices, generateFoliageBrushInstances } from './instanceGroups.js';
 import { resolveRelativePath } from './folderImport.js';
 import { isProceduralType } from './state.js';
-import { getAssetBundleFromIDB } from './storage.js';
+import { getAssetBundleFromIDB, getContentBlobFromIDB } from './storage.js';
 import { EnvironmentRenderer } from './render/environment.js';
+import { computeMoonPosition, computeSunPosition } from './environment/celestial.js';
+import { computeBrazierFrameState, shouldEnableBrazierFireParticles } from './mapPackage/brazierLighting.js';
 import {
   buildThreePbrMaterial,
   computeMaterialDefinitionSignature,
   disposeCompiledPbrMaterial,
+  ensureBoxProjectionUv,
   ensureUv1ForAo,
   resolveMaterialRecord,
   resolveObjectSlotSignature,
@@ -372,6 +375,8 @@ export class Viewport {
     this.dropGhostRoot.name = 'DropGhostRoot';
     this.worldOriginRoot.add(this.dropGhostRoot);
 
+    this._initCelestialArcGizmo();
+
     const width = Math.max(container.clientWidth || 800, 1);
     const height = Math.max(container.clientHeight || 600, 1);
     const aspect = width / height;
@@ -432,7 +437,9 @@ export class Viewport {
     // Runtime state derived solely from WorldState
     this.object3DMap = new Map(); // objectId -> THREE.Group wrapper
     this.zoneHelperMap = new Map(); // zoneId -> THREE.Box3Helper
-    this.lightEntryMap = new Map(); // lightId -> { group, light, helper }
+    this.lightEntryMap = new Map(); // lightId -> { group, light, helper, glowSprite, lightDef }
+    this._brazierGlowTexture = null;
+    this._brazierManualBoost = 0;
     this.spawnMarkerMap = new Map(); // spawnId -> THREE.Group
     this.triggerHelperMap = new Map(); // triggerId -> { group, boxHelper, fillMesh }
     this.collisionHelperMap = new Map(); // objectId -> THREE.LineSegments
@@ -837,6 +844,9 @@ export class Viewport {
 
     this._onPointerDown = (e) => {
       if (e.button === 0) {
+        if (this._tryStartCelestialArcDrag(e.clientX, e.clientY)) {
+          return;
+        }
         this.pointerDownPos = { x: e.clientX, y: e.clientY };
         this._pointerDownAlt = Boolean(e.altKey);
         if (
@@ -860,6 +870,10 @@ export class Viewport {
     };
 
     this._onPointerMove = (e) => {
+      if (this._celestialArcDragging) {
+        this._dragCelestialArcToPointer(e.clientX, e.clientY);
+        return;
+      }
       if (this._marqueeStart && !this._rmbDown) {
         const dist = Math.hypot(e.clientX - this._marqueeStart.clientX, e.clientY - this._marqueeStart.clientY);
         if (dist > 5) {
@@ -887,6 +901,12 @@ export class Viewport {
     };
 
     this._onPointerUp = (e) => {
+      if (this._celestialArcDragging && e.button === 0) {
+        this._celestialArcDragging = false;
+        this.orbitControls.enabled = true;
+        this._needsRender = true;
+        return;
+      }
       if (e.button === 2 && this._rmbDown) {
         this._rmbDown = false;
         this._rmbLastPos = null;
@@ -1081,6 +1101,19 @@ export class Viewport {
       if (this.onCameraTick) {
         this.onCameraTick(this.camera.quaternion);
       }
+      const envAdvanced = this.environmentRenderer?.tick(dt, {
+        viewport: this,
+        isUnlit: this._shadingMode === 'unlit',
+      });
+      if (envAdvanced) this._needsRender = true;
+      if ((flyMoved || controlsMoved) && !envAdvanced) {
+        this.environmentRenderer?.updateCameraShadowAndIbl(this);
+      }
+      const hasBrazierClusters = this._hasBrazierLights();
+      if (hasBrazierClusters && (!this.isSoftwareGl || this._needsRender || flyMoved || controlsMoved || envAdvanced)) {
+        this._updateBrazierLights(now / 1000);
+        if (!this.isSoftwareGl) this._needsRender = true;
+      }
       if (
         !this.isSoftwareGl ||
         this._needsRender ||
@@ -1089,6 +1122,8 @@ export class Viewport {
         this.transformControls.dragging
       ) {
         this._needsRender = false;
+        this.environmentRenderer?.syncCamera(this.camera);
+        if (this._celestialArcVisible) this._updateCelestialArcGizmo();
         this.renderer.render(this.scene, this.camera);
       }
     };
@@ -1327,6 +1362,25 @@ export class Viewport {
     return target.toArray();
   }
 
+  focusCameraPose(position, target) {
+    const nextTarget = new THREE.Vector3(...this.toRenderPosition(target || [0, 0, 0]));
+    const nextPos = new THREE.Vector3(...this.toRenderPosition(position || [0, 12, 24]));
+    if (this.camera !== this.perspectiveCamera) {
+      this.camera = this.perspectiveCamera;
+      this._cameraPreset = 'perspective';
+      this.orbitControls.object = this.camera;
+      this.transformControls.camera = this.camera;
+    }
+    this.orbitControls.target.copy(nextTarget);
+    this.perspectiveCamera.position.copy(nextPos);
+    this.perspectiveCamera.up.set(0, 1, 0);
+    this.perspectiveCamera.lookAt(nextTarget);
+    this.perspectiveCamera.updateProjectionMatrix();
+    this.orbitControls.update();
+    this._needsRender = true;
+    return { position: nextPos.toArray(), target: nextTarget.toArray() };
+  }
+
   _computeTerrainHash() {
     const objs = this.worldState.getObjects ? this.worldState.getObjects() : [];
     const terrains = objs
@@ -1346,12 +1400,191 @@ export class Viewport {
   _syncEnvironment() {
     const env = this.worldState.getEnvironment ? this.worldState.getEnvironment() : null;
     const isUnlit = this._shadingMode === 'unlit';
-    this.environmentRenderer?.sync(env, isUnlit);
+    this.environmentRenderer?.sync(env, isUnlit, this);
     if (this._ambientLight) {
-      this._ambientLight.color.set(env?.ambientColor || '#dbeafe');
-      this._ambientLight.intensity = isUnlit ? 2.15 : Number(env?.ambient ?? 0.25);
+      if (env?.time || env?.tod || env?.celestial || env?.sky?.style) {
+        const vars = this.environmentRenderer?.getEnvVars?.();
+        this._ambientLight.color.set(vars?.ambientColor || '#dbeafe');
+        this._ambientLight.intensity = isUnlit ? 2.15 : Math.max(0.05, Number(vars?.ambient ?? 0.35) * 0.4);
+      } else {
+        this._ambientLight.color.set(env?.ambientColor || '#dbeafe');
+        this._ambientLight.intensity = isUnlit ? 2.15 : Number(env?.ambient ?? 0.25);
+      }
     }
     if (this._rimLight) this._rimLight.intensity = isUnlit ? 0 : 0.25;
+    if (this._celestialArcVisible) this._updateCelestialArcGizmo();
+  }
+
+  _initCelestialArcGizmo() {
+    this._celestialArcVisible = false;
+    this._celestialArcDragging = false;
+    this.celestialArcRoot = new THREE.Group();
+    this.celestialArcRoot.name = 'CelestialArcGizmoRoot';
+    this.celestialArcRoot.visible = false;
+
+    const sunPts = new Float32Array(49 * 3);
+    const sunArcGeo = new THREE.BufferGeometry();
+    sunArcGeo.setAttribute('position', new THREE.BufferAttribute(sunPts, 3));
+    this._sunArcLine = new THREE.Line(
+      sunArcGeo,
+      new THREE.LineBasicMaterial({ color: 0xfbbf24, transparent: true, opacity: 0.78, depthTest: false })
+    );
+    this._sunArcLine.renderOrder = 50;
+
+    const moonPts = new Float32Array(49 * 3);
+    const moonArcGeo = new THREE.BufferGeometry();
+    moonArcGeo.setAttribute('position', new THREE.BufferAttribute(moonPts, 3));
+    this._moonArcLine = new THREE.Line(
+      moonArcGeo,
+      new THREE.LineBasicMaterial({ color: 0x93c5fd, transparent: true, opacity: 0.55, depthTest: false })
+    );
+    this._moonArcLine.renderOrder = 50;
+
+    const handleGeo = new THREE.SphereGeometry(1, 16, 12);
+    this._sunArcHandle = new THREE.Mesh(
+      handleGeo,
+      new THREE.MeshBasicMaterial({ color: 0xfde047, depthTest: false })
+    );
+    this._sunArcHandle.renderOrder = 51;
+    this._moonArcHandle = new THREE.Mesh(
+      handleGeo,
+      new THREE.MeshBasicMaterial({ color: 0xbfdbfe, depthTest: false })
+    );
+    this._moonArcHandle.renderOrder = 51;
+
+    this.celestialArcRoot.add(this._sunArcLine, this._moonArcLine, this._sunArcHandle, this._moonArcHandle);
+    this.scene.add(this.celestialArcRoot);
+  }
+
+  setCelestialArcVisible(visible) {
+    this._celestialArcVisible = Boolean(visible);
+    if (this.celestialArcRoot) {
+      this.celestialArcRoot.visible = this._celestialArcVisible;
+      if (this._celestialArcVisible) this._updateCelestialArcGizmo();
+    }
+    this._needsRender = true;
+    return this._celestialArcVisible;
+  }
+
+  isCelestialArcVisible() {
+    return Boolean(this._celestialArcVisible);
+  }
+
+  _updateCelestialArcGizmo() {
+    if (!this.celestialArcRoot || !this._celestialArcVisible) return;
+    const env = this.worldState.getEnvironment?.() || {};
+    const timeCfg = env.time || {};
+    const radius = THREE.MathUtils.clamp(
+      this.camera.position.distanceTo(this.orbitControls.target) * 0.75,
+      14,
+      140
+    );
+    this.celestialArcRoot.position.copy(this.orbitControls.target);
+    const handleScale = Math.max(0.55, radius * 0.045);
+    this._sunArcHandle.scale.setScalar(handleScale);
+    this._moonArcHandle.scale.setScalar(handleScale * 0.8);
+
+    const sunPosAttr = this._sunArcLine.geometry.getAttribute('position');
+    const moonPosAttr = this._moonArcLine.geometry.getAttribute('position');
+    for (let i = 0; i <= 48; i += 1) {
+      const h = (i / 48) * 24;
+      const sun = computeSunPosition({
+        mode: timeCfg.mode || 'astronomical',
+        timeOfDay: h,
+        dayOfYear: timeCfg.dayOfYear ?? 172,
+        latitude: timeCfg.latitude ?? 21,
+        northOffset: timeCfg.northOffset ?? 0,
+        artistic: timeCfg.artistic || {},
+      });
+      const moon = computeMoonPosition({
+        mode: timeCfg.mode || 'astronomical',
+        timeOfDay: h,
+        dayOfYear: timeCfg.dayOfYear ?? 172,
+        latitude: timeCfg.latitude ?? 21,
+        northOffset: timeCfg.northOffset ?? 0,
+        artistic: timeCfg.artistic || {},
+        celestialMoon: env.celestial?.moon || {},
+      });
+      sunPosAttr.setXYZ(i, sun.dir[0] * radius, sun.dir[1] * radius, sun.dir[2] * radius);
+      moonPosAttr.setXYZ(i, moon.dir[0] * radius, moon.dir[1] * radius, moon.dir[2] * radius);
+    }
+    sunPosAttr.needsUpdate = true;
+    moonPosAttr.needsUpdate = true;
+
+    const vars = this.environmentRenderer?.getEnvVars?.();
+    if (vars?.sunDir) {
+      this._sunArcHandle.position.set(vars.sunDir[0] * radius, vars.sunDir[1] * radius, vars.sunDir[2] * radius);
+    }
+    if (vars?.moonDir) {
+      this._moonArcHandle.position.set(vars.moonDir[0] * radius, vars.moonDir[1] * radius, vars.moonDir[2] * radius);
+    }
+  }
+
+  _tryStartCelestialArcDrag(clientX, clientY) {
+    if (!this._celestialArcVisible || !this._sunArcHandle || !this.environmentRenderer?._hasPhase7b) return false;
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    const ndc = new THREE.Vector2(
+      ((clientX - rect.left) / Math.max(1, rect.width)) * 2 - 1,
+      -((clientY - rect.top) / Math.max(1, rect.height)) * 2 + 1
+    );
+    this.raycaster.setFromCamera(ndc, this.camera);
+    const hits = this.raycaster.intersectObject(this._sunArcHandle, false);
+    if (hits.length > 0) {
+      this._celestialArcDragging = true;
+      this.orbitControls.enabled = false;
+      this._marqueeStart = null;
+      this._marqueeActive = false;
+      return true;
+    }
+    return false;
+  }
+
+  _dragCelestialArcToPointer(clientX, clientY) {
+    if (!this._celestialArcDragging || !this.environmentRenderer) return;
+    const rect = this.renderer.domElement.getBoundingClientRect();
+    const ndc = new THREE.Vector2(
+      ((clientX - rect.left) / Math.max(1, rect.width)) * 2 - 1,
+      -((clientY - rect.top) / Math.max(1, rect.height)) * 2 + 1
+    );
+    this.raycaster.setFromCamera(ndc, this.camera);
+    const ray = this.raycaster.ray;
+    const env = this.worldState.getEnvironment?.() || {};
+    const timeCfg = env.time || {};
+    const radius = THREE.MathUtils.clamp(
+      this.camera.position.distanceTo(this.orbitControls.target) * 0.75,
+      14,
+      140
+    );
+    const origin = this.celestialArcRoot.position;
+    let bestHour = 12;
+    let bestDistSq = Infinity;
+    const samplePt = new THREE.Vector3();
+    for (let i = 0; i < 96; i += 1) {
+      const h = (i / 96) * 24;
+      const sun = computeSunPosition({
+        mode: timeCfg.mode || 'astronomical',
+        timeOfDay: h,
+        dayOfYear: timeCfg.dayOfYear ?? 172,
+        latitude: timeCfg.latitude ?? 21,
+        northOffset: timeCfg.northOffset ?? 0,
+        artistic: timeCfg.artistic || {},
+      });
+      samplePt.set(
+        origin.x + sun.dir[0] * radius,
+        origin.y + sun.dir[1] * radius,
+        origin.z + sun.dir[2] * radius
+      );
+      const d2 = ray.distanceSqToPoint(samplePt);
+      if (d2 < bestDistSq) {
+        bestDistSq = d2;
+        bestHour = h;
+      }
+    }
+    this.environmentRenderer.setPreviewTime(bestHour, {
+      viewport: this,
+      isUnlit: this._shadingMode === 'unlit',
+    });
+    this._needsRender = true;
   }
 
   setShadingMode(mode) {
@@ -1379,9 +1612,16 @@ export class Viewport {
         if (m && 'wireframe' in m) m.wireframe = isWire;
       }
     }
-    for (const mesh of this.terrainMeshMap.values()) {
-      if (mesh.material && 'wireframe' in mesh.material) {
-        mesh.material.wireframe = isWire;
+    for (const target of this.terrainMeshMap.values()) {
+      if (target.isGroup) {
+        if (target.userData._activeMaterial && 'wireframe' in target.userData._activeMaterial) {
+          target.userData._activeMaterial.wireframe = isWire;
+        }
+        for (const ch of target.children) {
+          if (ch.material && 'wireframe' in ch.material) ch.material.wireframe = isWire;
+        }
+      } else if (target.material && 'wireframe' in target.material) {
+        target.material.wireframe = isWire;
       }
     }
     for (const mesh of this.terrainTileMeshMap.values()) {
@@ -1414,7 +1654,7 @@ export class Viewport {
     }
     let pt = null;
     if (terrainMeshes.length > 0) {
-      const hits = this.raycaster.intersectObjects(terrainMeshes, false);
+      const hits = this.raycaster.intersectObjects(terrainMeshes, true);
       if (hits.length > 0) {
         pt = this.toWorldPosition(hits[0].point);
       }
@@ -2497,6 +2737,9 @@ export class Viewport {
     const missing = [];
     for (const asset of assets) {
       if (this.runtimeAssetBundles.has(asset.assetId)) continue;
+      if (asset.type === 'material' || String(asset.path || '').startsWith('asset://material/')) {
+        continue;
+      }
 
       try {
         const idbBundle = await getAssetBundleFromIDB(asset.assetId);
@@ -2515,11 +2758,31 @@ export class Viewport {
         console.warn('[Viewport] Lỗi đọc IndexedDB asset:', err);
       }
 
-      try {
-        const resp = await fetch(asset.path, { method: 'HEAD' });
-        if (resp.ok) continue;
-      } catch {
-        // Fallback check failed
+      const rawPath = String(asset.path || '');
+      const contentHash =
+        asset.hash ||
+        (rawPath.startsWith('asset://sha256/') ? rawPath.slice('asset://sha256/'.length).trim() : null);
+      if (contentHash) {
+        try {
+          const blobRec = await getContentBlobFromIDB(contentHash);
+          if (blobRec?.blob) continue;
+        } catch (err) {
+          console.warn('[Viewport] Lỗi đọc contentBlob từ IndexedDB:', err);
+        }
+      }
+
+      if (/^[a-z][a-z0-9+.-]*:\/\//i.test(rawPath) && !/^https?:\/\//i.test(rawPath)) {
+        missing.push(asset);
+        continue;
+      }
+
+      if (rawPath) {
+        try {
+          const resp = await fetch(rawPath, { method: 'HEAD' });
+          if (resp.ok) continue;
+        } catch {
+          // Fallback check failed
+        }
       }
 
       missing.push(asset);
@@ -2704,11 +2967,65 @@ export class Viewport {
         return;
       }
 
+      const currentObj = this.worldState.getObject(wrapper.userData.objectId);
+      const glbNodeNames = Array.isArray(currentObj?.metadata?.glbNodeNames) ? currentObj.metadata.glbNodeNames : null;
       const cloned = cloneTemplate(template);
-      cloned.userData.objectId = wrapper.userData.objectId;
-      cloned.userData.assetId = asset.assetId;
+      let modelRoot = cloned;
+
+      if (glbNodeNames && glbNodeNames.length > 0) {
+        const wanted = new Set(glbNodeNames.map((n) => String(n)));
+        const pivot = Array.isArray(currentObj?.metadata?.glbWorldPivot)
+          ? currentObj.metadata.glbWorldPivot
+          : [0, 0, 0];
+        const invPivot = new THREE.Matrix4().makeTranslation(-Number(pivot[0]) || 0, -Number(pivot[1]) || 0, -Number(pivot[2]) || 0);
+        cloned.updateMatrixWorld(true);
+
+        const matchedMeshes = [];
+        cloned.traverse((node) => {
+          if (!node.isMesh) return;
+          let cur = node;
+          let hit = false;
+          while (cur && cur !== cloned) {
+            if (cur.name && wanted.has(cur.name)) {
+              hit = true;
+              break;
+            }
+            cur = cur.parent;
+          }
+          if (hit) matchedMeshes.push(node);
+        });
+
+        if (matchedMeshes.length > 0) {
+          const extracted = new THREE.Group();
+          extracted.name = currentObj.name || 'SanctumPart';
+          const ownedMaterials = [];
+          const isBrazier = currentObj?.metadata?.structureKind === 'brazier';
+          const relMat = new THREE.Matrix4();
+
+          for (const mesh of matchedMeshes) {
+            relMat.multiplyMatrices(invPivot, mesh.matrixWorld);
+            extracted.add(mesh);
+            relMat.decompose(mesh.position, mesh.quaternion, mesh.scale);
+            if (isBrazier && mesh.material && !Array.isArray(mesh.material)) {
+              const matName = String(mesh.material.name || mesh.name || '').toLowerCase();
+              const hasEmissive = mesh.material.emissive && mesh.material.emissive.getHex() > 0;
+              if (hasEmissive || /ember|flame|fire|coal|glow/.test(matName)) {
+                const copy = mesh.material.clone();
+                if (copy.emissive && copy.emissive.getHex() === 0) copy.emissive.setHex(0xff7b24);
+                mesh.material = copy;
+                ownedMaterials.push(copy);
+              }
+            }
+          }
+          if (ownedMaterials.length > 0) extracted.userData.ownedMaterials = ownedMaterials;
+          modelRoot = extracted;
+        }
+      }
+
+      modelRoot.userData.objectId = wrapper.userData.objectId;
+      modelRoot.userData.assetId = asset.assetId;
       const isWire = this._shadingMode === 'wireframe';
-      cloned.traverse((node) => {
+      modelRoot.traverse((node) => {
         node.userData.objectId = wrapper.userData.objectId;
         node.userData.assetId = asset.assetId;
         if (isWire && node.isMesh && node.material) {
@@ -2718,11 +3035,13 @@ export class Viewport {
           }
         }
       });
-      wrapper.userData.modelRoot = cloned;
-      wrapper.add(cloned);
-      const currentObj = this.worldState.getObject(wrapper.userData.objectId);
+      wrapper.userData.modelRoot = modelRoot;
+      wrapper.add(modelRoot);
       if (currentObj) {
         this._applyObjectMaterialOverride(wrapper, currentObj);
+        if (currentObj?.metadata?.structureKind === 'brazier') {
+          this._updateBrazierLights((performance.now() || 0) / 1000);
+        }
       }
 
       if (
@@ -2879,6 +3198,7 @@ export class Viewport {
         return;
       }
       for (const item of results) {
+        ensureBoxProjectionUv(item.node.geometry);
         if (item.needsUv1) ensureUv1ForAo(item.node.geometry);
         item.node.material = item.mats;
       }
@@ -2945,7 +3265,8 @@ export class Viewport {
         !obj.visible ||
         !this.worldState.isLayerVisible(obj.layerId) ||
         selectionSet.has(obj.objectId) ||
-        parentIds.has(obj.objectId)
+        parentIds.has(obj.objectId) ||
+        (Array.isArray(obj.metadata?.glbNodeNames) && obj.metadata.glbNodeNames.length > 0)
       ) {
         continue;
       }
@@ -3069,6 +3390,7 @@ export class Viewport {
                 ))
               ).then((compiledArr) => {
                 if (this._disposed || this._instancedBatchGen !== batchGen) return;
+                ensureBoxProjectionUv(part.geometry);
                 if (defs.some((d) => Boolean(d?.maps?.ao))) ensureUv1ForAo(part.geometry);
                 imesh.material = compiledArr;
                 this._needsRender = true;
@@ -3090,6 +3412,7 @@ export class Viewport {
                   disposeCompiledPbrMaterial(compiled);
                   return;
                 }
+                ensureBoxProjectionUv(part.geometry);
                 if (def.maps?.ao) ensureUv1ForAo(part.geometry);
                 this._instancedBatchMaterials.push(compiled);
                 imesh.material = compiled;
@@ -3308,7 +3631,7 @@ export class Viewport {
         const group = job.group;
         const mesh = new THREE.InstancedMesh(part.geometry, part.material, 0);
         mesh.count = 0;
-        mesh.castShadow = !this.isSoftwareGl;
+        mesh.castShadow = (group.castShadow !== false) && !this.isSoftwareGl;
         mesh.receiveShadow = true;
         mesh.userData.assetId = group.assetId;
         mesh.userData.instanceGroupId = group.groupId;
@@ -3345,14 +3668,21 @@ export class Viewport {
         const startIndex = job.nextWorkerIndex || 0;
         const chunkCount = Math.min(1024, group.count - startIndex);
         const transforms = group.transforms.slice(startIndex * 8, (startIndex + chunkCount) * 8);
+        const tilts = group.tilts ? group.tilts.slice(startIndex * 2, (startIndex + chunkCount) * 2) : null;
+        const tintColors = group.tintColors ? group.tintColors.slice(startIndex * 3, (startIndex + chunkCount) * 3) : null;
+        const transfers = [transforms.buffer];
+        if (tilts) transfers.push(tilts.buffer);
+        if (tintColors) transfers.push(tintColors.buffer);
         worker.postMessage({
           generation: job.generation,
           groupId: group.groupId,
           transforms,
+          tilts,
+          tintColors,
           includeColors: job.tintEnabled,
           startIndex,
           totalCount: group.count,
-        }, [transforms.buffer]);
+        }, transfers);
       } catch (error) {
         this._foliageBuildPending.delete(key);
         this._removeFoliageJobMeshes(job);
@@ -3374,7 +3704,7 @@ export class Viewport {
       this._foliageBuildStats.peakFrameMs = Math.max(this._foliageBuildStats.peakFrameMs, elapsedMs);
       this._foliageBuildStats.peakSetupMs = Math.max(this._foliageBuildStats.peakSetupMs, setupMs);
     }
-    return false;
+    return changed;
   }
 
   _ensureFoliageBuildWorker() {
@@ -3505,7 +3835,7 @@ export class Viewport {
           const mesh = new THREE.InstancedMesh(part.geometry, part.material, 0);
           mesh.instanceMatrix = job.instanceMatrix;
           mesh.count = 0;
-          mesh.castShadow = !this.isSoftwareGl;
+          mesh.castShadow = (group.castShadow !== false) && !this.isSoftwareGl;
           mesh.receiveShadow = true;
           mesh.userData.assetId = group.assetId;
           mesh.userData.instanceGroupId = group.groupId;
@@ -3530,7 +3860,6 @@ export class Viewport {
       }
       frameSetupMs += performance.now() - setupStart;
       const instanceMatrices = job.instanceMatrix.array;
-      const color = job.tintEnabled ? new THREE.Color() : null;
       const colorAttributes = job.tintEnabled ? job.meshes.map(({ mesh }) => {
         if (!mesh.instanceColor) {
           mesh.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(group.count * 3), 3);
@@ -3538,53 +3867,21 @@ export class Viewport {
         return mesh.instanceColor.array;
       }) : [];
       const fillStart = performance.now();
-      for (let localIndex = 0; localIndex < count; localIndex += 1) {
-        const index = startIndex + localIndex;
-        const offset = index * 8;
-        const x = group.transforms[offset];
-        const y = group.transforms[offset + 1];
-        const z = group.transforms[offset + 2];
-        job.minY = Math.min(job.minY, y);
-        job.maxY = Math.max(job.maxY, y);
-        const yaw = group.transforms[offset + 3];
-        const sx = group.transforms[offset + 4];
-        const sy = group.transforms[offset + 5];
-        const sz = group.transforms[offset + 6];
-        job.maxScale = Math.max(job.maxScale, Math.abs(sx), Math.abs(sy), Math.abs(sz));
-        const cosine = Math.cos(yaw);
-        const sine = Math.sin(yaw);
-        const row0x = cosine * sx;
-        const row0z = sine * sz;
-        const row1y = sy;
-        const row2x = -sine * sx;
-        const row2z = cosine * sz;
-        const out = index * 16;
-        instanceMatrices[out] = row0x;
-        instanceMatrices[out + 1] = 0;
-        instanceMatrices[out + 2] = row2x;
-        instanceMatrices[out + 3] = 0;
-        instanceMatrices[out + 4] = 0;
-        instanceMatrices[out + 5] = row1y;
-        instanceMatrices[out + 6] = 0;
-        instanceMatrices[out + 7] = 0;
-        instanceMatrices[out + 8] = row0z;
-        instanceMatrices[out + 9] = 0;
-        instanceMatrices[out + 10] = row2z;
-        instanceMatrices[out + 11] = 0;
-        instanceMatrices[out + 12] = x;
-        instanceMatrices[out + 13] = y;
-        instanceMatrices[out + 14] = z;
-        instanceMatrices[out + 15] = 1;
-        if (job.tintEnabled) {
-          const hue = group.transforms[offset + 7];
-          color.setHSL(hue || 0.12, 0.78, 0.6);
-          if (hue === 0) color.setRGB(1, 1, 1);
-          const colorOffset = index * 3;
-          for (const colors of colorAttributes) {
-            colors[colorOffset] = color.r;
-            colors[colorOffset + 1] = color.g;
-            colors[colorOffset + 2] = color.b;
-          }
+      const transformsChunk = group.transforms.subarray(startIndex * 8, (startIndex + count) * 8);
+      const tiltsChunk = group.tilts ? group.tilts.subarray(startIndex * 2, (startIndex + count) * 2) : null;
+      const tintColorsChunk = group.tintColors ? group.tintColors.subarray(startIndex * 3, (startIndex + count) * 3) : null;
+      const built = buildInstanceMatrices(transformsChunk, {
+        includeColors: job.tintEnabled,
+        tilts: tiltsChunk,
+        tintColors: tintColorsChunk,
+      });
+      instanceMatrices.set(built.matrices, startIndex * 16);
+      job.minY = Math.min(job.minY, built.minY);
+      job.maxY = Math.max(job.maxY, built.maxY);
+      job.maxScale = Math.max(job.maxScale, built.maxScale);
+      if (job.tintEnabled && built.colors) {
+        for (const colors of colorAttributes) {
+          colors.set(built.colors, startIndex * 3);
         }
       }
       frameFillMs += performance.now() - fillStart;
@@ -3782,7 +4079,7 @@ export class Viewport {
       this.camera.updateMatrixWorld(true);
       this.raycaster.setFromCamera(ndc, this.camera);
       const meshes = [...this.terrainMeshMap.values(), ...this.terrainTileMeshMap.values()];
-      const hit = meshes.length ? this.raycaster.intersectObjects(meshes, false)[0] : null;
+      const hit = meshes.length ? this.raycaster.intersectObjects(meshes, true)[0] : null;
       if (hit) return this.toWorldPosition(hit.point);
       const planeHit = new THREE.Vector3();
       const plane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
@@ -3897,7 +4194,7 @@ export class Viewport {
       this.raycaster.setFromCamera(ndc, this.camera);
       const meshes = [...this.terrainMeshMap.values(), ...this.terrainTileMeshMap.values()];
       if (meshes.length === 0) return null;
-      const hits = this.raycaster.intersectObjects(meshes, false);
+      const hits = this.raycaster.intersectObjects(meshes, true);
       if (!hits[0]) return null;
       return { ...hits[0], point: this.toWorldPosition(hits[0].point) };
     };
@@ -3937,12 +4234,16 @@ export class Viewport {
       const localX = hit.point.x - cx;
       const localZ = hit.point.z - cz;
       const grid = this._brushStroke.currentGrid;
-      const posAttr = mesh.geometry.attributes.position;
+      const minIx = Math.max(0, Math.floor(((localX - radius + ter.width * 0.5) / ter.width) * (res - 1)));
+      const maxIx = Math.min(res - 1, Math.ceil(((localX + radius + ter.width * 0.5) / ter.width) * (res - 1)));
+      const minIz = Math.max(0, Math.floor(((localZ - radius + ter.depth * 0.5) / ter.depth) * (res - 1)));
+      const maxIz = Math.min(res - 1, Math.ceil(((localZ + radius + ter.depth * 0.5) / ter.depth) * (res - 1)));
 
+      const posAttr = mesh.userData?.isChunkedTerrain ? null : mesh.geometry?.attributes?.position;
       let touchedAny = false;
-      for (let iz = 0; iz < res; iz += 1) {
+      for (let iz = minIz; iz <= maxIz; iz += 1) {
         const vz = -ter.depth * 0.5 + (iz / (res - 1)) * ter.depth;
-        for (let ix = 0; ix < res; ix += 1) {
+        for (let ix = minIx; ix <= maxIx; ix += 1) {
           const vx = -ter.width * 0.5 + (ix / (res - 1)) * ter.width;
           const dx = vx - localX;
           const dz = vz - localZ;
@@ -3965,15 +4266,19 @@ export class Viewport {
               this._brushStroke.initialValues.set(idx, prevH);
             }
             grid[idx] = nextH;
-            posAttr.setZ(idx, nextH);
+            if (posAttr) posAttr.setZ(idx, nextH);
             touchedAny = true;
           }
         }
       }
 
       if (touchedAny) {
-        posAttr.needsUpdate = true;
-        mesh.geometry.computeVertexNormals();
+        if (mesh.userData?.isChunkedTerrain) {
+          this._syncChunkedTerrainRegion(mesh, grid, res, ter.width, ter.depth, minIx, maxIx, minIz, maxIz);
+        } else if (posAttr) {
+          posAttr.needsUpdate = true;
+          mesh.geometry.computeVertexNormals();
+        }
         this._brushCursor.position.set(hit.point.x, hit.point.y + 0.08, hit.point.z);
         this._brushCursor.position.y = baseY + (hit.point.y - baseY) + 0.08;
         this._needsRender = true;
@@ -4096,6 +4401,117 @@ export class Viewport {
     return this.zoneHelperMap.get(zoneId) || null;
   }
 
+  _getBrazierGlowTexture() {
+    if (this._brazierGlowTexture) return this._brazierGlowTexture;
+    const canvas = document.createElement('canvas');
+    canvas.width = 128;
+    canvas.height = 128;
+    const ctx = canvas.getContext('2d');
+    const grad = ctx.createRadialGradient(64, 64, 2, 64, 64, 62);
+    grad.addColorStop(0.0, 'rgba(255, 240, 196, 1.0)');
+    grad.addColorStop(0.28, 'rgba(255, 162, 56, 0.85)');
+    grad.addColorStop(0.65, 'rgba(255, 96, 24, 0.30)');
+    grad.addColorStop(1.0, 'rgba(255, 72, 12, 0.0)');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, 128, 128);
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.needsUpdate = true;
+    this._brazierGlowTexture = tex;
+    return tex;
+  }
+
+  _hasBrazierLights() {
+    for (const entry of this.lightEntryMap.values()) {
+      if (entry.lightDef?.metadata?.brazierCluster) return true;
+    }
+    return false;
+  }
+
+  setBrazierManualGlow(enabled) {
+    this._brazierManualBoost = enabled ? 1 : 0;
+    this._updateBrazierLights((performance.now() || 0) / 1000);
+    this._needsRender = true;
+    return Boolean(this._brazierManualBoost);
+  }
+
+  getBrazierManualGlow() {
+    return Boolean(this._brazierManualBoost);
+  }
+
+  _updateBrazierLights(timeSec = 0) {
+    const brazierEntries = [];
+    for (const entry of this.lightEntryMap.values()) {
+      if (entry.lightDef?.metadata?.brazierCluster) brazierEntries.push(entry);
+    }
+    if (brazierEntries.length === 0) return false;
+
+    const nightFactor = Number(this.environmentRenderer?.getEnvVars?.()?.night ?? 0) || 0;
+    const env = this.worldState.getEnvironment ? this.worldState.getEnvironment() : null;
+    const effectiveQuality = this.environmentRenderer?._resolveEffectiveQuality?.(env, this) ?? env?.quality ?? 'auto';
+    const fireParticlesEnabled = shouldEnableBrazierFireParticles({
+      quality: effectiveQuality,
+      isSoftwareGl: this.isSoftwareGl,
+      shadingMode: this._shadingMode,
+    });
+    const frameState = computeBrazierFrameState({
+      lights: brazierEntries.map((e) => e.lightDef),
+      cameraPosition: [this.camera.position.x, this.camera.position.y, this.camera.position.z],
+      nightFactor,
+      manualBoost: this._brazierManualBoost,
+      timeSec,
+      maxActiveLights: 4,
+    });
+
+    for (const entry of brazierEntries) {
+      const def = entry.lightDef;
+      const st = frameState.perLight.get(def.lightId);
+      if (!st) continue;
+      entry.light.visible = st.isLightActive && this._shadingMode !== 'unlit';
+      entry.light.intensity = st.lightIntensity;
+      const basePos = def.position || [0, 2, 0];
+      if (entry.glowSprite) {
+        entry.glowSprite.visible = def.visible !== false && this._shadingMode !== 'wireframe';
+        entry.glowSprite.material.opacity = st.spriteOpacity;
+        entry.glowSprite.scale.setScalar(st.spriteScale);
+        entry.glowSprite.position.set(...basePos);
+      }
+      if (Array.isArray(entry.fireSprites)) {
+        const seedOffset = Number(def.metadata?.brazierIndex) || 0;
+        for (let k = 0; k < entry.fireSprites.length; k += 1) {
+          const sp = entry.fireSprites[k];
+          if (!fireParticlesEnabled || def.visible === false) {
+            sp.visible = false;
+            continue;
+          }
+          sp.visible = true;
+          const phase = timeSec * (3.2 + k * 0.9) + seedOffset * 1.7 + k * 2.1;
+          const life = (phase % 1 + 1) % 1;
+          sp.position.set(
+            (Number(basePos[0]) || 0) + Math.sin(phase * 1.3) * (0.09 + k * 0.03),
+            (Number(basePos[1]) || 0) + 0.08 + life * 0.55,
+            (Number(basePos[2]) || 0) + Math.cos(phase * 1.1) * (0.09 + k * 0.03)
+          );
+          const flameScale = (0.58 - k * 0.1) * (1 - life * 0.55) * (0.85 + 0.25 * frameState.nightMix);
+          sp.scale.setScalar(Math.max(0.12, flameScale));
+          sp.material.opacity = (1 - life) * st.spriteOpacity * 0.85;
+        }
+      }
+      const linkedId = def.metadata?.linkedObjectId;
+      const wrapper = linkedId ? this.object3DMap.get(linkedId) : null;
+      const modelRoot = wrapper?.userData?.modelRoot;
+      if (modelRoot) {
+        modelRoot.traverse((node) => {
+          if (!node.isMesh || !node.material || Array.isArray(node.material)) return;
+          if ('emissiveIntensity' in node.material && node.material.emissive?.getHex?.() > 0) {
+            node.material.emissiveIntensity = st.emissiveIntensity;
+          }
+        });
+      }
+    }
+    return true;
+  }
+
   syncLights() {
     const lights = this.worldState.getLights ? this.worldState.getLights() : [];
     const activeIds = new Set(lights.map((l) => l.lightId));
@@ -4103,6 +4519,8 @@ export class Viewport {
     for (const [lightId, entry] of this.lightEntryMap.entries()) {
       if (!activeIds.has(lightId)) {
         this.lightRoot.remove(entry.group);
+        if (entry.glowSprite) entry.glowSprite.material?.dispose?.();
+        if (Array.isArray(entry.fireSprites)) entry.fireSprites.forEach((sp) => sp.material?.dispose?.());
         if (entry.helper && typeof entry.helper.dispose === 'function') entry.helper.dispose();
         if (entry.light && typeof entry.light.dispose === 'function') entry.light.dispose();
         this.lightEntryMap.delete(lightId);
@@ -4110,10 +4528,13 @@ export class Viewport {
     }
 
     for (const l of lights) {
+      const isBrazier = Boolean(l.metadata?.brazierCluster);
       let entry = this.lightEntryMap.get(l.lightId);
-      if (!entry || entry.kind !== l.kind) {
+      if (!entry || entry.kind !== l.kind || Boolean(entry.isBrazier) !== isBrazier) {
         if (entry) {
           this.lightRoot.remove(entry.group);
+          if (entry.glowSprite) entry.glowSprite.material?.dispose?.();
+          if (Array.isArray(entry.fireSprites)) entry.fireSprites.forEach((sp) => sp.material?.dispose?.());
           if (entry.helper?.dispose) entry.helper.dispose();
           if (entry.light?.dispose) entry.light.dispose();
         }
@@ -4121,6 +4542,8 @@ export class Viewport {
         grp.userData.lightId = l.lightId;
         let light;
         let helper = null;
+        let glowSprite = null;
+        let fireSprites = null;
         const col = new THREE.Color(l.color || '#fff4d6');
         if (l.kind === 'directional') {
           light = new THREE.DirectionalLight(col, l.intensity);
@@ -4135,26 +4558,72 @@ export class Viewport {
           helper = new THREE.Mesh(geo, mat);
           grp.add(helper);
         } else {
-          light = new THREE.PointLight(col, l.intensity, 45);
+          light = isBrazier
+            ? new THREE.PointLight(col, l.intensity, 28, 2)
+            : new THREE.PointLight(col, l.intensity, 45);
           grp.add(light);
-          helper = new THREE.PointLightHelper(light, 0.55, 0xfacc15);
+          helper = new THREE.PointLightHelper(light, isBrazier ? 0.35 : 0.55, isBrazier ? 0xff9436 : 0xfacc15);
           grp.add(helper);
+          if (isBrazier) {
+            const glowTex = this._getBrazierGlowTexture();
+            const glowMat = new THREE.SpriteMaterial({
+              map: glowTex,
+              color: new THREE.Color('#ffaa44'),
+              blending: THREE.AdditiveBlending,
+              transparent: true,
+              depthWrite: false,
+              opacity: 0.45,
+            });
+            glowSprite = new THREE.Sprite(glowMat);
+            glowSprite.scale.setScalar(1.35);
+            grp.add(glowSprite);
+
+            fireSprites = ['#ffe08a', '#ff9b3d', '#ff6422'].map((tintHex) => {
+              const spMat = new THREE.SpriteMaterial({
+                map: glowTex,
+                color: new THREE.Color(tintHex),
+                blending: THREE.AdditiveBlending,
+                transparent: true,
+                depthWrite: false,
+                opacity: 0.5,
+              });
+              const sp = new THREE.Sprite(spMat);
+              sp.scale.setScalar(0.5);
+              grp.add(sp);
+              return sp;
+            });
+          }
         }
         this.lightRoot.add(grp);
-        entry = { kind: l.kind, group: grp, light, helper };
+        entry = { kind: l.kind, isBrazier, group: grp, light, helper, glowSprite, fireSprites, lightDef: l };
         this.lightEntryMap.set(l.lightId, entry);
       }
 
+      entry.lightDef = l;
       entry.light.color.set(l.color || '#fff4d6');
       entry.light.intensity = Number(l.intensity ?? 1);
+      if (l.kind !== 'ambient') {
+        entry.light.castShadow = isBrazier
+          ? false
+          : Boolean(l.castShadow) && !this.isSoftwareGl && this._shadingMode !== 'unlit';
+        if (entry.light.shadow) {
+          if (entry.light.shadow.mapSize.width !== 512) {
+            entry.light.shadow.mapSize.set(512, 512);
+          }
+          entry.light.shadow.bias = -0.0005;
+        }
+      }
       if (l.kind === 'ambient') {
         entry.helper?.position.set(...(l.position || [0, 4, 0]));
         entry.helper?.material?.color?.set(l.color || '#fff4d6');
       } else {
         entry.light.position.set(...(l.position || [0, 6, 0]));
+        if (entry.glowSprite) entry.glowSprite.position.set(...(l.position || [0, 2, 0]));
         if (entry.helper?.update) entry.helper.update();
       }
     }
+    this.environmentRenderer?.reapplyBindings?.(this);
+    this._updateBrazierLights((performance.now() || 0) / 1000);
   }
 
   syncSpawnPoints() {
@@ -4305,7 +4774,11 @@ export class Viewport {
   _disposeTerrainMeshBlendResources(mesh) {
     if (!mesh) return;
     if (mesh.userData?._overrideTerrainMat) {
-      disposeTerrainBlendMaterial(mesh.userData._overrideTerrainMat);
+      if (mesh.userData._overrideTerrainMat.userData?.terrainBlendMode) {
+        disposeTerrainBlendMaterial(mesh.userData._overrideTerrainMat);
+      } else {
+        disposeCompiledPbrMaterial(mesh.userData._overrideTerrainMat);
+      }
       mesh.userData._overrideTerrainMat = null;
     }
     if (mesh.userData?._terrainBlendOwnerKey) {
@@ -4314,8 +4787,98 @@ export class Viewport {
     }
   }
 
+  _applyMaterialToTerrainTarget(target, mat) {
+    if (!target || !mat) return;
+    if (target.isGroup) {
+      target.userData._activeMaterial = mat;
+      for (const ch of target.children) {
+        if (ch.isMesh) ch.material = mat;
+      }
+    } else {
+      target.material = mat;
+    }
+    if ('wireframe' in mat) {
+      mat.wireframe = this._shadingMode === 'wireframe';
+    }
+  }
+
+  _disposeTerrainTargetGeometry(target) {
+    if (!target) return;
+    this._disposeTerrainMeshBlendResources(target);
+    this.terrainRoot.remove(target);
+    if (target.isGroup) {
+      for (const ch of target.children) {
+        ch.geometry?.dispose?.();
+      }
+    } else {
+      target.geometry?.dispose?.();
+    }
+    if (target.userData?._baseTerrainMat && target.userData._baseTerrainMat !== target.userData._activeMaterial) {
+      target.userData._baseTerrainMat.dispose?.();
+    }
+    target.userData?._activeMaterial?.dispose?.();
+  }
+
+  _syncChunkedTerrainRegion(group, grid, res, width, depth, minIx = 0, maxIx = res - 1, minIz = 0, maxIz = res - 1) {
+    const chunkCount = group.userData.chunkCount || 8;
+    const chunkCells = group.userData.chunkCells || ((res - 1) / chunkCount);
+    const stepX = width / (res - 1);
+    const stepZ = depth / (res - 1);
+    const nMinX = Math.max(0, minIx - 1);
+    const nMaxX = Math.min(res - 1, maxIx + 1);
+    const nMinZ = Math.max(0, minIz - 1);
+    const nMaxZ = Math.min(res - 1, maxIz + 1);
+
+    const minCc = Math.max(0, Math.floor(nMinX / chunkCells));
+    const maxCc = Math.min(chunkCount - 1, Math.floor(nMaxX / chunkCells));
+    const minCr = Math.max(0, Math.floor(nMinZ / chunkCells));
+    const maxCr = Math.min(chunkCount - 1, Math.floor(nMaxZ / chunkCells));
+
+    const chunkVerts = chunkCells + 1;
+    const chunkMap = group.userData._chunkMap;
+    for (let cr = minCr; cr <= maxCr; cr += 1) {
+      for (let cc = minCc; cc <= maxCc; cc += 1) {
+        const cMesh = chunkMap?.get(`${cr},${cc}`);
+        if (!cMesh) continue;
+        const pos = cMesh.geometry.attributes.position;
+        const norm = cMesh.geometry.attributes.normal;
+        const r0 = cr * chunkCells;
+        const c0 = cc * chunkCells;
+        for (let lr = 0; lr < chunkVerts; lr += 1) {
+          const iz = r0 + lr;
+          const izU = Math.max(0, iz - 1);
+          const izD = Math.min(res - 1, iz + 1);
+          const spanZ = Math.max(1e-5, (izD - izU) * stepZ);
+          for (let lc = 0; lc < chunkVerts; lc += 1) {
+            const ix = c0 + lc;
+            const li = lr * chunkVerts + lc;
+            pos.setZ(li, grid[iz * res + ix]);
+
+            const ixL = Math.max(0, ix - 1);
+            const ixR = Math.min(res - 1, ix + 1);
+            const spanX = Math.max(1e-5, (ixR - ixL) * stepX);
+            const dHx = grid[iz * res + ixR] - grid[iz * res + ixL];
+            const dHz = grid[izD * res + ix] - grid[izU * res + ix];
+            const nxW = -dHx / spanX;
+            const nyW = 1;
+            const nzW = -dHz / spanZ;
+            const len = Math.hypot(nxW, nyW, nzW) || 1;
+            // Plane space before rotation.x = -PI/2 maps (nx, -nz, ny) -> world (nx, ny, nz)
+            norm.setXYZ(li, nxW / len, -nzW / len, nyW / len);
+          }
+        }
+        pos.needsUpdate = true;
+        norm.needsUpdate = true;
+      }
+    }
+  }
+
   _hydrateTerrainBlendMaterial(mesh, {
     layers = [],
+    materialRef = null,
+    splatTextureAssetId = null,
+    splatWorldOrigin = [-180, -180],
+    splatWorldSize = 360,
     baseColor = 0x496d45,
     roughness = 0.88,
     metalness = 0.04,
@@ -4325,13 +4888,23 @@ export class Viewport {
     const normLayers = Array.isArray(layers) ? layers : [];
     const maxTextures = this.renderer?.capabilities?.maxTextures ?? 16;
     const isWire = this._shadingMode === 'wireframe';
+    const singleDef = normLayers.length === 0 && materialRef
+      ? resolveMaterialRecord(this.worldState, materialRef)
+      : null;
     const sig = normLayers.length > 0
-      ? computeTerrainBlendLayersSignature(normLayers, this.worldState, { maxTextures, baseColor })
-      : '__NO_BLEND_LAYERS__';
+      ? computeTerrainBlendLayersSignature(normLayers, this.worldState, {
+          maxTextures,
+          baseColor,
+          splatTextureAssetId,
+          splatWorldOrigin,
+          splatWorldSize,
+        })
+      : (singleDef ? `SINGLE:${computeMaterialDefinitionSignature(singleDef)}` : '__NO_BLEND_LAYERS__');
 
     if (mesh.userData.terrainBlendSig === sig) {
-      if (mesh.material && 'wireframe' in mesh.material) {
-        mesh.material.wireframe = isWire;
+      const activeMat = mesh.userData._activeMaterial || mesh.material;
+      if (activeMat && 'wireframe' in activeMat) {
+        activeMat.wireframe = isWire;
       }
       return;
     }
@@ -4346,12 +4919,45 @@ export class Viewport {
 
     this._disposeTerrainMeshBlendResources(mesh);
 
-    if (normLayers.length === 0) {
-      mesh.material = mesh.userData._baseTerrainMat;
-      if (mesh.material && 'wireframe' in mesh.material) {
-        mesh.material.wireframe = isWire;
-      }
+    if (normLayers.length === 0 && !singleDef) {
+      this._applyMaterialToTerrainTarget(mesh, mesh.userData._baseTerrainMat);
       this._needsRender = true;
+      return;
+    }
+
+    if (normLayers.length === 0 && singleDef) {
+      const ownerKey = `terrain-single:${ownerKeyPrefix}:${buildGen}`;
+      buildThreePbrMaterial({
+        matDef: { ...singleDef, doubleSided: true },
+        worldState: this.worldState,
+        textureManager: this.textureManager,
+        ownerKey,
+        wireframe: isWire,
+        tintVertexColors: false,
+      }).then((compiledMat) => {
+        if (this._disposed || mesh.userData._terrainBlendBuildGen !== buildGen || !mesh.parent) {
+          disposeCompiledPbrMaterial(compiledMat);
+          this.textureManager?.releaseOwner(ownerKey);
+          return;
+        }
+        if (mesh.isGroup) {
+          for (const ch of mesh.children) {
+            if (ch.isMesh && ch.geometry) {
+              ensureBoxProjectionUv(ch.geometry);
+              if (singleDef.maps?.ao) ensureUv1ForAo(ch.geometry);
+            }
+          }
+        } else {
+          ensureBoxProjectionUv(mesh.geometry);
+          if (singleDef.maps?.ao) ensureUv1ForAo(mesh.geometry);
+        }
+        mesh.userData._overrideTerrainMat = compiledMat;
+        mesh.userData._terrainBlendOwnerKey = ownerKey;
+        this._applyMaterialToTerrainTarget(mesh, compiledMat);
+        this._needsRender = true;
+      }).catch(() => {
+        this.textureManager?.releaseOwner(ownerKey);
+      });
       return;
     }
 
@@ -4366,6 +4972,9 @@ export class Viewport {
       roughness,
       metalness,
       wireframe: isWire,
+      splatTextureAssetId,
+      splatWorldOrigin,
+      splatWorldSize,
     }).then((compiledMat) => {
       if (this._disposed || mesh.userData._terrainBlendBuildGen !== buildGen || !mesh.parent) {
         disposeTerrainBlendMaterial(compiledMat);
@@ -4374,10 +4983,7 @@ export class Viewport {
       }
       mesh.userData._overrideTerrainMat = compiledMat;
       mesh.userData._terrainBlendOwnerKey = ownerKey;
-      mesh.material = compiledMat;
-      if (mesh.material && 'wireframe' in mesh.material) {
-        mesh.material.wireframe = this._shadingMode === 'wireframe';
-      }
+      this._applyMaterialToTerrainTarget(mesh, compiledMat);
       this._needsRender = true;
     }).catch(() => {
       this.textureManager?.releaseOwner(ownerKey);
@@ -4388,15 +4994,9 @@ export class Viewport {
     const terrains = this.worldState.getTerrains ? this.worldState.getTerrains() : [];
     const activeIds = new Set(terrains.map((t) => t.terrainId));
 
-    for (const [terId, mesh] of this.terrainMeshMap.entries()) {
+    for (const [terId, target] of this.terrainMeshMap.entries()) {
       if (!activeIds.has(terId)) {
-        this._disposeTerrainMeshBlendResources(mesh);
-        this.terrainRoot.remove(mesh);
-        mesh.geometry?.dispose();
-        if (mesh.userData._baseTerrainMat && mesh.userData._baseTerrainMat !== mesh.material) {
-          mesh.userData._baseTerrainMat.dispose?.();
-        }
-        mesh.material?.dispose?.();
+        this._disposeTerrainTargetGeometry(target);
         this.terrainMeshMap.delete(terId);
       }
     }
@@ -4404,20 +5004,14 @@ export class Viewport {
     for (const ter of terrains) {
       const res = ter.resolution;
       const grid = decodeHeightmapRLE(ter.heights, res * res);
+      const wantChunkGrid = (ter.metadata?.chunkGrid === 8 || res >= 257) && ((res - 1) % 8 === 0);
       let mesh = this.terrainMeshMap.get(ter.terrainId);
-      const sig = `${ter.width}|${ter.depth}|${res}`;
+      const sig = `${ter.width}|${ter.depth}|${res}|c${wantChunkGrid ? 8 : 1}`;
 
       if (!mesh || mesh.userData.geomSig !== sig) {
         if (mesh) {
-          this._disposeTerrainMeshBlendResources(mesh);
-          this.terrainRoot.remove(mesh);
-          mesh.geometry?.dispose();
-          if (mesh.userData._baseTerrainMat && mesh.userData._baseTerrainMat !== mesh.material) {
-            mesh.userData._baseTerrainMat.dispose?.();
-          }
-          mesh.material?.dispose?.();
+          this._disposeTerrainTargetGeometry(mesh);
         }
-        const geo = new THREE.PlaneGeometry(ter.width, ter.depth, res - 1, res - 1);
         const mat = new THREE.MeshStandardMaterial({
           color: 0x264438,
           roughness: 0.88,
@@ -4425,26 +5019,76 @@ export class Viewport {
           side: THREE.DoubleSide,
           wireframe: this._shadingMode === 'wireframe',
         });
-        mesh = new THREE.Mesh(geo, mat);
-        mesh.rotation.x = -Math.PI / 2;
-        mesh.receiveShadow = true;
-        mesh.userData.terrainId = ter.terrainId;
-        mesh.userData.geomSig = sig;
-        mesh.userData._baseTerrainMat = mat;
+
+        if (wantChunkGrid) {
+          const chunkCount = 8;
+          const chunkCells = (res - 1) / chunkCount;
+          const chunkW = ter.width / chunkCount;
+          const chunkD = ter.depth / chunkCount;
+          const group = new THREE.Group();
+          group.rotation.x = -Math.PI / 2;
+          group.userData.terrainId = ter.terrainId;
+          group.userData.geomSig = sig;
+          group.userData.isChunkedTerrain = true;
+          group.userData.chunkCount = chunkCount;
+          group.userData.chunkCells = chunkCells;
+          group.userData._baseTerrainMat = mat;
+          group.userData._activeMaterial = mat;
+          const chunkMap = new Map();
+          for (let cr = 0; cr < chunkCount; cr += 1) {
+            for (let cc = 0; cc < chunkCount; cc += 1) {
+              const cGeo = new THREE.PlaneGeometry(chunkW, chunkD, chunkCells, chunkCells);
+              const cMesh = new THREE.Mesh(cGeo, mat);
+              cMesh.position.set(
+                -ter.width * 0.5 + (cc + 0.5) * chunkW,
+                ter.depth * 0.5 - (cr + 0.5) * chunkD,
+                0
+              );
+              cMesh.receiveShadow = true;
+              cMesh.userData.terrainId = ter.terrainId;
+              cMesh.userData.chunkRow = cr;
+              cMesh.userData.chunkCol = cc;
+              group.add(cMesh);
+              chunkMap.set(`${cr},${cc}`, cMesh);
+            }
+          }
+          group.userData._chunkMap = chunkMap;
+          mesh = group;
+        } else {
+          const geo = new THREE.PlaneGeometry(ter.width, ter.depth, res - 1, res - 1);
+          const single = new THREE.Mesh(geo, mat);
+          single.rotation.x = -Math.PI / 2;
+          single.receiveShadow = true;
+          single.userData.terrainId = ter.terrainId;
+          single.userData.geomSig = sig;
+          single.userData._baseTerrainMat = mat;
+          mesh = single;
+        }
         this.terrainRoot.add(mesh);
         this.terrainMeshMap.set(ter.terrainId, mesh);
       }
 
-      const pos = mesh.geometry.attributes.position;
-      const len = Math.min(pos.count, grid.length);
-      for (let i = 0; i < len; i += 1) {
-        pos.setZ(i, grid[i]);
+      if (mesh.userData.isChunkedTerrain) {
+        this._syncChunkedTerrainRegion(mesh, grid, res, ter.width, ter.depth, 0, res - 1, 0, res - 1);
+      } else {
+        const pos = mesh.geometry.attributes.position;
+        const len = Math.min(pos.count, grid.length);
+        for (let i = 0; i < len; i += 1) {
+          pos.setZ(i, grid[i]);
+        }
+        pos.needsUpdate = true;
+        mesh.geometry.computeVertexNormals();
       }
-      pos.needsUpdate = true;
-      mesh.geometry.computeVertexNormals();
       mesh.position.set(...(ter.position || [0, 0, 0]));
       this._hydrateTerrainBlendMaterial(mesh, {
         layers: ter.layers || [],
+        materialRef: ter.materialRef || null,
+        splatTextureAssetId: ter.splatTextureAssetId || null,
+        splatWorldOrigin: [
+          (ter.position?.[0] ?? 0) - ter.width * 0.5,
+          (ter.position?.[2] ?? 0) - ter.depth * 0.5,
+        ],
+        splatWorldSize: Math.max(ter.width, ter.depth),
         baseColor: 0x264438,
         roughness: 0.88,
         metalness: 0.05,
@@ -4477,6 +5121,7 @@ export class Viewport {
         if (current && current.userData.terrainSignature === signature && current.userData.lodStep === lodStep) {
           this._hydrateTerrainBlendMaterial(current, {
             layers: set.layers || [],
+            materialRef: set.materialRef || null,
             baseColor: fallbackColor,
             roughness: 0.9,
             metalness: 0.02,
@@ -4521,6 +5166,7 @@ export class Viewport {
         this.terrainTileMeshMap.set(id, mesh);
         this._hydrateTerrainBlendMaterial(mesh, {
           layers: set.layers || [],
+          materialRef: set.materialRef || null,
           baseColor: fallbackColor,
           roughness: 0.9,
           metalness: 0.02,
@@ -4548,7 +5194,7 @@ export class Viewport {
     const mesh = modelRoot.getObjectByName?.('ProceduralGroundMesh') || modelRoot.children?.[0];
     if (!mesh || !mesh.isMesh) return;
 
-    const matId = obj.generator?.params?.materialId || null;
+    const matId = obj.materialRef || obj.generator?.params?.materialId || null;
     const matDef = matId ? resolveMaterialRecord(this.worldState, matId) : null;
     const sig = matDef ? computeMaterialDefinitionSignature(matDef) : '__GROUND_PRESET__';
 
@@ -4594,9 +5240,89 @@ export class Viewport {
         disposeCompiledPbrMaterial(compiled);
         return;
       }
+      ensureBoxProjectionUv(mesh.geometry);
       if (matDef.maps?.ao) ensureUv1ForAo(mesh.geometry);
       wrapper.userData._overrideGroundMat = compiled;
       mesh.material = compiled;
+      this._needsRender = true;
+    }).catch(() => {});
+  }
+
+  _disposeProcMaterialOverride(wrapper) {
+    if (!wrapper?.userData) return;
+    if (wrapper.userData._overrideProcMat) {
+      disposeCompiledPbrMaterial(wrapper.userData._overrideProcMat);
+      wrapper.userData._overrideProcMat = null;
+    }
+    if (wrapper.userData._procPbrOwnerKey) {
+      this.textureManager?.releaseOwner(wrapper.userData._procPbrOwnerKey);
+      wrapper.userData._procPbrOwnerKey = null;
+    }
+  }
+
+  _applyProceduralMaterialOverride(wrapper, obj) {
+    if (!wrapper || !obj) return;
+    const modelRoot = wrapper.userData?.modelRoot;
+    if (!modelRoot) return;
+    const meshes = [];
+    modelRoot.traverse((node) => {
+      if (node.isMesh) meshes.push(node);
+    });
+    if (meshes.length === 0) return;
+
+    const matDef = obj.materialRef ? resolveMaterialRecord(this.worldState, obj.materialRef) : null;
+    const sig = matDef ? computeMaterialDefinitionSignature(matDef) : '__PROC_DEFAULT__';
+    if (wrapper.userData._appliedProcMatSig === sig) return;
+    wrapper.userData._appliedProcMatSig = sig;
+    const buildGen = (wrapper.userData._procMatBuildGen || 0) + 1;
+    wrapper.userData._procMatBuildGen = buildGen;
+
+    this._disposeProcMaterialOverride(wrapper);
+
+    for (const mesh of meshes) {
+      if (mesh.userData._baseProcMat === undefined) {
+        mesh.userData._baseProcMat = mesh.material;
+      }
+    }
+
+    const isWire = this._shadingMode === 'wireframe';
+    if (!matDef) {
+      for (const mesh of meshes) {
+        if (mesh.userData._baseProcMat !== undefined) {
+          mesh.material = mesh.userData._baseProcMat;
+          const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+          for (const m of mats) {
+            if (m && 'wireframe' in m) m.wireframe = isWire;
+          }
+        }
+      }
+      this._needsRender = true;
+      return;
+    }
+
+    const ownerKey = `pbr-proc:${obj.objectId}:${buildGen}`;
+    wrapper.userData._procPbrOwnerKey = ownerKey;
+    const baseSample = meshes[0]?.userData._baseProcMat;
+    const preserveDouble = Boolean(matDef.doubleSided || baseSample?.side === THREE.DoubleSide);
+
+    buildThreePbrMaterial({
+      matDef: { ...matDef, doubleSided: preserveDouble },
+      worldState: this.worldState,
+      textureManager: this.textureManager,
+      ownerKey,
+      wireframe: isWire,
+      tintVertexColors: false,
+    }).then((compiled) => {
+      if (this._disposed || wrapper.userData._procMatBuildGen !== buildGen) {
+        disposeCompiledPbrMaterial(compiled);
+        return;
+      }
+      for (const mesh of meshes) {
+        ensureBoxProjectionUv(mesh.geometry);
+        if (matDef.maps?.ao) ensureUv1ForAo(mesh.geometry);
+        mesh.material = compiled;
+      }
+      wrapper.userData._overrideProcMat = compiled;
       this._needsRender = true;
     }).catch(() => {});
   }
@@ -4624,9 +5350,12 @@ export class Viewport {
     wrapper.userData.modelRoot = procGroup;
     wrapper.userData.isProcedural = true;
     wrapper.userData._appliedGroundMatSig = null;
+    wrapper.userData._appliedProcMatSig = null;
     wrapper.add(procGroup);
     if (obj.type === 'ground') {
       this._hydrateGroundMaterial(wrapper, obj);
+    } else {
+      this._applyProceduralMaterialOverride(wrapper, obj);
     }
   }
 
@@ -4673,6 +5402,7 @@ export class Viewport {
         }
         group.removeFromParent();
         this._disposeWrapperMaterialOverrides(group);
+        this._disposeProcMaterialOverride(group);
         if (group.userData._overrideGroundMat) {
           disposeCompiledPbrMaterial(group.userData._overrideGroundMat);
           group.userData._overrideGroundMat = null;
@@ -4756,6 +5486,8 @@ export class Viewport {
         this._applyObjectMaterialOverride(group, obj);
       } else if (obj.type === 'ground') {
         this._hydrateGroundMaterial(group, obj);
+      } else if (isProc) {
+        this._applyProceduralMaterialOverride(group, obj);
       }
     }
 
@@ -4983,8 +5715,8 @@ export class Viewport {
         grp.userData._overrideGroundMat = null;
       }
     }
-    for (const mesh of this.terrainMeshMap.values()) {
-      this._disposeTerrainMeshBlendResources(mesh);
+    for (const target of this.terrainMeshMap.values()) {
+      this._disposeTerrainTargetGeometry(target);
     }
     for (const mesh of this.terrainTileMeshMap.values()) {
       this._disposeTerrainMeshBlendResources(mesh);
@@ -5007,9 +5739,30 @@ export class Viewport {
     }
     this.sharedResourceBlobUrls.clear();
     this._aiGhostMaterial.dispose();
+    if (this._brazierGlowTexture) {
+      this._brazierGlowTexture.dispose();
+      this._brazierGlowTexture = null;
+    }
+    for (const entry of this.lightEntryMap.values()) {
+      entry.glowSprite?.material?.dispose?.();
+      if (Array.isArray(entry.fireSprites)) entry.fireSprites.forEach((sp) => sp.material?.dispose?.());
+      entry.helper?.dispose?.();
+      entry.light?.dispose?.();
+    }
+    this.lightEntryMap.clear();
     this.textureManager?.dispose();
     this.environmentRenderer?.dispose();
     this._aiFallbackBoxGeo.dispose();
+    if (this.celestialArcRoot) {
+      this.scene.remove(this.celestialArcRoot);
+      this._sunArcLine?.geometry?.dispose?.();
+      this._sunArcLine?.material?.dispose?.();
+      this._moonArcLine?.geometry?.dispose?.();
+      this._moonArcLine?.material?.dispose?.();
+      this._sunArcHandle?.geometry?.dispose?.();
+      this._sunArcHandle?.material?.dispose?.();
+      this._moonArcHandle?.material?.dispose?.();
+    }
     this.transformControls.dispose();
     this.orbitControls.dispose();
     this.renderer.dispose();

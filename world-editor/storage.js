@@ -422,6 +422,43 @@ export async function saveAssetBundleRecordToIDB(record) {
   });
 }
 
+export async function saveAssetPackageBatchToIDB({
+  contentBlobs = [],
+  sharedResources = [],
+  assetBundles = [],
+} = {}) {
+  if (typeof indexedDB === 'undefined') return false;
+  const db = await openAssetDB();
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(
+      [CONTENT_BLOB_STORE, SHARED_RESOURCE_STORE, ASSET_STORE_NAME],
+      'readwrite'
+    );
+    const blobStore = tx.objectStore(CONTENT_BLOB_STORE);
+    const sharedStore = tx.objectStore(SHARED_RESOURCE_STORE);
+    const bundleStore = tx.objectStore(ASSET_STORE_NAME);
+    const now = Date.now();
+    for (const b of contentBlobs) {
+      blobStore.put({
+        hash: String(b.hash || '').toLowerCase(),
+        buffer: b.buffer,
+        mimeType: b.mimeType || 'image/png',
+        name: b.name || '',
+        byteLength: b.buffer?.byteLength || 0,
+        savedAt: now,
+      });
+    }
+    for (const r of sharedResources) {
+      sharedStore.put(r);
+    }
+    for (const a of assetBundles) {
+      bundleStore.put({ ...a, savedAt: now });
+    }
+    tx.oncomplete = () => { db.close(); resolve(true); };
+    tx.onerror = () => { db.close(); reject(tx.error || new Error('Lưu batch asset gói map thất bại.')); };
+  });
+}
+
 export async function saveAssetBundleToIDB({ assetId, mainFileName, files }) {
   if (typeof indexedDB === 'undefined') return false;
   const serializedFiles = await Promise.all(
@@ -798,7 +835,7 @@ function makePartitionedRecord(worldData, previousRecord, partitionId) {
     }
   }
   const terrainTileSets = (worldData.terrainTileSets || []).map((set) => ({ ...set, heightOverrides: {} }));
-  const instanceGroupHeaders = (worldData.instanceGroups || []).map(({ transforms, instanceIds, provenance, ...header }) => ({
+  const instanceGroupHeaders = (worldData.instanceGroups || []).map(({ transforms, instanceIds, tilts, tintColors, provenance, ...header }) => ({
     ...header,
     transforms: [],
     instanceIds: [],

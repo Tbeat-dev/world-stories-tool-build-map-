@@ -122,6 +122,39 @@ export const BUILD_PLAN_SCHEMA = {
               sunIntensity: { type: 'number' },
               sunDirection: { type: 'array', items: { type: 'number' } },
               ambient: { type: 'number' },
+              time: {
+                type: 'object',
+                properties: {
+                  mode: { type: 'string', enum: ['astronomical', 'artistic', 'manual'] },
+                  timeOfDay: { type: 'number' },
+                  dayOfYear: { type: 'integer' },
+                  latitude: { type: 'number' },
+                  dayLengthSec: { type: 'number' },
+                  playing: { type: 'boolean' },
+                  speed: { type: 'number' },
+                },
+              },
+              tod: {
+                type: 'object',
+                properties: {
+                  profile: { type: 'string' },
+                  interp: { type: 'string' },
+                },
+              },
+              weather: {
+                type: 'object',
+                properties: {
+                  cloudCoverage: { type: 'number' },
+                  sunOcclusion: { type: 'number' },
+                  fogBoost: { type: 'number' },
+                },
+              },
+              sky: {
+                type: 'object',
+                properties: {
+                  style: { type: 'string', enum: ['stylized', 'physical', 'panorama'] },
+                },
+              },
             },
           },
           relative: { type: 'boolean' },

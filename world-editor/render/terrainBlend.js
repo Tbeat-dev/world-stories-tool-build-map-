@@ -12,6 +12,8 @@ import {
   normalizePbrMaterialParams,
   resolveMaterialRecord,
 } from './pbrMaterial.js';
+import { decodePngRgbaNonPremultiplied } from '../mapPackage/pngDecoder.js';
+import { getContentBlobFromIDB } from '../storage.js';
 
 export const MAX_TERRAIN_BLEND_LAYERS = 4;
 
@@ -135,8 +137,10 @@ export function computeTriplanarBlendWeights(normalVec3 = [0, 1, 0], { sharpness
  * Plans GPU texture sampler allocation BEFORE shader compilation so we never exceed
  * `renderer.capabilities.maxTextures`. Reserve 2 units for Three.js shadow/env maps.
  */
-export function planTerrainBlendShader({ layers = [], materialDefs = [], maxTextures = 16 } = {}) {
+export function planTerrainBlendShader({ layers = [], materialDefs = [], maxTextures = 16, hasSplatMap = false } = {}) {
   const safeCap = Math.max(0, Math.floor((Number.isFinite(Number(maxTextures)) ? Number(maxTextures) : 16) - 2));
+  const useSplat = Boolean(hasSplatMap && safeCap >= 2);
+  const layerCap = Math.max(0, safeCap - (useSplat ? 1 : 0));
   const normLayers = normalizeTerrainBlendLayers(layers);
 
   const entries = [];
@@ -165,6 +169,7 @@ export function planTerrainBlendShader({ layers = [], materialDefs = [], maxText
       maxSamplers: safeCap,
       useAlbedo: false,
       useNormal: false,
+      useSplatMap: false,
       entries: [],
     };
   }
@@ -177,16 +182,17 @@ export function planTerrainBlendShader({ layers = [], materialDefs = [], maxText
       mode: 'baseColor',
       reason: 'scalar-only-layers',
       layerCount: entries.length,
-      samplerCount: 0,
+      samplerCount: useSplat ? 1 : 0,
       maxSamplers: safeCap,
       useAlbedo: false,
       useNormal: false,
+      useSplatMap: useSplat,
       entries,
     };
   }
 
   // Exceeds even albedo-only cap -> clean baseColor fallback without compiling multi-sampler shader
-  if (albedoNeeded > safeCap) {
+  if (albedoNeeded > layerCap) {
     return {
       mode: 'baseColor',
       reason: 'maxTextures-exceeded',
@@ -195,11 +201,12 @@ export function planTerrainBlendShader({ layers = [], materialDefs = [], maxText
       maxSamplers: safeCap,
       useAlbedo: false,
       useNormal: false,
+      useSplatMap: false,
       entries,
     };
   }
 
-  let budgetLeft = safeCap;
+  let budgetLeft = layerCap;
   for (const e of entries) {
     if (e.wantAlbedo && budgetLeft > 0) {
       e.useAlbedo = true;
@@ -221,7 +228,7 @@ export function planTerrainBlendShader({ layers = [], materialDefs = [], maxText
 
   const usedAlbedos = entries.filter((e) => e.useAlbedo).length;
   const usedNormals = entries.filter((e) => e.useNormal).length;
-  const samplerCount = usedAlbedos + usedNormals;
+  const samplerCount = usedAlbedos + usedNormals + (useSplat ? 1 : 0);
 
   return {
     mode: usedNormals > 0 ? 'full-pbr-blend' : 'albedo-blend',
@@ -231,6 +238,7 @@ export function planTerrainBlendShader({ layers = [], materialDefs = [], maxText
     maxSamplers: safeCap,
     useAlbedo: usedAlbedos > 0,
     useNormal: usedNormals > 0,
+    useSplatMap: useSplat,
     entries,
   };
 }
@@ -240,6 +248,9 @@ export function computeTerrainBlendLayersSignature(layers = [], worldState = nul
   const maxTextures = options.maxTextures ?? 16;
   const wireframe = options.wireframe ? 1 : 0;
   const fallbackColor = options.baseColor ?? 0x496d45;
+  const splatSuffix = options.splatTextureAssetId
+    ? `|splat=${options.splatTextureAssetId}@${(options.splatWorldOrigin || [-180, -180]).join(',')}:${options.splatWorldSize ?? 360}`
+    : '';
   const layerSigs = norm.map((l) => {
     const def = l.materialId && worldState ? resolveMaterialRecord(worldState, l.materialId) : null;
     return [
@@ -256,7 +267,7 @@ export function computeTerrainBlendLayersSignature(layers = [], worldState = nul
       def ? computeMaterialDefinitionSignature(def) : '__MISSING_MAT__',
     ].join(':');
   });
-  return `TB|cap=${maxTextures}|wf=${wireframe}|fc=${fallbackColor}|${layerSigs.join('||')}`;
+  return `TB|cap=${maxTextures}|wf=${wireframe}|fc=${fallbackColor}${splatSuffix}|${layerSigs.join('||')}`;
 }
 
 function mixHexColors(entries, baseColorHex) {
@@ -288,11 +299,19 @@ export async function buildTerrainBlendMaterial({
   roughness = 0.88,
   metalness = 0.04,
   wireframe = false,
+  splatTextureAssetId = null,
+  splatWorldOrigin = [-180, -180],
+  splatWorldSize = 360,
 } = {}) {
   const norm = normalizeTerrainBlendLayers(layers);
   const matDefs = norm.map((l) => (l.materialId && worldState ? resolveMaterialRecord(worldState, l.materialId) : null));
   const maxTextures = renderer?.capabilities?.maxTextures ?? 16;
-  const plan = planTerrainBlendShader({ layers: norm, materialDefs: matDefs, maxTextures });
+  const plan = planTerrainBlendShader({
+    layers: norm,
+    materialDefs: matDefs,
+    maxTextures,
+    hasSplatMap: Boolean(splatTextureAssetId),
+  });
 
   if (plan.mode === 'fallback' || plan.mode === 'baseColor') {
     const color = plan.mode === 'baseColor'
@@ -361,8 +380,38 @@ export async function buildTerrainBlendMaterial({
     }));
   }
 
+  // Acquire splat texture cleanly WITHOUT alpha premultiplication & WITH NoColorSpace
+  let splatTexture = getDummyWhiteTexture();
+  let ownedSplatTexture = null;
+  let splatActive = 0;
+  if (plan.useSplatMap && splatTextureAssetId && worldState) {
+    const splatAsset = worldState.getAsset?.(splatTextureAssetId);
+    if (splatAsset?.hash) {
+      try {
+        const rec = await getContentBlobFromIDB(splatAsset.hash);
+        if (rec?.blob) {
+          const bytes = new Uint8Array(await rec.blob.arrayBuffer());
+          const decoded = await decodePngRgbaNonPremultiplied(bytes);
+          ownedSplatTexture = new THREE.DataTexture(decoded.data, decoded.width, decoded.height, THREE.RGBAFormat);
+          ownedSplatTexture.colorSpace = THREE.NoColorSpace;
+          ownedSplatTexture.flipY = false;
+          ownedSplatTexture.wrapS = THREE.ClampToEdgeWrapping;
+          ownedSplatTexture.wrapT = THREE.ClampToEdgeWrapping;
+          ownedSplatTexture.magFilter = THREE.LinearFilter;
+          ownedSplatTexture.minFilter = THREE.LinearFilter;
+          ownedSplatTexture.needsUpdate = true;
+          splatTexture = ownedSplatTexture;
+          splatActive = 1;
+        }
+      } catch {
+        // Fall back to height/slope if splat asset cannot be decoded
+      }
+    }
+  }
+
   const anyTextureBound = hasAlbedoFlag.some((v) => v > 0) || hasNormalFlag.some((v) => v > 0);
   if (!anyTextureBound) {
+    ownedSplatTexture?.dispose?.();
     const color = mixHexColors(plan.entries, baseColor);
     const mat = new THREE.MeshStandardMaterial({
       color,
@@ -429,9 +478,13 @@ export async function buildTerrainBlendMaterial({
     uTbNormal1: { value: normalTextures[1] },
     uTbNormal2: { value: normalTextures[2] },
     uTbNormal3: { value: normalTextures[3] },
+    uTbUseSplatMap: { value: splatActive },
+    uTbSplatOrigin: { value: new THREE.Vector2(splatWorldOrigin?.[0] ?? -180, splatWorldOrigin?.[1] ?? -180) },
+    uTbSplatSize: { value: Math.max(1, Number(splatWorldSize) || 360) },
+    uTbSplatMap: { value: splatTexture },
   };
 
-  mat.customProgramCacheKey = () => `terrain-blend-v1-n${activeNormalsCount > 0 ? 1 : 0}`;
+  mat.customProgramCacheKey = () => `terrain-blend-v1-n${activeNormalsCount > 0 ? 1 : 0}-s${splatActive}`;
   mat.onBeforeCompile = (shader) => {
     Object.assign(shader.uniforms, uniforms);
 
@@ -457,6 +510,10 @@ vTbWorldNormal = normalize(mat3(modelMatrix) * objectNormal);`
 varying vec3 vTbWorldPos;
 varying vec3 vTbWorldNormal;
 uniform int uTbLayerCount;
+uniform int uTbUseSplatMap;
+uniform vec2 uTbSplatOrigin;
+uniform float uTbSplatSize;
+uniform sampler2D uTbSplatMap;
 uniform vec4 uTbParams[4];
 uniform vec4 uTbMeta[4];
 uniform vec3 uTbColor[4];
@@ -539,29 +596,38 @@ float tbW1 = 0.0;
 float tbW2 = 0.0;
 float tbW3 = 0.0;
 
-if (uTbLayerCount > 0) {
-  float hB = max(1.5, 20.0 / uTbMeta[0].y);
-  float sB = max(2.0, 24.0 / uTbMeta[0].y);
-  float r0 = tbSmoothRange(tbHeight, uTbParams[0].x, uTbParams[0].y, hB) * tbSmoothRange(tbSlopeDeg, uTbParams[0].z, uTbParams[0].w, sB) * uTbMeta[0].w;
-  tbW0 = pow(max(0.0, r0), min(4.0, uTbMeta[0].y * 0.45));
-}
-if (uTbLayerCount > 1) {
-  float hB = max(1.5, 20.0 / uTbMeta[1].y);
-  float sB = max(2.0, 24.0 / uTbMeta[1].y);
-  float r1 = tbSmoothRange(tbHeight, uTbParams[1].x, uTbParams[1].y, hB) * tbSmoothRange(tbSlopeDeg, uTbParams[1].z, uTbParams[1].w, sB) * uTbMeta[1].w;
-  tbW1 = pow(max(0.0, r1), min(4.0, uTbMeta[1].y * 0.45));
-}
-if (uTbLayerCount > 2) {
-  float hB = max(1.5, 20.0 / uTbMeta[2].y);
-  float sB = max(2.0, 24.0 / uTbMeta[2].y);
-  float r2 = tbSmoothRange(tbHeight, uTbParams[2].x, uTbParams[2].y, hB) * tbSmoothRange(tbSlopeDeg, uTbParams[2].z, uTbParams[2].w, sB) * uTbMeta[2].w;
-  tbW2 = pow(max(0.0, r2), min(4.0, uTbMeta[2].y * 0.45));
-}
-if (uTbLayerCount > 3) {
-  float hB = max(1.5, 20.0 / uTbMeta[3].y);
-  float sB = max(2.0, 24.0 / uTbMeta[3].y);
-  float r3 = tbSmoothRange(tbHeight, uTbParams[3].x, uTbParams[3].y, hB) * tbSmoothRange(tbSlopeDeg, uTbParams[3].z, uTbParams[3].w, sB) * uTbMeta[3].w;
-  tbW3 = pow(max(0.0, r3), min(4.0, uTbMeta[3].y * 0.45));
+if (uTbUseSplatMap > 0) {
+  vec2 splatUv = clamp((vTbWorldPos.xz - uTbSplatOrigin) / max(uTbSplatSize, 1.0), 0.0, 1.0);
+  vec4 sw = texture2D(uTbSplatMap, splatUv);
+  tbW0 = uTbLayerCount > 0 ? sw.r : 0.0;
+  tbW1 = uTbLayerCount > 1 ? sw.g : 0.0;
+  tbW2 = uTbLayerCount > 2 ? sw.b : 0.0;
+  tbW3 = uTbLayerCount > 3 ? sw.a : 0.0;
+} else {
+  if (uTbLayerCount > 0) {
+    float hB = max(1.5, 20.0 / uTbMeta[0].y);
+    float sB = max(2.0, 24.0 / uTbMeta[0].y);
+    float r0 = tbSmoothRange(tbHeight, uTbParams[0].x, uTbParams[0].y, hB) * tbSmoothRange(tbSlopeDeg, uTbParams[0].z, uTbParams[0].w, sB) * uTbMeta[0].w;
+    tbW0 = pow(max(0.0, r0), min(4.0, uTbMeta[0].y * 0.45));
+  }
+  if (uTbLayerCount > 1) {
+    float hB = max(1.5, 20.0 / uTbMeta[1].y);
+    float sB = max(2.0, 24.0 / uTbMeta[1].y);
+    float r1 = tbSmoothRange(tbHeight, uTbParams[1].x, uTbParams[1].y, hB) * tbSmoothRange(tbSlopeDeg, uTbParams[1].z, uTbParams[1].w, sB) * uTbMeta[1].w;
+    tbW1 = pow(max(0.0, r1), min(4.0, uTbMeta[1].y * 0.45));
+  }
+  if (uTbLayerCount > 2) {
+    float hB = max(1.5, 20.0 / uTbMeta[2].y);
+    float sB = max(2.0, 24.0 / uTbMeta[2].y);
+    float r2 = tbSmoothRange(tbHeight, uTbParams[2].x, uTbParams[2].y, hB) * tbSmoothRange(tbSlopeDeg, uTbParams[2].z, uTbParams[2].w, sB) * uTbMeta[2].w;
+    tbW2 = pow(max(0.0, r2), min(4.0, uTbMeta[2].y * 0.45));
+  }
+  if (uTbLayerCount > 3) {
+    float hB = max(1.5, 20.0 / uTbMeta[3].y);
+    float sB = max(2.0, 24.0 / uTbMeta[3].y);
+    float r3 = tbSmoothRange(tbHeight, uTbParams[3].x, uTbParams[3].y, hB) * tbSmoothRange(tbSlopeDeg, uTbParams[3].z, uTbParams[3].w, sB) * uTbMeta[3].w;
+    tbW3 = pow(max(0.0, r3), min(4.0, uTbMeta[3].y * 0.45));
+  }
 }
 
 float tbTotalW = tbW0 + tbW1 + tbW2 + tbW3;
@@ -638,8 +704,10 @@ if (uTbHasNormal.x + uTbHasNormal.y + uTbHasNormal.z + uTbHasNormal.w > 0.5) {
     ...(mat.userData || {}),
     terrainBlendMode: plan.mode,
     terrainBlendReason: plan.reason,
-    terrainBlendSamplerCount: hasAlbedoFlag.reduce((a, b) => a + b, 0) + activeNormalsCount,
+    terrainBlendSamplerCount: hasAlbedoFlag.reduce((a, b) => a + b, 0) + activeNormalsCount + splatActive,
     terrainBlendLayerCount: plan.layerCount,
+    terrainUseSplatMap: Boolean(splatActive),
+    _ownedSplatTexture: ownedSplatTexture,
   };
   mat.needsUpdate = true;
   return mat;
@@ -647,5 +715,7 @@ if (uTbHasNormal.x + uTbHasNormal.y + uTbHasNormal.z + uTbHasNormal.w > 0.5) {
 
 export function disposeTerrainBlendMaterial(mat) {
   if (!mat) return;
+  mat.userData?._ownedSplatTexture?.dispose?.();
+  if (mat.userData) mat.userData._ownedSplatTexture = null;
   mat.dispose?.();
 }

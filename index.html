@@ -111,6 +111,7 @@
         <div class="ue-tb-sep"></div>
         <button id="btn-run-game" class="ue-tb-btn icon-only" type="button" data-tooltip="Validate World" aria-label="Validate World"></button>
         <button id="btn-world-map" class="ue-tb-btn icon-only" type="button" data-tooltip="World Map" aria-label="World Map">⌖</button>
+        <button id="btn-open-lighting-time" class="ue-tb-btn icon-only" type="button" data-tooltip="Lighting & Time" aria-label="Lighting & Time"></button>
         <button id="btn-open-ai-builder" class="ue-tb-btn icon-only primary" type="button" data-tooltip="AI Builder" aria-label="AI Builder"></button>
       </div>
 
@@ -129,6 +130,7 @@
       <input id="input-load-json" type="file" accept=".json,application/json" hidden />
       <input id="input-load-zip" type="file" accept=".zip,application/zip" hidden />
       <input id="input-import-tbeat" type="file" accept=".tbeat,.zip,application/zip,application/octet-stream" hidden />
+      <input id="input-import-map-pkg" type="file" accept=".zip,application/zip,application/octet-stream" hidden />
       <input id="input-relink-assets" type="file" multiple hidden />
     </section>
 
@@ -138,6 +140,7 @@
 
     <!-- Row 3: AI World Builder (Toggleable Left) + Center Viewport + Right Column (Hierarchy 40% / Details 60%) -->
     <main id="workspace" class="workspace">
+      <aside id="panel-lighting-time" class="panel lighting-time-panel" hidden></aside>
       <!-- Left Toggleable Panel: AI World Builder -->
       <aside id="panel-ai-builder" class="panel ai-builder-panel" hidden>
         <div class="panel-header">
@@ -427,6 +430,8 @@
                 <button id="btn-vp-show" class="vp-chip-btn icon-only" type="button" data-tooltip="Show Flags" aria-label="Show Flags"></button>
                 <div id="menu-vp-show" class="ue-popover-menu"></div>
               </div>
+
+              <select id="viewport-bookmark-select" class="vp-chip-select" aria-label="POI Camera Bookmarks" data-tooltip="Nhảy nhanh tới góc nhìn POI" hidden style="max-width:170px;"></select>
 
               <button id="btn-toggle-collision" class="vp-chip-btn icon-only" type="button" data-tooltip="Toggle Collisions" aria-label="Toggle Collisions"></button>
               <button id="btn-foliage-brush" class="vp-chip-btn" type="button" data-tooltip="Paint or erase instanced foliage" hidden>Foliage</button>

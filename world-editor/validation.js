@@ -349,12 +349,244 @@ function validateWorldV2(worldSnapshot) {
   }
 
   if (worldSnapshot.promptHistory !== undefined && !Array.isArray(worldSnapshot.promptHistory)) errors.push('promptHistory phải là một mảng hợp lệ.');
+  validateCameraBookmarks(worldSnapshot.cameraBookmarks, errors);
   if (worldSnapshot.environment !== undefined && worldSnapshot.environment !== null &&
       (typeof worldSnapshot.environment !== 'object' || Array.isArray(worldSnapshot.environment))) {
     errors.push('environment phải là một object hợp lệ.');
   }
+  validateEnvironmentBlock(worldSnapshot.environment, {
+    assetMap,
+    materialMap,
+    lightMap: new Map(),
+    objectMap,
+    regionMap,
+  }, errors);
   validatePbrReferences(worldSnapshot, assetMap, materialMap, errors);
   return { valid: errors.length === 0, errors, warnings };
+}
+
+function validateEnvironmentBlock(environment, { assetMap, materialMap, lightMap, objectMap, regionMap }, errors) {
+  if (!environment || typeof environment !== 'object' || Array.isArray(environment)) return;
+  const checkRange = (value, min, max, label) => {
+    if (value !== undefined && (!Number.isFinite(value) || value < min || value > max)) {
+      errors.push(`environment.${label} phải nằm trong [${min}, ${max}].`);
+    }
+  };
+  if (environment.timeOfDayHours !== undefined) checkRange(environment.timeOfDayHours, 0, 24, 'timeOfDayHours');
+  if (environment.timeOfDayHours === 24) errors.push('environment.timeOfDayHours phải nhỏ hơn 24.');
+  if (environment.quality !== undefined && !['auto', 'low', 'medium', 'high', 'ultra'].includes(environment.quality)) {
+    errors.push('environment.quality không hợp lệ.');
+  }
+  if (environment.look !== undefined && !['stylized_forest_day', 'golden_hour', 'overcast', 'foggy_morning', 'dusk', 'night_moon', 'desert_noon', 'snow_day'].includes(environment.look)) {
+    errors.push('environment.look không hợp lệ.');
+  }
+
+  const sky = environment.sky;
+  if (sky && typeof sky === 'object') {
+    if (sky.mode !== undefined && !['procedural', 'gradient', 'hdri', 'panorama', 'cubemap'].includes(sky.mode)) errors.push('environment.sky.mode không hợp lệ.');
+    if (sky.style !== undefined && !['physical', 'stylized', 'gradient', 'panorama'].includes(sky.style)) errors.push('environment.sky.style không hợp lệ.');
+    checkRange(sky.sunElevation, -90, 90, 'sky.sunElevation');
+    checkRange(sky.sunAzimuth, 0, 360, 'sky.sunAzimuth');
+    checkRange(sky.turbidity, 1, 20, 'sky.turbidity');
+    checkRange(sky.rayleigh, 0, 4, 'sky.rayleigh');
+    if (sky.hdriAssetId && !assetMap.has(sky.hdriAssetId)) errors.push(`environment.sky.hdriAssetId không tồn tại: "${sky.hdriAssetId}".`);
+    if (sky.textureAssetId && (!assetMap.has(sky.textureAssetId) || !['texture', 'hdr'].includes(assetMap.get(sky.textureAssetId).type))) errors.push(`environment.sky.textureAssetId phải tham chiếu Asset texture/HDR hợp lệ: "${sky.textureAssetId}".`);
+    if (sky.mode === 'panorama' && !sky.textureAssetId) errors.push('environment.sky.panorama cần textureAssetId.');
+    if (sky.mode === 'panorama' && assetMap.get(sky.textureAssetId)?.usage && assetMap.get(sky.textureAssetId).usage !== 'Panorama (bầu trời)') errors.push('Sky panorama chỉ nhận texture có usage Panorama (bầu trời).');
+    if (sky.textureHash !== undefined && sky.textureHash !== null && (typeof sky.textureHash !== 'string' || !/^[a-f0-9]{64}$/i.test(sky.textureHash))) errors.push('environment.sky.textureHash phải là SHA-256 hợp lệ.');
+    if (sky.textureHash && sky.textureAssetId && assetMap.get(sky.textureAssetId)?.hash !== sky.textureHash) errors.push('environment.sky.textureHash không khớp Asset được gán.');
+    if (sky.mode === 'hdri' && sky.hdriAssetId && assetMap.get(sky.hdriAssetId)?.type !== 'hdr') errors.push('environment.sky.hdriAssetId phải tham chiếu Asset HDR.');
+    checkRange(sky.rotation, -360, 360, 'sky.rotation');
+    checkRange(sky.exposure, 0, 5, 'sky.exposure');
+  }
+  if (environment.fog && typeof environment.fog === 'object') {
+    if (environment.fog.mode !== undefined && !['none', 'exp2', 'height'].includes(environment.fog.mode)) errors.push('environment.fog.mode không hợp lệ.');
+    checkRange(environment.fog.density, 0, 0.05, 'fog.density');
+  }
+  if (environment.renderer && typeof environment.renderer === 'object') {
+    if (environment.renderer.toneMapping !== undefined && !['ACES', 'Neutral', 'Reinhard', 'Off'].includes(environment.renderer.toneMapping)) errors.push('environment.renderer.toneMapping không hợp lệ.');
+    checkRange(environment.renderer.exposure, 0.1, 3, 'renderer.exposure');
+    checkRange(environment.renderer.pixelRatioCap, 1, 2, 'renderer.pixelRatioCap');
+  }
+
+  // Phase 7B: time
+  if (environment.time !== undefined && environment.time !== null) {
+    const t = environment.time;
+    if (typeof t !== 'object' || Array.isArray(t)) {
+      errors.push('environment.time phải là object hợp lệ.');
+    } else {
+      if (t.mode !== undefined && !['astronomical', 'artistic', 'manual'].includes(t.mode)) {
+        errors.push('environment.time.mode không hợp lệ.');
+      }
+      if (t.timeOfDay !== undefined) {
+        if (!Number.isFinite(t.timeOfDay) || t.timeOfDay < 0 || t.timeOfDay >= 24) {
+          errors.push('environment.time.timeOfDay phải nằm trong [0, 24).');
+        }
+      }
+      if (t.dayOfYear !== undefined) checkRange(t.dayOfYear, 1, 366, 'time.dayOfYear');
+      if (t.latitude !== undefined) checkRange(t.latitude, -90, 90, 'time.latitude');
+      if (t.northOffset !== undefined && !Number.isFinite(t.northOffset)) errors.push('environment.time.northOffset không hợp lệ.');
+      if (t.dayLengthSec !== undefined && (!Number.isFinite(t.dayLengthSec) || t.dayLengthSec <= 0)) {
+        errors.push('environment.time.dayLengthSec phải lớn hơn 0.');
+      }
+      if (t.speed !== undefined && (!Number.isFinite(t.speed) || t.speed < 0)) {
+        errors.push('environment.time.speed phải >= 0.');
+      }
+      if (t.playing !== undefined && typeof t.playing !== 'boolean') {
+        errors.push('environment.time.playing phải là boolean.');
+      }
+    }
+  }
+
+  // Phase 7B: celestial
+  if (environment.celestial !== undefined && environment.celestial !== null) {
+    const cel = environment.celestial;
+    if (typeof cel !== 'object' || Array.isArray(cel)) {
+      errors.push('environment.celestial phải là object hợp lệ.');
+    } else {
+      if (cel.moon && typeof cel.moon === 'object') {
+        if (cel.moon.phaseMode !== undefined && !['auto', 'manual'].includes(cel.moon.phaseMode)) {
+          errors.push('environment.celestial.moon.phaseMode không hợp lệ.');
+        }
+        checkRange(cel.moon.phase, 0, 1, 'celestial.moon.phase');
+        if (cel.moon.textureAssetId) {
+          const asset = assetMap.get(cel.moon.textureAssetId);
+          if (!asset || asset.type !== 'texture') {
+            errors.push(`environment.celestial.moon.textureAssetId phải tham chiếu Asset texture hợp lệ: "${cel.moon.textureAssetId}".`);
+          }
+        }
+      }
+      if (cel.stars && typeof cel.stars === 'object') {
+        checkRange(cel.stars.density, 0, 3, 'celestial.stars.density');
+        checkRange(cel.stars.brightness, 0, 3, 'celestial.stars.brightness');
+        if (cel.stars.milkyWayAssetId) {
+          const asset = assetMap.get(cel.stars.milkyWayAssetId);
+          if (!asset || asset.type !== 'texture') {
+            errors.push(`environment.celestial.stars.milkyWayAssetId phải tham chiếu Asset texture hợp lệ: "${cel.stars.milkyWayAssetId}".`);
+          }
+        }
+      }
+    }
+  }
+
+  // Phase 7B: tod curves
+  if (environment.tod !== undefined && environment.tod !== null) {
+    const tod = environment.tod;
+    if (typeof tod !== 'object' || Array.isArray(tod)) {
+      errors.push('environment.tod phải là object hợp lệ.');
+    } else {
+      if (tod.interp !== undefined && !['linear', 'smoothstep', 'catmull-rom'].includes(tod.interp)) {
+        errors.push('environment.tod.interp không hợp lệ.');
+      }
+      if (tod.curves !== undefined) {
+        if (!tod.curves || typeof tod.curves !== 'object' || Array.isArray(tod.curves)) {
+          errors.push('environment.tod.curves phải là object.');
+        } else {
+          for (const [ch, pts] of Object.entries(tod.curves)) {
+            if (!Array.isArray(pts)) {
+              errors.push(`environment.tod.curves.${ch} phải là mảng.`);
+              continue;
+            }
+            let prevT = -Infinity;
+            for (const pt of pts) {
+              if (!pt || !Number.isFinite(pt.t) || pt.t < 0 || pt.t > 24) {
+                errors.push(`environment.tod.curves.${ch} có điểm t ngoài [0, 24].`);
+                break;
+              }
+              if (pt.t < prevT) {
+                errors.push(`environment.tod.curves.${ch} không được sắp xếp tăng dần theo t.`);
+                break;
+              }
+              prevT = pt.t;
+            }
+            if (pts.length >= 2 && pts[0].t === 0 && pts[pts.length - 1].t === 24) {
+              const v0 = pts[0].v;
+              const v24 = pts[pts.length - 1].v;
+              const match = typeof v0 === 'string' && typeof v24 === 'string'
+                ? v0.trim().toLowerCase() === v24.trim().toLowerCase()
+                : Number.isFinite(v0) && Number.isFinite(v24) && Math.abs(v0 - v24) < 1e-6;
+              if (!match) {
+                errors.push(`environment.tod.curves.${ch} không khép vòng tuần hoàn (t=0 khác t=24).`);
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Phase 7B: weather
+  if (environment.weather !== undefined && environment.weather !== null) {
+    const w = environment.weather;
+    if (typeof w !== 'object' || Array.isArray(w)) {
+      errors.push('environment.weather phải là object hợp lệ.');
+    } else {
+      checkRange(w.cloudCoverage, 0, 1, 'weather.cloudCoverage');
+      checkRange(w.sunOcclusion, 0, 1, 'weather.sunOcclusion');
+      checkRange(w.fogBoost, 0, 1, 'weather.fogBoost');
+    }
+  }
+
+  // Phase 7B: bindings
+  if (environment.bindings !== undefined && environment.bindings !== null) {
+    if (!Array.isArray(environment.bindings)) {
+      errors.push('environment.bindings phải là mảng.');
+    } else {
+      for (let i = 0; i < environment.bindings.length; i += 1) {
+        const b = environment.bindings[i];
+        if (!b || typeof b !== 'object') {
+          errors.push(`environment.bindings[${i}] không hợp lệ.`);
+          continue;
+        }
+        if (!['light', 'object', 'material', 'audio', 'region'].includes(b.targetType)) {
+          errors.push(`environment.bindings[${i}].targetType không hợp lệ: "${b.targetType}".`);
+          continue;
+        }
+        if (typeof b.targetId !== 'string' || !b.targetId.trim()) {
+          errors.push(`environment.bindings[${i}].targetId bị rỗng.`);
+          continue;
+        }
+        if (b.targetType === 'light' && !lightMap.has(b.targetId)) {
+          errors.push(`environment.bindings[${i}] tham chiếu Light không tồn tại: "${b.targetId}".`);
+        } else if ((b.targetType === 'object' || b.targetType === 'audio') && !objectMap.has(b.targetId)) {
+          errors.push(`environment.bindings[${i}] tham chiếu Object không tồn tại: "${b.targetId}".`);
+        } else if (b.targetType === 'material' && !materialMap.has(b.targetId)) {
+          errors.push(`environment.bindings[${i}] tham chiếu Material không tồn tại: "${b.targetId}".`);
+        } else if (b.targetType === 'region' && !regionMap.has(b.targetId)) {
+          errors.push(`environment.bindings[${i}] tham chiếu Region không tồn tại: "${b.targetId}".`);
+        }
+      }
+    }
+  }
+}
+
+function validateCameraBookmarks(bookmarks, errors) {
+  if (bookmarks === undefined || bookmarks === null) return;
+  if (!Array.isArray(bookmarks)) {
+    errors.push('cameraBookmarks phải là một mảng hợp lệ.');
+    return;
+  }
+  const seenIds = new Set();
+  for (let i = 0; i < bookmarks.length; i += 1) {
+    const bm = bookmarks[i];
+    if (!bm || typeof bm !== 'object' || Array.isArray(bm)) {
+      errors.push(`cameraBookmarks[${i}] không hợp lệ.`);
+      continue;
+    }
+    if (typeof bm.bookmarkId !== 'string' || !bm.bookmarkId.trim()) {
+      errors.push(`cameraBookmarks[${i}] thiếu bookmarkId hợp lệ.`);
+    } else if (seenIds.has(bm.bookmarkId)) {
+      errors.push(`Trùng bookmarkId "${bm.bookmarkId}".`);
+    } else {
+      seenIds.add(bm.bookmarkId);
+    }
+    if (typeof bm.name !== 'string' || !bm.name.trim()) {
+      errors.push(`cameraBookmarks[${i}] thiếu tên.`);
+    }
+    if (!isValidVec3(bm.position) || !isValidVec3(bm.target)) {
+      errors.push(`cameraBookmarks[${i}] position và target phải là Vec3 hữu hạn.`);
+    }
+  }
 }
 
 function validatePbrReferences(worldSnapshot, assetMap, materialMap, errors) {
@@ -386,6 +618,12 @@ function validatePbrReferences(worldSnapshot, assetMap, materialMap, errors) {
     }
   }
   for (const tr of worldSnapshot.terrains || []) {
+    if (tr?.materialRef && !hasMat(tr.materialRef)) {
+      errors.push(`Terrain "${tr.terrainId}" tham chiếu Material không tồn tại: "${tr.materialRef}".`);
+    }
+    if (tr?.splatTextureAssetId && !assetMap.has(tr.splatTextureAssetId)) {
+      errors.push(`Terrain "${tr.terrainId}" tham chiếu splatTextureAssetId không tồn tại: "${tr.splatTextureAssetId}".`);
+    }
     if (Array.isArray(tr?.layers)) {
       if (tr.layers.length > 4) errors.push(`Terrain "${tr.terrainId}" vượt quá tối đa 4 layer blend.`);
       for (const layer of tr.layers) {
@@ -396,6 +634,9 @@ function validatePbrReferences(worldSnapshot, assetMap, materialMap, errors) {
     }
   }
   for (const ts of worldSnapshot.terrainTileSets || []) {
+    if (ts?.materialRef && !hasMat(ts.materialRef)) {
+      errors.push(`TerrainTileSet "${ts.terrainSetId}" tham chiếu Material không tồn tại: "${ts.materialRef}".`);
+    }
     if (Array.isArray(ts?.layers)) {
       if (ts.layers.length > 4) errors.push(`TerrainTileSet "${ts.terrainSetId}" vượt quá tối đa 4 layer blend.`);
       for (const layer of ts.layers) {
@@ -588,6 +829,7 @@ export function validateWorld(worldSnapshot) {
       }
     }
 
+    const lightMap = new Map();
     for (const light of worldSnapshot.lights || []) {
       if (!light || typeof light.lightId !== 'string' || !light.lightId.trim()) {
         errors.push('Light thiếu lightId hợp lệ.');
@@ -606,6 +848,7 @@ export function validateWorld(worldSnapshot) {
       if (!Number.isFinite(light.intensity) || light.intensity < 0) {
         errors.push(`Light "${light.lightId}" intensity không hợp lệ.`);
       }
+      lightMap.set(light.lightId, light);
     }
 
     for (const sp of worldSnapshot.spawnPoints || []) {
@@ -682,48 +925,16 @@ export function validateWorld(worldSnapshot) {
     ) {
       errors.push('environment phải là một object hợp lệ.');
     }
-    const environment = worldSnapshot.environment;
-    if (environment && typeof environment === 'object' && !Array.isArray(environment)) {
-      const checkRange = (value, min, max, label) => {
-        if (value !== undefined && (!Number.isFinite(value) || value < min || value > max)) {
-          errors.push(`environment.${label} phải nằm trong [${min}, ${max}].`);
-        }
-      };
-      if (environment.timeOfDayHours !== undefined) checkRange(environment.timeOfDayHours, 0, 24, 'timeOfDayHours');
-      if (environment.timeOfDayHours === 24) errors.push('environment.timeOfDayHours phải nhỏ hơn 24.');
-      if (environment.quality !== undefined && !['auto', 'low', 'medium', 'high', 'ultra'].includes(environment.quality)) {
-        errors.push('environment.quality không hợp lệ.');
-      }
-      if (environment.look !== undefined && !['stylized_forest_day', 'golden_hour', 'overcast', 'foggy_morning', 'dusk', 'night_moon', 'desert_noon', 'snow_day'].includes(environment.look)) {
-        errors.push('environment.look không hợp lệ.');
-      }
-      const sky = environment.sky;
-      if (sky && typeof sky === 'object') {
-        if (sky.mode !== undefined && !['procedural', 'gradient', 'hdri', 'panorama', 'cubemap'].includes(sky.mode)) errors.push('environment.sky.mode không hợp lệ.');
-        checkRange(sky.sunElevation, -90, 90, 'sky.sunElevation');
-        checkRange(sky.sunAzimuth, 0, 360, 'sky.sunAzimuth');
-        checkRange(sky.turbidity, 1, 20, 'sky.turbidity');
-        checkRange(sky.rayleigh, 0, 4, 'sky.rayleigh');
-        if (sky.hdriAssetId && !assetMap.has(sky.hdriAssetId)) errors.push(`environment.sky.hdriAssetId không tồn tại: "${sky.hdriAssetId}".`);
-        if (sky.textureAssetId && (!assetMap.has(sky.textureAssetId) || !['texture', 'hdr'].includes(assetMap.get(sky.textureAssetId).type))) errors.push(`environment.sky.textureAssetId phải tham chiếu Asset texture/HDR hợp lệ: "${sky.textureAssetId}".`);
-        if (sky.mode === 'panorama' && !sky.textureAssetId) errors.push('environment.sky.panorama cần textureAssetId.');
-        if (sky.mode === 'panorama' && assetMap.get(sky.textureAssetId)?.usage && assetMap.get(sky.textureAssetId).usage !== 'Panorama (bầu trời)') errors.push('Sky panorama chỉ nhận texture có usage Panorama (bầu trời).');
-        if (sky.textureHash !== undefined && sky.textureHash !== null && (typeof sky.textureHash !== 'string' || !/^[a-f0-9]{64}$/i.test(sky.textureHash))) errors.push('environment.sky.textureHash phải là SHA-256 hợp lệ.');
-        if (sky.textureHash && sky.textureAssetId && assetMap.get(sky.textureAssetId)?.hash !== sky.textureHash) errors.push('environment.sky.textureHash không khớp Asset được gán.');
-        if (sky.mode === 'hdri' && sky.hdriAssetId && assetMap.get(sky.hdriAssetId)?.type !== 'hdr') errors.push('environment.sky.hdriAssetId phải tham chiếu Asset HDR.');
-        checkRange(sky.rotation, -360, 360, 'sky.rotation');
-        checkRange(sky.exposure, 0, 5, 'sky.exposure');
-      }
-      if (environment.fog && typeof environment.fog === 'object') {
-        if (environment.fog.mode !== undefined && !['none', 'exp2', 'height'].includes(environment.fog.mode)) errors.push('environment.fog.mode không hợp lệ.');
-        checkRange(environment.fog.density, 0, 0.05, 'fog.density');
-      }
-      if (environment.renderer && typeof environment.renderer === 'object') {
-        if (environment.renderer.toneMapping !== undefined && !['ACES', 'Neutral', 'Reinhard', 'Off'].includes(environment.renderer.toneMapping)) errors.push('environment.renderer.toneMapping không hợp lệ.');
-        checkRange(environment.renderer.exposure, 0.1, 3, 'renderer.exposure');
-        checkRange(environment.renderer.pixelRatioCap, 1, 2, 'renderer.pixelRatioCap');
-      }
-    }
+  }
+
+  // Note: lightMap is defined in Phase 4 block above; build fallback map if needed + regionMap
+  const zoneValidationLightMap = new Map();
+  for (const light of worldSnapshot.lights || []) {
+    if (light?.lightId) zoneValidationLightMap.set(light.lightId, light);
+  }
+  const zoneValidationRegionMap = new Map();
+  for (const region of worldSnapshot.regions || []) {
+    if (region?.regionId) zoneValidationRegionMap.set(region.regionId, region);
   }
 
   // 4. Objects / Groups / Buildings / Procedural Objects
@@ -904,6 +1115,14 @@ export function validateWorld(worldSnapshot) {
     }
   }
 
+  validateCameraBookmarks(worldSnapshot.cameraBookmarks, errors);
+  validateEnvironmentBlock(worldSnapshot.environment, {
+    assetMap,
+    materialMap,
+    lightMap: zoneValidationLightMap,
+    objectMap,
+    regionMap: zoneValidationRegionMap,
+  }, errors);
   validatePbrReferences(worldSnapshot, assetMap, materialMap, errors);
   return {
     valid: errors.length === 0,

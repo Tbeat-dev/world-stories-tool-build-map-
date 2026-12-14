@@ -50,6 +50,16 @@ export const DOCK_PANEL_DEFS = {
     minWidth: 260,
     minHeight: 220,
   },
+  'lighting-time': {
+    id: 'lighting-time',
+    title: 'Lighting & Time',
+    domId: 'panel-lighting-time',
+    canFloat: true,
+    canPopout: true,
+    closable: true,
+    minWidth: 280,
+    minHeight: 240,
+  },
   bottom: {
     id: 'bottom',
     title: 'Assets',
@@ -119,12 +129,16 @@ export class DockManager {
           },
           dispose() {
             if (mountedDom && manager.stagingEl && !manager.stagingEl.contains(mountedDom)) {
-              if (panelId === 'ai-builder') mountedDom.hidden = true;
+              if (panelId === 'ai-builder' || panelId === 'lighting-time') mountedDom.hidden = true;
               manager.stagingEl.appendChild(mountedDom);
             }
             if (panelId === 'ai-builder' && manager.ui) {
               manager.ui.aiPanelOpen = false;
               manager.ui.el.btnOpenAiBuilder?.classList.remove('active-toggle');
+            }
+            if (panelId === 'lighting-time' && manager.ui) {
+              manager.ui.lightingPanelOpen = false;
+              manager.ui.el.btnOpenLightingTime?.classList.remove('active-toggle');
             }
           },
         };
@@ -434,6 +448,10 @@ export class DockManager {
       position = vp
         ? { referencePanel: vp, direction: isNarrow ? 'within' : 'left' }
         : { direction: 'left' };
+    } else if (panelId === 'lighting-time') {
+      position = vp
+        ? { referencePanel: vp, direction: isNarrow ? 'within' : 'left' }
+        : { direction: 'left' };
     } else if (panelId === 'outliner') {
       position = vp ? { referencePanel: vp, direction: 'right' } : { direction: 'right' };
     } else if (panelId === 'inspector') {
@@ -455,7 +473,9 @@ export class DockManager {
       position,
       minimumWidth: isNarrow ? Math.min(def.minWidth, 120) : def.minWidth,
       minimumHeight: isNarrow ? Math.min(def.minHeight, 100) : def.minHeight,
-      initialWidth: panelId === 'ai-builder' && !isNarrow ? Math.min(this.layoutManager?.state?.aiWidth || 300, 320) : undefined,
+      initialWidth: (panelId === 'ai-builder' || panelId === 'lighting-time') && !isNarrow
+        ? Math.min(this.layoutManager?.state?.aiWidth || 310, 340)
+        : undefined,
     });
     this.syncFromLayoutState();
     setTimeout(() => this.ui?.viewport?.resize?.(), 20);
@@ -479,6 +499,16 @@ export class DockManager {
       return true;
     }
     this.closePanel('ai-builder');
+    return false;
+  }
+
+  setLightingPanelOpen(open) {
+    if (!this.api) return false;
+    if (open) {
+      this.ensurePanelOpen('lighting-time');
+      return true;
+    }
+    this.closePanel('lighting-time');
     return false;
   }
 
@@ -563,7 +593,7 @@ export class DockManager {
     const outliner = this.api.getPanel('outliner');
     let targetGroup = null;
     let direction = 'right';
-    if (panelId === 'ai-builder') {
+    if (panelId === 'ai-builder' || panelId === 'lighting-time') {
       targetGroup = vp?.group;
       direction = 'left';
     } else if (panelId === 'bottom') {
@@ -586,7 +616,7 @@ export class DockManager {
       panel.api.moveTo({ group: targetGroup, position: direction });
       if (panelId === 'bottom') {
         panel.group?.api?.setSize({ height: this.layoutManager?.state?.bottomHeight || 240 });
-      } else if (panelId === 'ai-builder') {
+      } else if (panelId === 'ai-builder' || panelId === 'lighting-time') {
         panel.group?.api?.setSize({ width: this.layoutManager?.state?.aiWidth || 320 });
       } else {
         panel.group?.api?.setSize({ width: this.layoutManager?.state?.rightWidth || 340 });
@@ -602,7 +632,7 @@ export class DockManager {
   dockAllPanels() {
     if (!this.api) return 0;
     let count = 0;
-    for (const pId of ['outliner', 'inspector', 'bottom', 'ai-builder']) {
+    for (const pId of ['outliner', 'inspector', 'bottom', 'ai-builder', 'lighting-time']) {
       const p = this.api.getPanel(pId);
       const loc = p?.group?.api?.location?.type;
       if (loc === 'floating' || loc === 'popout') {
@@ -648,9 +678,12 @@ export class DockManager {
         this.syncFromLayoutState();
       }
       const aiActive = Boolean(this.api.getPanel('ai-builder'));
+      const ltActive = Boolean(this.api.getPanel('lighting-time'));
       if (this.ui) {
         this.ui.aiPanelOpen = aiActive;
         this.ui.el.btnOpenAiBuilder?.classList.toggle('active-toggle', aiActive);
+        this.ui.lightingPanelOpen = ltActive;
+        this.ui.el.btnOpenLightingTime?.classList.toggle('active-toggle', ltActive);
       }
       setTimeout(() => this.ui?.viewport?.resize?.(), 20);
       return true;
@@ -670,6 +703,8 @@ export class DockManager {
     if (this.ui) {
       this.ui.aiPanelOpen = false;
       this.ui.el.btnOpenAiBuilder?.classList.remove('active-toggle');
+      this.ui.lightingPanelOpen = false;
+      this.ui.el.btnOpenLightingTime?.classList.remove('active-toggle');
     }
     this.buildDefaultLayout();
   }

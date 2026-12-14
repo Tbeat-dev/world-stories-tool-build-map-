@@ -1302,6 +1302,41 @@ export function buildMergedWorldPayload(currentWorldData, incomingWorldData) {
   base.triggers = [...(base.triggers || []), ...(inc.triggers || []).map((t) => remapZoneField(t, 'triggerId', mapTrigger))];
   base.terrains = [...(base.terrains || []), ...(inc.terrains || []).map((tr) => remapZoneField(tr, 'terrainId', mapTerrain))];
 
+  if (!base.environment && inc.environment) {
+    const mergedEnv = deepClone(inc.environment);
+    if (mergedEnv.sky?.textureAssetId) {
+      mergedEnv.sky.textureAssetId = mapAsset.get(mergedEnv.sky.textureAssetId) || mergedEnv.sky.textureAssetId;
+    }
+    if (mergedEnv.sky?.hdriAssetId) {
+      mergedEnv.sky.hdriAssetId = mapAsset.get(mergedEnv.sky.hdriAssetId) || mergedEnv.sky.hdriAssetId;
+    }
+    if (mergedEnv.celestial?.moon?.textureAssetId) {
+      mergedEnv.celestial.moon.textureAssetId = mapAsset.get(mergedEnv.celestial.moon.textureAssetId) || mergedEnv.celestial.moon.textureAssetId;
+    }
+    if (mergedEnv.celestial?.stars?.milkyWayAssetId) {
+      mergedEnv.celestial.stars.milkyWayAssetId = mapAsset.get(mergedEnv.celestial.stars.milkyWayAssetId) || mergedEnv.celestial.stars.milkyWayAssetId;
+    }
+    if (Array.isArray(mergedEnv.bindings)) {
+      mergedEnv.bindings = mergedEnv.bindings.map((b) => {
+        if (!b || !b.targetId) return b;
+        const mapForType = b.targetType === 'light'
+          ? mapLight
+          : b.targetType === 'object' || b.targetType === 'audio'
+            ? mapObject
+            : b.targetType === 'material'
+              ? mapMaterial
+              : b.targetType === 'region'
+                ? mapRegion
+                : null;
+        return {
+          ...b,
+          targetId: mapForType?.get(b.targetId) || b.targetId,
+        };
+      });
+    }
+    base.environment = mergedEnv;
+  }
+
   return {
     mergedWorldData: base,
     idMaps: {

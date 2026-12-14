@@ -79,7 +79,7 @@ QUY TẮC BẮT BUỘC:
    - "add_light": { "op": "add_light", "kind": "directional"|"point"|"ambient", "color": "#fff7ed", "intensity": 1.0, "position": [x,y,z] }
    - "add_spawn": { "op": "add_spawn", "relative": true|false, "position": [x,y,z], "rotation": [0,0,0], "tag": "player" }
    - "add_trigger": { "op": "add_trigger", "bounds": { "min": [x,y,z], "max": [x,y,z] }, "onEnter": "...", "onExit": "..." }
-   - "generate" (CHỈ dùng khi Smart Generate được bật trong ngữ cảnh): { "op": "generate", "generator": "ground|terrain|water|path|primitive|environment", "params": { "coverZone": true, ... } }
+   - "generate" (CHỈ dùng khi Smart Generate được bật trong ngữ cảnh): { "op": "generate", "generator": "ground|terrain|water|path|primitive|environment", "params": { "coverZone": true, ... } }. Với "environment", có thể thêm "time": { "mode": "astronomical", "timeOfDay": 0..24, "dayLengthSec": 600, "playing": false, "latitude": 21 }, "tod": { "profile": "stylized_fantasy|realistic_day|noir_twilight|arctic_aurora" }, "weather": { "cloudCoverage": 0..1, "fogBoost": 0..1 }, "sky": { "style": "stylized|physical" }.
 6. Nếu người dùng yêu cầu loại đối tượng không có trong Asset Catalog và cũng không có bộ sinh phù hợp đang bật, liệt kê vào mảng "missing": [{"what":"...", "suggestion":"..."}]. Luôn ưu tiên Asset trong Asset Catalog trước bộ sinh Smart Generate.
 
 CẤU TRÚC JSON TRẢ VỀ:
@@ -675,19 +675,49 @@ export function buildMockPlan({
     }
 
     if (sg.groups.environment) {
-      const timeOfDay = /hoàng hôn|chiều|dusk|sunset/i.test(lower)
+      const timeOfDay = /hoàng hôn|chiều|dusk|sunset|golden/i.test(lower)
         ? 'dusk'
-        : /đêm|tối|night/i.test(lower)
+        : /đêm|tối|night|sao|trăng|moon|star|twilight/i.test(lower)
         ? 'night'
-        : /bình minh|sáng sớm|dawn/i.test(lower)
+        : /bình minh|sáng sớm|dawn|sunrise/i.test(lower)
         ? 'dawn'
         : /u ám|mây|sương|overcast|fog/i.test(lower)
         ? 'overcast'
         : 'day';
+      const wantsCycle = /chu kỳ|ngày đêm|day.?night|cycle|trăng|sao|twilight|hoàng hôn|bình minh|arctic|cực quang|stylized/i.test(lower);
+      const envParams = { timeOfDay };
+      if (wantsCycle) {
+        const hoursByTod = { dawn: 5.75, day: 10.5, dusk: 18.0, night: 22.0, overcast: 13.0 };
+        const profile = /arctic|tuyết|cực|aurora|băng/i.test(lower)
+          ? 'arctic_aurora'
+          : /noir|twilight|ma quái|u ám|kinh dị/i.test(lower)
+          ? 'noir_twilight'
+          : /tả thực|realistic|chân thực/i.test(lower)
+          ? 'realistic_day'
+          : 'stylized_fantasy';
+        envParams.sky = { style: profile === 'realistic_day' ? 'physical' : 'stylized' };
+        envParams.time = {
+          mode: 'astronomical',
+          timeOfDay: hoursByTod[timeOfDay] ?? 10.5,
+          latitude: /arctic|tuyết|băng|cực/i.test(lower) ? 68 : 21,
+          dayLengthSec: 600,
+          playing: /chu kỳ|cycle|chạy ngày đêm/i.test(lower),
+        };
+        envParams.tod = { profile, interp: 'smoothstep', curves: {} };
+        envParams.weather = {
+          cloudCoverage: /u ám|overcast|bão|mưa/i.test(lower) ? 0.78 : 0.38,
+          sunOcclusion: /u ám|overcast/i.test(lower) ? 0.55 : 0,
+          fogBoost: /sương|fog|mist/i.test(lower) ? 0.5 : 0,
+        };
+        envParams.celestial = {
+          moon: { phaseMode: 'manual', phase: /trăng tròn|full moon/i.test(lower) ? 0.5 : 0.25 },
+          stars: { enabled: true, density: 1.0, brightness: 1.0 },
+        };
+      }
       ops.push({
         op: 'generate',
         generator: 'environment',
-        params: { timeOfDay },
+        params: envParams,
       });
     }
 

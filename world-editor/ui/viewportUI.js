@@ -168,6 +168,15 @@ export class ViewportUIController {
             this.ui.viewport.setHelpersVisible?.(this.helpersVisible);
           },
         },
+        {
+          label: 'Brazier Glow (Manual Night)',
+          checked: Boolean(this.ui.viewport.getBrazierManualGlow?.()),
+          action: () => {
+            const cur = Boolean(this.ui.viewport.getBrazierManualGlow?.());
+            const next = this.ui.viewport.setBrazierManualGlow?.(!cur);
+            this.ui.showToast(`Brazier Glow: ${next ? 'BẬT (thủ công)' : 'AUTO (theo biến night)'}`);
+          },
+        },
         { sep: true },
         {
           label: 'Game View',
@@ -220,13 +229,15 @@ export class ViewportUIController {
     if (!surface) return;
 
     surface.addEventListener('dragover', (e) => {
+      const hasFile = e.dataTransfer?.types?.includes('Files');
       const hasAsset =
         this.ui._draggedAssetId ||
         e.dataTransfer?.types?.includes('application/x-tbeat-asset');
-      if (!hasAsset) return;
+      if (!hasAsset && !hasFile) return;
       e.preventDefault();
       if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
       surface.classList.add('drop-active');
+      if (!hasAsset) return;
       const assetId =
         this.ui._draggedAssetId || e.dataTransfer?.getData('application/x-tbeat-asset');
       const asset = assetId && this.ui.worldState.getAsset(assetId);
@@ -243,6 +254,17 @@ export class ViewportUIController {
     });
 
     surface.addEventListener('drop', (e) => {
+      const droppedFiles = Array.from(e.dataTransfer?.files || []);
+      const zipFile = droppedFiles.find((f) => /\.(zip|tbeat)$/i.test(f.name || ''));
+      if (zipFile) {
+        e.preventDefault();
+        surface.classList.remove('drop-active');
+        this.ui.viewport.clearDropGhost?.();
+        this.ui._draggedAssetId = null;
+        this.ui.openZipOrMapPackage?.(zipFile);
+        return;
+      }
+
       const assetId =
         this.ui._draggedAssetId || e.dataTransfer?.getData('application/x-tbeat-asset');
       surface.classList.remove('drop-active');

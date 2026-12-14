@@ -158,54 +158,141 @@ export function validate(rawParams = {}, rawSeed = null) {
     dof: { on: Boolean(sourcePost.dof?.on), focus: clamp(sourcePost.dof?.focus, 0, 1000, 25), aperture: clamp(sourcePost.dof?.aperture, 0, 0.01, 0.0004), maxBlur: clamp(sourcePost.dof?.maxBlur, 0, 0.1, 0.01) },
   };
 
-  return {
-    params: {
-      timeOfDay,
-      skyColor,
-      fog: { color: fogColor, density: fogDensity },
-      sunIntensity,
-      sunColor,
-      sunDirection,
-      ambient,
-      ambientColor,
-      seed,
-      version: 1,
-      look,
-      timeOfDayHours,
-      renderer: {
-        toneMapping: enumValue(p.renderer?.toneMapping, ['ACES', 'Neutral', 'Reinhard', 'Off'], 'ACES'),
-        exposure: clamp(p.renderer?.exposure, 0.1, 3, 1),
-        shadowType: enumValue(p.renderer?.shadowType, ['PCFSoft', 'VSM'], 'PCFSoft'),
-        pixelRatioCap: clamp(p.renderer?.pixelRatioCap, 1, 2, 2),
-      },
-      sky: {
-        mode: skyMode,
-        sunElevation: clamp(sourceSky.sunElevation, -90, 90, 28),
-        sunAzimuth: clamp(sourceSky.sunAzimuth, 0, 360, 140),
-        turbidity: clamp(sourceSky.turbidity, 1, 20, 4),
-        rayleigh: clamp(sourceSky.rayleigh, 0, 4, 1.5),
-        mieCoefficient: clamp(sourceSky.mieCoefficient, 0, 0.1, 0.005),
-        mieDirectionalG: clamp(sourceSky.mieDirectionalG, 0, 0.99, 0.8),
-        hdriAssetId: typeof sourceSky.hdriAssetId === 'string' ? sourceSky.hdriAssetId : null,
-        textureAssetId: typeof sourceSky.textureAssetId === 'string' ? sourceSky.textureAssetId : null,
-        textureHash: typeof sourceSky.textureHash === 'string' ? sourceSky.textureHash : null,
-        rotation: clamp(sourceSky.rotation, -360, 360, 0),
-        exposure: clamp(sourceSky.exposure, 0, 5, 1),
-        tint: sanitizeHexColor(sourceSky.tint, '#ffffff'),
-        sunFromSky: Boolean(sourceSky.sunFromSky),
-        iblFromSky: sourceSky.iblFromSky !== undefined ? Boolean(sourceSky.iblFromSky) : Boolean(sourceAmbient.ibl),
-        fogFromHorizon: Boolean(sourceSky.fogFromHorizon),
-        horizonColor: sanitizeHexColor(sourceSky.horizonColor, skyColor),
-      },
-      clouds: { on: Boolean(p.clouds?.on), coverage: clamp(p.clouds?.coverage, 0, 1, 0.45), softness: clamp(p.clouds?.softness, 0, 1, 0.6), speed: clamp(p.clouds?.speed, 0, 1, 0.02), height: clamp(p.clouds?.height, 1, 10000, 400), color: sanitizeHexColor(p.clouds?.color, '#ffffff') },
-      sun: { color: typeof sourceSun.color === 'string' ? sourceSun.color : 'auto', kelvin: clamp(sourceSun.kelvin, 1000, 20000, 5200), intensity: clamp(sourceSun.intensity ?? sunIntensity, 0, 10, sunIntensity), castShadow: sourceSun.castShadow !== false, shadow: { mapSize: Math.round(clamp(sourceSun.shadow?.mapSize, 512, 4096, 2048)), distance: clamp(sourceSun.shadow?.distance, 1, 1000, 120), bias: clamp(sourceSun.shadow?.bias, -0.01, 0.01, -0.0004), normalBias: clamp(sourceSun.shadow?.normalBias, 0, 1, 0.05), cascades: Math.round(clamp(sourceSun.shadow?.cascades, 1, 4, 1)) } },
-      ambient,
-      ambientSettings: { ibl: Boolean(sourceAmbient.ibl), iblIntensity: clamp(sourceAmbient.iblIntensity, 0, 3, 0.9), hemi: { sky: sanitizeHexColor(sourceHemi.sky, '#9ec8ff'), ground: sanitizeHexColor(sourceHemi.ground, '#6b5a3a'), intensity: clamp(sourceHemi.intensity, 0, 3, ambient * 0.75) } },
-      fog: { color: typeof sourceFog.color === 'string' ? sourceFog.color : fogColor, mode: fogMode, density: clamp(sourceFog.density ?? fogDensity, 0, 0.05, fogDensity), heightFalloff: clamp(sourceFog.heightFalloff, 0, 2, 0.05), baseHeight: clamp(sourceFog.baseHeight, -10000, 10000, 0) },
-      post,
-      wind: { direction: vector3(p.wind?.direction, [1, 0, 0.3], -1, 1), strength: clamp(p.wind?.strength, 0, 10, 1), gustiness: clamp(p.wind?.gustiness, 0, 1, 0.4) },
-      quality,
+  const skyObj = {
+    mode: skyMode,
+    sunElevation: clamp(sourceSky.sunElevation, -90, 90, 28),
+    sunAzimuth: clamp(sourceSky.sunAzimuth, 0, 360, 140),
+    turbidity: clamp(sourceSky.turbidity, 1, 20, 4),
+    rayleigh: clamp(sourceSky.rayleigh, 0, 4, 1.5),
+    mieCoefficient: clamp(sourceSky.mieCoefficient, 0, 0.1, 0.005),
+    mieDirectionalG: clamp(sourceSky.mieDirectionalG, 0, 0.99, 0.8),
+    hdriAssetId: typeof sourceSky.hdriAssetId === 'string' ? sourceSky.hdriAssetId : null,
+    textureAssetId: typeof sourceSky.textureAssetId === 'string' ? sourceSky.textureAssetId : null,
+    textureHash: typeof sourceSky.textureHash === 'string' ? sourceSky.textureHash : null,
+    rotation: clamp(sourceSky.rotation, -360, 360, 0),
+    exposure: clamp(sourceSky.exposure, 0, 5, 1),
+    tint: sanitizeHexColor(sourceSky.tint, '#ffffff'),
+    sunFromSky: Boolean(sourceSky.sunFromSky),
+    iblFromSky: sourceSky.iblFromSky !== undefined ? Boolean(sourceSky.iblFromSky) : Boolean(sourceAmbient.ibl),
+    fogFromHorizon: Boolean(sourceSky.fogFromHorizon),
+    horizonColor: sanitizeHexColor(sourceSky.horizonColor, skyColor),
+  };
+  if (sourceSky.style !== undefined) {
+    skyObj.style = enumValue(sourceSky.style, ['physical', 'stylized', 'gradient', 'panorama'], 'stylized');
+  }
+
+  const outParams = {
+    timeOfDay,
+    skyColor,
+    fog: { color: fogColor, density: fogDensity },
+    sunIntensity,
+    sunColor,
+    sunDirection,
+    ambient,
+    ambientColor,
+    seed,
+    version: 1,
+    look,
+    timeOfDayHours,
+    renderer: {
+      toneMapping: enumValue(p.renderer?.toneMapping, ['ACES', 'Neutral', 'Reinhard', 'Off'], 'ACES'),
+      exposure: clamp(p.renderer?.exposure, 0.1, 3, 1),
+      shadowType: enumValue(p.renderer?.shadowType, ['PCFSoft', 'VSM'], 'PCFSoft'),
+      pixelRatioCap: clamp(p.renderer?.pixelRatioCap, 1, 2, 2),
     },
+    sky: skyObj,
+    clouds: { on: Boolean(p.clouds?.on), coverage: clamp(p.clouds?.coverage, 0, 1, 0.45), softness: clamp(p.clouds?.softness, 0, 1, 0.6), speed: clamp(p.clouds?.speed, 0, 1, 0.02), height: clamp(p.clouds?.height, 1, 10000, 400), color: sanitizeHexColor(p.clouds?.color, '#ffffff') },
+    sun: { color: typeof sourceSun.color === 'string' ? sourceSun.color : 'auto', kelvin: clamp(sourceSun.kelvin, 1000, 20000, 5200), intensity: clamp(sourceSun.intensity ?? sunIntensity, 0, 10, sunIntensity), castShadow: sourceSun.castShadow !== false, shadow: { mapSize: Math.round(clamp(sourceSun.shadow?.mapSize, 512, 4096, 2048)), distance: clamp(sourceSun.shadow?.distance, 1, 1000, 120), bias: clamp(sourceSun.shadow?.bias, -0.01, 0.01, -0.0004), normalBias: clamp(sourceSun.shadow?.normalBias, 0, 1, 0.05), cascades: Math.round(clamp(sourceSun.shadow?.cascades, 1, 4, 1)) } },
+    ambient,
+    ambientSettings: { ibl: Boolean(sourceAmbient.ibl), iblIntensity: clamp(sourceAmbient.iblIntensity, 0, 3, 0.9), hemi: { sky: sanitizeHexColor(sourceHemi.sky, '#9ec8ff'), ground: sanitizeHexColor(sourceHemi.ground, '#6b5a3a'), intensity: clamp(sourceHemi.intensity, 0, 3, ambient * 0.75) } },
+    fog: { color: typeof sourceFog.color === 'string' ? sourceFog.color : fogColor, mode: fogMode, density: clamp(sourceFog.density ?? fogDensity, 0, 0.05, fogDensity), heightFalloff: clamp(sourceFog.heightFalloff, 0, 2, 0.05), baseHeight: clamp(sourceFog.baseHeight, -10000, 10000, 0) },
+    post,
+    wind: { direction: vector3(p.wind?.direction, [1, 0, 0.3], -1, 1), strength: clamp(p.wind?.strength, 0, 10, 1), gustiness: clamp(p.wind?.gustiness, 0, 1, 0.4) },
+    quality,
+  };
+
+  if (p.time && typeof p.time === 'object' && !Array.isArray(p.time)) {
+    const rawT = Number(p.time.timeOfDay ?? timeOfDayHours);
+    const wrappedT = Number.isFinite(rawT) ? ((rawT % 24) + 24) % 24 : timeOfDayHours;
+    const rawDayLen = Number(p.time.dayLengthSec ?? 600);
+    if (p.time.dayLengthSec !== undefined && (!Number.isFinite(rawDayLen) || rawDayLen <= 0)) {
+      warnings.push('environment.time.dayLengthSec không hợp lệ, clamp >= 10s.');
+    }
+    const rawLat = Number(p.time.latitude ?? 21);
+    if (p.time.latitude !== undefined && (!Number.isFinite(rawLat) || rawLat < -90 || rawLat > 90)) {
+      warnings.push('environment.time.latitude ngoài [-90, 90], đã clamp.');
+    }
+    outParams.time = {
+      mode: enumValue(p.time.mode, ['astronomical', 'artistic', 'manual'], 'astronomical'),
+      timeOfDay: round4(wrappedT >= 24 ? 0 : wrappedT),
+      dayOfYear: Math.round(clamp(p.time.dayOfYear, 1, 366, 172)),
+      latitude: round4(clampNumber(p.time.latitude, -90, 90, 21)),
+      northOffset: round4(clampNumber(p.time.northOffset, -360, 360, 0)),
+      dayLengthSec: round4(clampNumber(p.time.dayLengthSec, 10, 86400, 600)),
+      playing: Boolean(p.time.playing),
+      speed: round4(clampNumber(p.time.speed, 0, 3600, 1)),
+      loop: p.time.loop !== false,
+      ...(p.time.manualElevation !== undefined ? { manualElevation: round4(clampNumber(p.time.manualElevation, -90, 90, 30)) } : {}),
+      ...(p.time.manualAzimuth !== undefined ? { manualAzimuth: round4(((Number(p.time.manualAzimuth) || 140) % 360 + 360) % 360) } : {}),
+      ...(p.time.artistic && typeof p.time.artistic === 'object' ? { artistic: { ...p.time.artistic } } : {}),
+    };
+  }
+
+  if (p.celestial && typeof p.celestial === 'object' && !Array.isArray(p.celestial)) {
+    const sunC = p.celestial.sun && typeof p.celestial.sun === 'object' ? p.celestial.sun : {};
+    const moonC = p.celestial.moon && typeof p.celestial.moon === 'object' ? p.celestial.moon : {};
+    const starsC = p.celestial.stars && typeof p.celestial.stars === 'object' ? p.celestial.stars : {};
+    outParams.celestial = {
+      sun: {
+        enabled: sunC.enabled !== false,
+        disc: sunC.disc !== false,
+        sizeDeg: clamp(sunC.sizeDeg, 0.1, 10, 0.53),
+        glow: clamp(sunC.glow, 0, 2, 0.6),
+      },
+      moon: {
+        enabled: moonC.enabled !== false,
+        phaseMode: enumValue(moonC.phaseMode, ['auto', 'manual'], 'auto'),
+        phase: clamp(moonC.phase, 0, 1, 0.5),
+        sizeDeg: clamp(moonC.sizeDeg, 0.1, 10, 0.6),
+        tint: sanitizeHexColor(moonC.tint, '#cfd8ff'),
+        lightIntensity: clamp(moonC.lightIntensity, 0, 2, 0.25),
+        textureAssetId: typeof moonC.textureAssetId === 'string' && moonC.textureAssetId.trim() ? moonC.textureAssetId.trim() : null,
+        orbitOffsetHours: round4(clampNumber(moonC.orbitOffsetHours, -12, 12, 0.8)),
+      },
+      stars: {
+        enabled: starsC.enabled !== false,
+        density: clamp(starsC.density, 0, 3, 1.0),
+        brightness: clamp(starsC.brightness, 0, 3, 1.0),
+        twinkle: clamp(starsC.twinkle, 0, 2, 0.3),
+        milkyWayAssetId: typeof starsC.milkyWayAssetId === 'string' && starsC.milkyWayAssetId.trim() ? starsC.milkyWayAssetId.trim() : null,
+      },
+    };
+  }
+
+  if (p.tod && typeof p.tod === 'object' && !Array.isArray(p.tod)) {
+    outParams.tod = {
+      profile: typeof p.tod.profile === 'string' && p.tod.profile.trim() ? p.tod.profile.trim() : 'stylized_fantasy',
+      interp: enumValue(p.tod.interp, ['linear', 'smoothstep', 'catmull-rom'], 'smoothstep'),
+      curves: p.tod.curves && typeof p.tod.curves === 'object' && !Array.isArray(p.tod.curves)
+        ? JSON.parse(JSON.stringify(p.tod.curves))
+        : {},
+    };
+  }
+
+  if (p.weather && typeof p.weather === 'object' && !Array.isArray(p.weather)) {
+    outParams.weather = {
+      cloudCoverage: clamp(p.weather.cloudCoverage, 0, 1, 0.4),
+      sunOcclusion: clamp(p.weather.sunOcclusion, 0, 1, 0),
+      fogBoost: clamp(p.weather.fogBoost, 0, 1, 0),
+    };
+  }
+
+  if (Array.isArray(p.bindings)) {
+    outParams.bindings = JSON.parse(JSON.stringify(p.bindings));
+  }
+
+  return {
+    params: outParams,
     warnings,
   };
 }

@@ -14,11 +14,12 @@ npm run test:selftest:setup
 npm run test:selftest
 ```
 
-The browser suite opens the editor, selects the Console panel, clicks **Run
-Self-Test**, and fails if any of the 156 cases fail or if the default library
-model cannot load in the Three.js viewport. The Open World cases include
-100,000-object Outliner virtualization and indexed search. The suite uses
-SwiftShader so it can run without a hardware GPU.
+The browser suite opens the editor, runs all Playwright specs (including the
+176-case in-app **Self-Test**, `full-feature-regression.spec.js`, header menus,
+importers, Phase 7B day/night, and handoff E2E), and fails if any check fails
+or if the default library model cannot load in the Three.js viewport. The Open
+World cases include 100,000-object Outliner virtualization and indexed search.
+The suite uses SwiftShader so it can run without a hardware GPU.
 
 Production checks:
 

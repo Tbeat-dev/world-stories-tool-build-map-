@@ -44,6 +44,7 @@ import {
   DuplicateZoneCommand,
   ExtractGlbMaterialsCommand,
   GroupObjectsCommand,
+  ImportMapPackageCommand,
   InstantiatePrefabCommand,
   PasteObjectsCommand,
   RemoveAssetCommand,
@@ -51,6 +52,7 @@ import {
   ReparentObjectCommand,
   ReparentObjectsBatchCommand,
   RestoreCheckpointCommand,
+  SetEnvironmentCommand,
   SnapToTerrainCommand,
   SmartAssignAssetsCommand,
   UngroupObjectCommand,
@@ -143,6 +145,12 @@ import {
   exportTbeatPackage,
   relinkMissingAssets,
 } from './packageArchive.js';
+import {
+  detectZipPackageKind,
+  dryRunMapPackage,
+  getMapPackageAdapter,
+} from './mapPackage/registry.js';
+import './mapPackage/sylvanAdapter.js';
 import { dryRunZoneWorldMigration, migrateZoneWorldToV2 } from './migration.js';
 import {
   extractGlbResourcesForModel,
@@ -183,6 +191,11 @@ import {
 } from './ai/smartAssignLlm.js';
 import { ContentBrowserController } from './ui/contentBrowser.js';
 import { DetailsController } from './ui/details.js';
+import { renderMaterialSectionBody } from './ui/detailsMaterial.js';
+import { LightingTimePanel } from './ui/lightingTimePanel.js';
+import { kelvinToHex } from './environment/celestial.js';
+import { createDefaultPhase7bEnvironment } from './environment/envVariables.js';
+import { normalizeBinding } from './environment/bindings.js';
 import { importNonModelFiles } from './importers/pipeline.js';
 import { detectImporter, getImporter, IMPORT_PRESETS } from './importers/registry.js';
 import {
@@ -230,6 +243,7 @@ export class EditorUI {
     this.inspectorTab = 'all'; // 'all' | 'transform' | 'material'
     this.rightPanelTab = 'inspector'; // 'inspector' | 'ai-builder'
     this.aiPanelOpen = false;
+    this.lightingPanelOpen = false;
     this.transformLocked = false;
     this.clipboard = null;
     this._lastClickedHierarchyId = null;
@@ -283,6 +297,7 @@ export class EditorUI {
     this.contentBrowser = new ContentBrowserController({ ui: this });
     this.viewportUI = new ViewportUIController({ ui: this });
     this.aiSettings = new AISettingsController({ ui: this });
+    this.lightingTimePanel = new LightingTimePanel({ ui: this });
     this.accordionState = this.details.accordionState;
 
     this._cacheElements();
@@ -296,6 +311,7 @@ export class EditorUI {
     this.details.init();
     this.contentBrowser.init();
     this.viewportUI.init();
+    this.lightingTimePanel.init();
     this._bindSplittersAndCollapse();
     this._bindToolbar();
     this._bindViewportControls();
@@ -393,7 +409,9 @@ export class EditorUI {
       btnArrayPlacement: document.getElementById('btn-array-placement'),
       btnGroup: document.getElementById('btn-group'),
       btnUngroup: document.getElementById('btn-ungroup'),
+      btnOpenLightingTime: document.getElementById('btn-open-lighting-time'),
       btnOpenAiBuilder: document.getElementById('btn-open-ai-builder'),
+      panelLightingTime: document.getElementById('panel-lighting-time'),
       createEntitySelect: document.getElementById('create-entity-select'),
       btnMaterialsMgr: document.getElementById('btn-materials-mgr'),
       btnPrefabsMgr: document.getElementById('btn-prefabs-mgr'),
@@ -421,6 +439,7 @@ export class EditorUI {
       inputLoadJson: document.getElementById('input-load-json'),
       inputLoadZip: document.getElementById('input-load-zip'),
       inputImportTbeat: document.getElementById('input-import-tbeat'),
+      inputImportMapPkg: document.getElementById('input-import-map-pkg'),
       inputRelinkAssets: document.getElementById('input-relink-assets'),
       btnVpOptions: document.getElementById('btn-vp-options'),
       btnVpCamera: document.getElementById('btn-vp-camera'),
@@ -452,6 +471,7 @@ export class EditorUI {
 
       cameraSelect: document.getElementById('viewport-camera-select'),
       shadingSelect: document.getElementById('viewport-shading-select'),
+      bookmarkSelect: document.getElementById('viewport-bookmark-select'),
       axisSvg: document.getElementById('viewport-axis-svg'),
       viewportHud: document.getElementById('viewport-hud'),
 
@@ -599,6 +619,7 @@ export class EditorUI {
     this._setBtnContent(this.el.btnUePause, ICONS.pause);
     this._setBtnContent(this.el.btnUeStop, ICONS.stop);
     this._setBtnContent(this.el.btnRunGame, ICONS.check);
+    this._setBtnContent(this.el.btnOpenLightingTime, ICONS.sun);
     this._setBtnContent(this.el.btnOpenAiBuilder, ICONS.sparkle);
     this._setBtnContent(this.el.btnDuplicate, ICONS.duplicate);
     this._setBtnContent(this.el.btnDelete, ICONS.trash);
@@ -719,6 +740,7 @@ export class EditorUI {
         this.renderAssets();
         this.renderInspector();
         this.renderToolbar();
+        this.renderBookmarkSelector();
         this.renderProblems();
         this.renderAiZoneOptions();
         this.renderAiHistory();
@@ -1252,6 +1274,283 @@ export class EditorUI {
     return dryRun;
   }
 
+  async openZipOrMapPackage(file) {
+    if (!file) return null;
+    try {
+      const detected = await detectZipPackageKind(file);
+      if (detected.kind === 'map_package') {
+        return await this.openImportMapPackageModal(file, { detected });
+      }
+      if (detected.kind === 'tbeat_project') {
+        return await this.openImportTbeatModal(file);
+      }
+      if (detected.kind === 'open_world_cells') {
+        this.openModal({
+          title: `Phát hiện Open World .zip: ${this._escape(file.name)}`,
+          bodyHtml: `<p>Gói này là bản lưu Open World Cell (${detected.entryCount} mục trong Central Directory). Chưa có thay đổi nào được áp dụng vào cảnh.</p><p>Bạn muốn tải thế giới này ngay không?</p>`,
+          actions: [
+            { label: 'Hủy', onClick: () => this.closeModal() },
+            {
+              label: 'Load Open World .zip',
+              className: 'primary',
+              onClick: async () => {
+                this.closeModal();
+                try {
+                  const result = await importWorldCellsZip(await file.arrayBuffer());
+                  if (!result.ok) {
+                    this.showValidationErrorsModal('Không thể Load Open World .zip', result.errors || []);
+                    return;
+                  }
+                  await this._loadImportedWorld(file.name, result.data);
+                  this.showToast(`Đã Load ${result.cellCount} Cell (${result.objectCount} Object) từ ZIP.`);
+                } catch (err) {
+                  this.showValidationErrorsModal('Không thể Load Open World .zip', [err.message]);
+                }
+              },
+            },
+          ],
+        });
+        return detected;
+      }
+      this.showValidationErrorsModal('Gói ZIP không khớp định dạng hỗ trợ', [
+        `Không phát hiện được map_manifest.json, gói dự án .tbeat, hoặc Open World Cell .zip trong "${file.name}" (${detected.entryCount} mục đọc từ Central Directory).`,
+      ]);
+      return detected;
+    } catch (error) {
+      this.showValidationErrorsModal('Không đọc được tệp ZIP', [error?.message || 'Lỗi đọc Central Directory của ZIP.']);
+      return null;
+    }
+  }
+
+  async openImportMapPackageModal(file, { detected = null } = {}) {
+    if (!file) return null;
+    const controller = new AbortController();
+    this.openModal({
+      title: `Kiểm tra Map Package "${this._escape(file.name)}" (Dry-run)`,
+      bodyHtml: `<div class="field-row"><div id="map-pkg-dry-label" class="readonly-value">Đang đọc Central Directory và map_manifest.json…</div><progress id="map-pkg-dry-bar" max="100" value="15" style="width:100%;height:10px;margin-top:8px;"></progress></div>`,
+      actions: [{ label: 'Hủy', className: 'danger', onClick: () => controller.abort() }],
+    });
+
+    const dryRun = await dryRunMapPackage(file, this.worldState, {
+      _detected: detected,
+      signal: controller.signal,
+      onProgress: (ev) => {
+        const labelEl = document.getElementById('map-pkg-dry-label');
+        const barEl = document.getElementById('map-pkg-dry-bar');
+        if (labelEl && ev?.label) labelEl.textContent = ev.label;
+        if (barEl && ev?.total) barEl.value = Math.min(100, Math.round((ev.current / ev.total) * 100));
+      },
+    });
+    this.closeModal();
+
+    if (dryRun.canceled) {
+      this.showToast('Đã hủy kiểm tra Map Package.');
+      return dryRun;
+    }
+    if (dryRun.redirectKind === 'tbeat_project') {
+      return await this.openImportTbeatModal(file);
+    }
+    if (!dryRun.ok) {
+      this.showValidationErrorsModal('Map Package không hợp lệ', dryRun.errors || []);
+      return dryRun;
+    }
+
+    const counts = dryRun.counts || {};
+    const caps = dryRun.capabilities || {};
+    const warningsHtml = dryRun.warnings?.length
+      ? `<ul class="error-list">${dryRun.warnings.map((w) => `<li>${this._escape(w)}</li>`).join('')}</ul>`
+      : '';
+    const dirtyNoticeHtml = this.commandManager.isDirty
+      ? `<div class="field-row" style="padding:8px 10px;border:1px solid #d97706;background:rgba(217,119,6,0.12);border-radius:6px;margin-bottom:10px;">
+           <strong>Cảnh báo chưa lưu:</strong> World hiện tại đang có thay đổi chưa lưu. Khi xác nhận, hệ thống sẽ tự tạo Checkpoint trước khi nhập và hỗ trợ <strong>Undo 1 bước</strong>.
+         </div>`
+      : '';
+
+    const defaultTerrainMode = caps.hasHeightmap ? 'heightmap' : 'terrain_glb';
+    const glbOptionDisabled = caps.hasTerrainGlb ? '' : 'disabled';
+    const hmOptionDisabled = caps.hasHeightmap ? '' : 'disabled';
+
+    const executeImport = async (opts) => {
+      const adapter = getMapPackageAdapter(dryRun.adapterId);
+      if (!adapter || typeof adapter.importPackage !== 'function') {
+        this.showValidationErrorsModal('Chưa sẵn sàng nhập Map Package', [
+          `Adapter "${dryRun.adapterId}" mới hỗ trợ Dry-Run; bộ dựng cảnh đang được cài đặt.`,
+        ]);
+        return;
+      }
+
+      const applyController = new AbortController();
+      this.openModal({
+        title: `Đang nhập "${this._escape(dryRun.packageName)}"…`,
+        bodyHtml: `<div class="field-row"><div id="map-pkg-apply-label" class="readonly-value">Đang tạo Checkpoint an toàn trước khi nhập…</div><progress id="map-pkg-apply-bar" max="100" value="5" style="width:100%;height:10px;margin-top:8px;"></progress></div>`,
+        actions: [{ label: 'Hủy & Rollback', className: 'danger', onClick: () => applyController.abort() }],
+      });
+
+      const updateProgress = (ev) => {
+        const labelEl = document.getElementById('map-pkg-apply-label');
+        const barEl = document.getElementById('map-pkg-apply-bar');
+        if (labelEl && ev?.label) labelEl.textContent = ev.label;
+        if (barEl && ev?.total) barEl.value = Math.min(100, Math.round((ev.current / ev.total) * 100));
+      };
+
+      try {
+        const checkpointRes = await saveCheckpoint(this.worldState, `Trước Import Map: ${dryRun.packageName}`);
+        if (!checkpointRes?.ok) {
+          throw new Error(checkpointRes?.errors?.join('; ') || 'Không thể tạo Checkpoint trước khi Import.');
+        }
+
+        const buildRes = await adapter.importPackage(dryRun, this.worldState, {
+          ...opts,
+          signal: applyController.signal,
+          onProgress: updateProgress,
+        });
+        if (!buildRes?.ok) {
+          throw new Error(buildRes?.errors?.join('; ') || 'Không thể chuyển đổi dữ liệu Map Package.');
+        }
+
+        updateProgress({ current: 95, total: 100, label: 'Đang ghi Transaction vào WorldState (Undo 1 bước)…' });
+        this.aiPreview?.clear?.();
+        this.commandManager.execute(
+          new ImportMapPackageCommand({
+            nextWorldData: buildRes.worldData,
+            activeZoneId: buildRes.activeZoneId || null,
+            selection: [],
+            label: `Import Map Package (${dryRun.packageName})`,
+          })
+        );
+        if (typeof this.viewport?.resolveAssetsForLoad === 'function') {
+          await this.viewport.resolveAssetsForLoad(this.worldState.getAssets());
+        }
+        this.closeModal();
+        this.renderAll();
+        if (typeof this.renderBookmarkSelector === 'function') this.renderBookmarkSelector();
+        this.showToast(`Đã nhập "${dryRun.packageName}" (${counts.placements || 0} instances, 1 bước Undo).`);
+        if (buildRes.reportNotes?.length) {
+          for (const note of buildRes.reportNotes) this.logConsole('info', note);
+        }
+      } catch (err) {
+        this.closeModal();
+        if (err?.name === 'AbortError' || applyController.signal.aborted) {
+          this.showToast('Đã hủy Import Map Package (thế giới gốc giữ nguyên).');
+        } else {
+          this.showValidationErrorsModal('Import Map Package thất bại (đã Rollback an toàn)', [err?.message || 'Lỗi không xác định.']);
+        }
+      }
+    };
+
+    this.openModal({
+      title: `Import Map Package: ${this._escape(dryRun.packageName)}`,
+      bodyHtml: `
+        ${dirtyNoticeHtml}
+        <ul id="map-pkg-dryrun-summary" style="margin:0 0 10px;padding-left:18px;font-size:12px;line-height:1.55;color:var(--text-primary,#e2e8f0);">
+          <li>Adapter: <strong>${this._escape(dryRun.adapterLabel)}</strong> (v${this._escape(dryRun.version)}) · Seed: <strong>${this._escape(String(dryRun.seed))}</strong></li>
+          <li>Thế giới: <strong>${dryRun.worldSize}×${dryRun.worldSize}m</strong> · Độ cao: <strong>${dryRun.heightRange.minY.toFixed(2)}m → ${dryRun.heightRange.maxY.toFixed(2)}m</strong> · Mặt nước: <strong>${dryRun.waterLevel.toFixed(2)}m</strong></li>
+          <li>Thành phần: <strong>${counts.biomes ?? 0} Biomes</strong> · <strong>${counts.placements ?? 0} Placements</strong> (${counts.uniqueModels ?? 0} glTF) · <strong>${counts.trails ?? 0} Trails</strong> · <strong>${counts.pools ?? 0} Pools</strong></li>
+          <li>Sanctum: <strong>${counts.pillars ?? 0} Pillars</strong> · <strong>${counts.braziers ?? 0} Braziers</strong> · <strong>${counts.stelae ?? 0} Stelae</strong> · Textures: <strong>${(counts.terrainTextures ?? 0) + (counts.customTextures ?? 0)}</strong></li>
+          <li>Dung lượng giải nén ước tính: <strong>${this._formatBytesShort(dryRun.estimatedBytes)}</strong></li>
+        </ul>
+        ${warningsHtml}
+        <div class="field-row" style="margin-top:10px;">
+          <label style="display:block;font-weight:600;margin-bottom:4px;">Chế độ nhập</label>
+          <label style="display:flex;align-items:center;gap:6px;margin-bottom:4px;">
+            <input type="radio" name="map-pkg-mode" value="replace" checked />
+            <span>Tạo World mới (Replace — mặc định, tự tạo Checkpoint & Undo 1 bước)</span>
+          </label>
+          <label style="display:flex;align-items:center;gap:6px;opacity:0.6;cursor:not-allowed;" title="Cần remap ID + điểm neo/offset">
+            <input type="radio" name="map-pkg-mode" value="merge" disabled />
+            <span>Merge vào World hiện tại — <em>Sắp có (cần remap ID + điểm neo/offset)</em></span>
+          </label>
+        </div>
+        <div class="field-row" style="margin-top:8px;">
+          <label style="display:block;font-weight:600;margin-bottom:4px;">Preset nhập</label>
+          <label style="display:inline-flex;align-items:center;gap:6px;margin-right:14px;">
+            <input type="radio" name="map-pkg-preset" value="full" checked />
+            <span>Nhập đầy đủ để chỉnh sửa</span>
+          </label>
+          <label style="display:inline-flex;align-items:center;gap:6px;">
+            <input type="radio" name="map-pkg-preset" value="quick" />
+            <span>Nhập nhanh / nhẹ RAM</span>
+          </label>
+        </div>
+        <div class="field-row" style="margin-top:8px;">
+          <label for="map-pkg-terrain-mode" style="display:block;font-weight:600;margin-bottom:4px;">Chế độ địa hình</label>
+          <select id="map-pkg-terrain-mode" style="width:100%;">
+            <option value="heightmap" ${defaultTerrainMode === 'heightmap' ? 'selected' : ''} ${hmOptionDisabled}>Terrain đơn 360×360 (lưới 513×513, chia 8×8 chunk) + Splat 4 kênh (điêu khắc được)</option>
+            <option value="terrain_glb" ${defaultTerrainMode === 'terrain_glb' ? 'selected' : ''} ${glbOptionDisabled}>Dùng terrain/terrain.glb tĩnh (nhẹ RAM, không điêu khắc)</option>
+          </select>
+        </div>
+        <div class="field-row" style="margin-top:8px;">
+          <label style="display:block;font-weight:600;margin-bottom:4px;">Nhóm dữ liệu nhập</label>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:4px 10px;font-size:12px;">
+            <label><input type="checkbox" id="map-pkg-opt-terrain" checked /> Địa hình (Terrain + Splat)</label>
+            <label><input type="checkbox" id="map-pkg-opt-models" checked /> Mô hình glTF &amp; ${counts.placements ?? 0} Instances</label>
+            <label><input type="checkbox" id="map-pkg-opt-biomes" checked /> ${counts.biomes ?? 0} Biomes (Voronoi Regions)</label>
+            <label><input type="checkbox" id="map-pkg-opt-sanctum" checked /> Sanctum (tách nhóm + Braziers)</label>
+            <label><input type="checkbox" id="map-pkg-opt-water" checked /> ${counts.pools ?? 0} Hồ &amp; ${counts.trails ?? 0} Đường mòn</label>
+            <label><input type="checkbox" id="map-pkg-opt-bookmarks" checked /> Camera Bookmarks (POI)</label>
+          </div>
+        </div>
+      `,
+      actions: [
+        { label: 'Hủy', onClick: () => this.closeModal() },
+        {
+          label: 'Nhập Map Package (Replace)',
+          className: 'primary',
+          onClick: () => {
+            const preset = document.querySelector('input[name="map-pkg-preset"]:checked')?.value || 'full';
+            const terrainMode = document.getElementById('map-pkg-terrain-mode')?.value || defaultTerrainMode;
+            const opts = {
+              mode: 'replace',
+              preset,
+              terrainMode,
+              includeTerrain: document.getElementById('map-pkg-opt-terrain')?.checked ?? true,
+              includeModels: document.getElementById('map-pkg-opt-models')?.checked ?? true,
+              includeBiomes: document.getElementById('map-pkg-opt-biomes')?.checked ?? true,
+              includeSanctum: document.getElementById('map-pkg-opt-sanctum')?.checked ?? true,
+              includeWaterAndTrails: document.getElementById('map-pkg-opt-water')?.checked ?? true,
+              includeBookmarks: document.getElementById('map-pkg-opt-bookmarks')?.checked ?? true,
+            };
+            this.closeModal();
+            if (this.commandManager.isDirty) {
+              this.openModal({
+                title: 'Xác nhận thay thế World chưa lưu',
+                bodyHtml: `<p>World hiện tại đang có thay đổi chưa lưu. Hệ thống sẽ tạo <strong>Checkpoint</strong> trước khi thay thế bằng <strong>${this._escape(dryRun.packageName)}</strong>, và bạn có thể <strong>Undo 1 bước</strong> nếu muốn quay lại.</p>`,
+                actions: [
+                  { label: 'Quay lại', onClick: () => this.closeModal() },
+                  {
+                    label: 'Tạo Checkpoint & Nhập ngay',
+                    className: 'primary',
+                    onClick: () => {
+                      this.closeModal();
+                      executeImport(opts);
+                    },
+                  },
+                ],
+              });
+              return;
+            }
+            executeImport(opts);
+          },
+        },
+      ],
+    });
+
+    // Wire preset toggle to auto-switch terrainMode recommendation cleanly
+    const terrainSelect = document.getElementById('map-pkg-terrain-mode');
+    document.querySelectorAll('input[name="map-pkg-preset"]').forEach((radio) => {
+      radio.addEventListener('change', () => {
+        if (!terrainSelect) return;
+        if (radio.value === 'quick' && caps.hasTerrainGlb) {
+          terrainSelect.value = 'terrain_glb';
+        } else if (radio.value === 'full' && caps.hasHeightmap) {
+          terrainSelect.value = 'heightmap';
+        }
+      });
+    });
+
+    return dryRun;
+  }
+
   openRelinkMissingAssetsModal() {
     const missing = this.worldState.getAssets().filter((a) => a.status === 'missing');
     const summaryHtml = missing.length
@@ -1563,6 +1862,10 @@ export class EditorUI {
       this.ungroupSelection();
     });
 
+    this.el.btnOpenLightingTime?.addEventListener('click', () => {
+      this.setLightingPanelOpen(!this.lightingPanelOpen);
+    });
+
     this.el.btnOpenAiBuilder?.addEventListener('click', () => {
       this.setAiPanelOpen(!this.aiPanelOpen);
     });
@@ -1768,6 +2071,13 @@ export class EditorUI {
       e.target.value = '';
     });
 
+    this.el.inputImportMapPkg?.addEventListener('change', async (e) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      await this.openZipOrMapPackage(file);
+      e.target.value = '';
+    });
+
     this.el.inputRelinkAssets?.addEventListener('change', async (e) => {
       const files = e.target.files;
       if (!files?.length) return;
@@ -1923,6 +2233,16 @@ export class EditorUI {
 
     this.el.shadingSelect?.addEventListener('change', (e) => {
       this.viewportUI?.selectShadingMode(e.target.value);
+    });
+
+    this.el.bookmarkSelect?.addEventListener('change', (e) => {
+      const bookmarkId = e.target.value;
+      if (!bookmarkId) return;
+      const bookmarks = this.worldState.getCameraBookmarks?.() || [];
+      const bm = bookmarks.find((item) => item.bookmarkId === bookmarkId);
+      if (!bm) return;
+      this.viewport?.focusCameraPose?.(bm.position, bm.target);
+      this.showToast(`Camera: ${bm.name}`);
     });
 
     this.el.btnInspectorLock?.addEventListener('click', () => {
@@ -2163,6 +2483,21 @@ export class EditorUI {
       this.renderAiZoneOptions();
       this.renderAiPreviewCard();
       this.renderAiHistory();
+    }
+    setTimeout(() => this.viewport.resize(), 20);
+    return next;
+  }
+
+  setLightingPanelOpen(open) {
+    const next = Boolean(open);
+    this.lightingPanelOpen = next;
+    this.dockManager?.setLightingPanelOpen(next);
+    if (this.el.panelLightingTime) {
+      this.el.panelLightingTime.hidden = !next;
+    }
+    this.el.btnOpenLightingTime?.classList.toggle('active-toggle', next);
+    if (next) {
+      this.lightingTimePanel?.render();
     }
     setTimeout(() => this.viewport.resize(), 20);
     return next;
@@ -5938,7 +6273,9 @@ export class EditorUI {
     const audioRefs = this.worldState.getObjects().filter((object) => object.audio?.assetId === assetId);
     const environment = this.worldState.getEnvironment();
     const skyRef = environment?.sky?.textureAssetId === assetId || environment?.sky?.hdriAssetId === assetId;
-    const usageCount = instances.length + audioRefs.length + Number(skyRef);
+    const moonRef = environment?.celestial?.moon?.textureAssetId === assetId;
+    const milkyRef = environment?.celestial?.stars?.milkyWayAssetId === assetId;
+    const usageCount = instances.length + audioRefs.length + Number(skyRef) + Number(moonRef) + Number(milkyRef);
     const supportsPhysical = isPhysicalDeleteSupported();
 
     const refListHtml =
@@ -5949,7 +6286,7 @@ export class EditorUI {
               (o) =>
                 `<div class="scan-item"><span>${this._escape(o.name)}</span> <span class="tree-meta">(${this._escape(o.objectId)})</span></div>`
             )
-            .join('')}${audioRefs.map((object) => `<div class="scan-item"><span>${this._escape(object.name)} · Audio</span> <span class="tree-meta">(${this._escape(object.objectId)})</span></div>`).join('')}${skyRef ? '<div class="scan-item"><span>Environment · Sky</span></div>' : ''}</div>`;
+            .join('')}${audioRefs.map((object) => `<div class="scan-item"><span>${this._escape(object.name)} · Audio</span> <span class="tree-meta">(${this._escape(object.objectId)})</span></div>`).join('')}${skyRef ? '<div class="scan-item"><span>Environment · Sky</span></div>' : ''}${moonRef ? '<div class="scan-item"><span>Environment · Moon Texture</span></div>' : ''}${milkyRef ? '<div class="scan-item"><span>Environment · Milky Way</span></div>' : ''}</div>`;
 
     const actions = [];
 
@@ -6197,6 +6534,7 @@ export class EditorUI {
 
   renderAll() {
     this.renderToolbar();
+    this.renderBookmarkSelector();
     this.renderHierarchy();
     this.renderAssets();
     this.renderInspector();
@@ -6206,6 +6544,28 @@ export class EditorUI {
     this.renderProblems();
     this.renderPerformance();
     this._updateHud();
+  }
+
+  renderBookmarkSelector() {
+    const sel = this.el.bookmarkSelect;
+    if (!sel) return;
+    const bookmarks = this.worldState.getCameraBookmarks?.() || [];
+    if (bookmarks.length === 0) {
+      sel.hidden = true;
+      sel.innerHTML = '';
+      return;
+    }
+    const prev = sel.value;
+    sel.hidden = false;
+    sel.innerHTML = [
+      '<option value="">POI Views…</option>',
+      ...bookmarks.map(
+        (bm) => `<option value="${this._escape(bm.bookmarkId)}">${this._escape(bm.name)}</option>`
+      ),
+    ].join('');
+    if (bookmarks.some((bm) => bm.bookmarkId === prev)) {
+      sel.value = prev;
+    }
   }
 
   renderToolbar() {
@@ -6322,39 +6682,95 @@ export class EditorUI {
     const triggers = this.worldState.getTriggers();
     const terrains = this.worldState.getTerrains();
     const filterZone = this.filterZone;
-    const items = [];
+    const env = this.worldState.getEnvironment();
+    const bindings = Array.isArray(env?.bindings) ? env.bindings : [];
+
+    const filteredLights = [];
     for (const l of lights) {
       if (this.worldState.isOpenWorld || filterZone === 'all' || l.zoneId === filterZone) {
-        items.push({ kind: 'light', id: l.lightId, name: l.name, badge: `LIGHT:${l.kind}`, zoneId: l.zoneId });
+        filteredLights.push(l);
       }
     }
+
+    const otherItems = [];
     for (const s of spawns) {
       if (this.worldState.isOpenWorld || filterZone === 'all' || s.zoneId === filterZone) {
-        items.push({ kind: 'spawn', id: s.spawnId, name: s.name, badge: 'SPAWN', zoneId: s.zoneId });
+        otherItems.push({ kind: 'spawn', id: s.spawnId, name: s.name, badge: 'SPAWN', zoneId: s.zoneId });
       }
     }
     for (const t of triggers) {
       if (this.worldState.isOpenWorld || filterZone === 'all' || t.zoneId === filterZone) {
-        items.push({ kind: 'trigger', id: t.triggerId, name: t.name, badge: 'TRIGGER', zoneId: t.zoneId });
+        otherItems.push({ kind: 'trigger', id: t.triggerId, name: t.name, badge: 'TRIGGER', zoneId: t.zoneId });
       }
     }
     for (const tr of terrains) {
       if (this.worldState.isOpenWorld || filterZone === 'all' || tr.zoneId === filterZone) {
-        items.push({ kind: 'terrain', id: tr.terrainId, name: tr.name, badge: 'TERRAIN', zoneId: tr.zoneId });
+        otherItems.push({ kind: 'terrain', id: tr.terrainId, name: tr.name, badge: 'TERRAIN', zoneId: tr.zoneId });
       }
     }
     const tileSets = this.worldState.getTerrainTileSets?.() || [];
     for (const ts of tileSets) {
-      items.push({ kind: 'terrainSet', id: ts.terrainSetId, name: ts.name || ts.terrainSetId, badge: 'TILESET', zoneId: null });
+      otherItems.push({ kind: 'terrainSet', id: ts.terrainSetId, name: ts.name || ts.terrainSetId, badge: 'TILESET', zoneId: null });
     }
-    if (items.length === 0) return;
+
+    if (filteredLights.length > 0) {
+      const shadowCount = filteredLights.filter((l) => Boolean(l.castShadow)).length;
+      const lightsHdr = document.createElement('div');
+      lightsHdr.id = 'entity-lights-header';
+      lightsHdr.className = 'entity-section-header entity-lights-header';
+      lightsHdr.innerHTML = `
+        <span>Scene &amp; Night Lights (${filteredLights.length})</span>
+        <span class="entity-lights-meta">
+          <span class="entity-shadow-counter${shadowCount > 2 ? ' lt-shadow-warn' : ''}" title="${shadowCount > 2 ? 'More than 2 shadow-casting manual lights may reduce GPU frame rate' : 'Shadow-casting manual lights'}">Shadows ${shadowCount}/2</span>
+          <button type="button" id="btn-outliner-add-light" class="entity-mini-add" title="Add Point Light">+</button>
+        </span>
+      `;
+      lightsHdr.querySelector('#btn-outliner-add-light')?.addEventListener('click', (e) => {
+        e.stopPropagation();
+        this.createPhase4Entity('light-point');
+      });
+      listEl.appendChild(lightsHdr);
+
+      for (const l of filteredLights) {
+        const isNightBound = bindings.some(
+          (b) => b && b.enabled !== false && b.targetType === 'light' && b.targetId === l.lightId && (b.source === 'night' || b.source === 'twilight')
+        );
+        const row = document.createElement('div');
+        row.className = 'world-entity-row';
+        if (
+          this.selectedWorldEntity &&
+          this.selectedWorldEntity.kind === 'light' &&
+          this.selectedWorldEntity.id === l.lightId
+        ) {
+          row.classList.add('selected');
+        }
+        row.dataset.entityKind = 'light';
+        row.dataset.entityId = l.lightId;
+        const swatchColor = /^#[0-9a-fA-F]{6}$/.test(String(l.color || ''))
+          ? l.color
+          : resolveCssVarHex('--warning');
+        row.innerHTML = `<span class="entity-color-dot" style="background:${this._escape(swatchColor)};"></span><span class="entity-kind-pill">LIGHT:${this._escape(l.kind)}</span><span class="tree-name">${this._escape(l.name)}</span>${isNightBound ? '<span class="entity-night-badge" title="Auto Night Binding">Night</span>' : ''}${l.castShadow ? '<span class="entity-shadow-badge" title="Casts Shadow">S</span>' : ''}<span class="tree-meta">${this._escape(l.lightId)}</span>`;
+        row.addEventListener('click', () => {
+          this.selectedWorldEntity = { kind: 'light', id: l.lightId };
+          if (this.worldState.getSelection().length > 0) {
+            this.worldState.setSelection([]);
+          } else {
+            this.renderHierarchy();
+            this.renderInspector();
+          }
+        });
+        listEl.appendChild(row);
+      }
+    }
+
+    if (otherItems.length === 0) return;
 
     const hdr = document.createElement('div');
     hdr.className = 'entity-section-header';
-    hdr.textContent = `World Entities (${items.length})`;
+    hdr.textContent = `World Entities (${otherItems.length})`;
     listEl.appendChild(hdr);
 
-    for (const item of items) {
+    for (const item of otherItems) {
       const row = document.createElement('div');
       row.className = 'world-entity-row';
       if (
@@ -6457,9 +6873,13 @@ export class EditorUI {
 
   renderSelfTestReport(report) {
     this.openBottomTab('console');
-    this.el.selfTestSummary.textContent = `SELF-TEST: ${report.passed}/${report.total} PASS`;
+    const skippedCount = report.skipped ?? report.results.filter((r) => r.skipped).length;
+    const failedCount = report.failed ?? report.results.filter((r) => !r.pass && !r.skipped).length;
+    this.el.selfTestSummary.textContent = skippedCount > 0
+      ? `SELF-TEST: ${report.passed}/${report.total} PASS · ${skippedCount} SKIPPED · ${failedCount} FAIL`
+      : `SELF-TEST: ${report.passed}/${report.total} PASS`;
     this.el.selfTestSummary.style.color =
-      report.passed === report.total ? 'var(--success)' : 'var(--danger)';
+      failedCount === 0 ? 'var(--success)' : 'var(--danger)';
 
     this.el.selfTestResults.innerHTML = '';
     for (const item of report.results) {
@@ -6467,8 +6887,8 @@ export class EditorUI {
       row.className = 'test-row';
 
       const badge = document.createElement('span');
-      badge.className = `test-status ${item.pass ? 'pass' : 'fail'}`;
-      badge.textContent = item.pass ? 'PASS' : 'FAIL';
+      badge.className = `test-status ${item.skipped ? 'warning' : item.pass ? 'pass' : 'fail'}`;
+      badge.textContent = item.skipped ? 'SKIPPED' : item.pass ? 'PASS' : 'FAIL';
 
       const text = document.createElement('span');
       text.textContent = `${item.id}. ${item.name}${item.detail ? ` — ${item.detail}` : ''}`;
@@ -6848,6 +7268,15 @@ export class EditorUI {
       const lightColor = /^#[0-9a-fA-F]{6}$/.test(String(entity.color || ''))
         ? entity.color
         : defaultLightHex;
+      const kelvinVal = Number(entity.metadata?.kelvin ?? 3200);
+      const flickerVal = Number(entity.metadata?.flicker ?? 0);
+      const totalShadowLights = this.worldState.getLights().filter((l) => Boolean(l.castShadow)).length;
+      const env = this.worldState.getEnvironment();
+      const nightBinding = Array.isArray(env?.bindings)
+        ? env.bindings.find(
+            (b) => b && b.targetType === 'light' && b.targetId === entity.lightId && (b.source === 'night' || b.source === 'twilight')
+          )
+        : null;
       fieldsHtml = `
         <div class="field-row">
           <div class="input-prefix-wrap">
@@ -6867,6 +7296,29 @@ export class EditorUI {
               <input id="we-light-intensity" type="number" min="0" step="0.1" value="${entity.intensity}" placeholder="1.0" />
             </div>
           </div>
+        </div>
+        <div class="field-row">
+          <div class="input-prefix-wrap">
+            <span class="input-prefix">Kelvin</span>
+            <input id="we-light-kelvin" type="number" min="1500" max="12000" step="100" value="${kelvinVal}" />
+          </div>
+          <div class="lt-kelvin-presets">
+            <button type="button" class="lt-kelvin-btn" data-kelvin="2200">2200K</button>
+            <button type="button" class="lt-kelvin-btn" data-kelvin="3000">3000K</button>
+            <button type="button" class="lt-kelvin-btn" data-kelvin="4500">4500K</button>
+            <button type="button" class="lt-kelvin-btn" data-kelvin="6500">6500K</button>
+          </div>
+        </div>
+        <div class="form-grid-2 field-row">
+          <label class="checkbox-field"><input id="we-light-shadow" type="checkbox"${entity.castShadow ? ' checked' : ''} /> Cast Shadow</label>
+          <div class="input-prefix-wrap">
+            <span class="input-prefix">Flicker</span>
+            <input id="we-light-flicker" type="number" min="0" max="1" step="0.05" value="${flickerVal}" />
+          </div>
+        </div>
+        ${totalShadowLights > 2 ? `<div class="lt-shadow-warning" id="we-light-shadow-warn">Warning: ${totalShadowLights} shadow-casting lights active (recommended max 2).</div>` : ''}
+        <div class="field-row">
+          <button id="we-light-night-bind" type="button" class="${nightBinding ? 'primary' : ''}" style="width:100%;">${nightBinding ? 'Remove Night Binding' : 'Night Light (Auto Sunset→Dawn)'}</button>
         </div>
         <div class="field-row">
           <div class="tf-row-head"><span class="tf-row-title">Loc</span></div>
@@ -7014,6 +7466,30 @@ export class EditorUI {
     `;
 
     if (ref.kind === 'terrain' || ref.kind === 'terrainSet') {
+      const terMatAcc = document.createElement('div');
+      terMatAcc.className = 'accordion-group';
+      terMatAcc.dataset.accKey = 'material';
+      const terMatHead = document.createElement('button');
+      terMatHead.type = 'button';
+      terMatHead.className = 'accordion-header';
+      terMatHead.innerHTML = '<span>Material</span><span>▾</span>';
+      const terMatBody = document.createElement('div');
+      terMatBody.className = 'accordion-body';
+      terMatHead.addEventListener('click', () => {
+        const collapsed = terMatAcc.classList.toggle('collapsed');
+        const toggleSpan = terMatHead.lastElementChild;
+        if (toggleSpan) toggleSpan.textContent = collapsed ? '▸' : '▾';
+      });
+      renderMaterialSectionBody({
+        container: terMatBody,
+        ui: this,
+        ws: this.worldState,
+        terrainId: ref.kind === 'terrain' ? ref.id : null,
+        terrainSetId: ref.kind === 'terrainSet' ? ref.id : null,
+      });
+      terMatAcc.append(terMatHead, terMatBody);
+      body.appendChild(terMatAcc);
+
       const readLayersFromDom = () => {
         const cards = [...body.querySelectorAll('.tb-layer-card')];
         return cards.map((card, i) => ({
@@ -7068,11 +7544,83 @@ export class EditorUI {
       });
     }
 
+    if (ref.kind === 'light') {
+      const kelvinInput = body.querySelector('#we-light-kelvin');
+      const colorInput = body.querySelector('#we-light-color');
+      kelvinInput?.addEventListener('change', () => {
+        const k = Number(kelvinInput.value);
+        if (Number.isFinite(k) && colorInput) {
+          colorInput.value = kelvinToHex(k);
+        }
+      });
+      body.querySelectorAll('.lt-kelvin-btn').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const k = Number(btn.dataset.kelvin);
+          if (kelvinInput) kelvinInput.value = String(k);
+          if (colorInput) colorInput.value = kelvinToHex(k);
+        });
+      });
+      body.querySelector('#we-light-night-bind')?.addEventListener('click', () => {
+        const curEnv = this.worldState.getEnvironment()
+          ? structuredClone(this.worldState.getEnvironment())
+          : createDefaultPhase7bEnvironment();
+        if (!curEnv.time && !curEnv.tod && !curEnv.celestial) {
+          const defaults = createDefaultPhase7bEnvironment();
+          curEnv.time = defaults.time;
+          curEnv.tod = defaults.tod;
+          curEnv.celestial = defaults.celestial;
+          curEnv.weather = defaults.weather;
+        }
+        const bindings = Array.isArray(curEnv.bindings) ? [...curEnv.bindings] : [];
+        const existingIdx = bindings.findIndex(
+          (b) => b && b.targetType === 'light' && b.targetId === ref.id && (b.source === 'night' || b.source === 'twilight')
+        );
+        if (existingIdx >= 0) {
+          bindings.splice(existingIdx, 1);
+          curEnv.bindings = bindings;
+          this.commandManager.execute(
+            new SetEnvironmentCommand({ environment: curEnv, label: 'Remove Night Light Binding' })
+          );
+          this.showToast(`Removed Night Light binding from ${ref.id}.`);
+        } else {
+          const targetInt = Math.max(0.5, Number(body.querySelector('#we-light-intensity')?.value ?? entity.intensity) || 2.0);
+          bindings.push(
+            normalizeBinding(
+              {
+                bindingId: `night_${ref.id}`,
+                targetType: 'light',
+                targetId: ref.id,
+                property: 'intensity',
+                source: 'night',
+                mode: 'threshold',
+                threshold: 0.35,
+                hysteresis: 0.05,
+                minVal: 0,
+                maxVal: targetInt,
+                fadeSpeed: 3.5,
+              },
+              bindings.length
+            )
+          );
+          curEnv.bindings = bindings;
+          this.commandManager.execute(
+            new SetEnvironmentCommand({ environment: curEnv, label: 'Bind Night Light' })
+          );
+          this.showToast(`Bound ${ref.id} to Night cycle (Sunset→Dawn).`);
+        }
+        this.renderHierarchy();
+        this.renderInspector();
+      });
+    }
+
     body.querySelector('#we-apply-btn')?.addEventListener('click', () => {
       try {
         const name = body.querySelector('#we-name').value.trim();
         const zoneId = body.querySelector('#we-zone').value;
         if (ref.kind === 'light') {
+          const nextKelvin = Number(body.querySelector('#we-light-kelvin')?.value ?? 3200);
+          const nextFlicker = Math.max(0, Math.min(1, Number(body.querySelector('#we-light-flicker')?.value ?? 0) || 0));
+          const castShadow = Boolean(body.querySelector('#we-light-shadow')?.checked);
           this.commandManager.execute(
             new UpdateLightCommand({
               lightId: ref.id,
@@ -7082,6 +7630,12 @@ export class EditorUI {
                 kind: body.querySelector('#we-light-kind').value,
                 color: body.querySelector('#we-light-color').value,
                 intensity: Number(body.querySelector('#we-light-intensity').value),
+                castShadow,
+                metadata: {
+                  ...(entity.metadata || {}),
+                  kelvin: Number.isFinite(nextKelvin) ? nextKelvin : 3200,
+                  flicker: nextFlicker,
+                },
                 position: [
                   Number(body.querySelector('#we-px').value),
                   Number(body.querySelector('#we-py').value),
@@ -7090,6 +7644,8 @@ export class EditorUI {
               },
             })
           );
+          this.renderHierarchy();
+          this.renderInspector();
         } else if (ref.kind === 'spawn') {
           this.commandManager.execute(
             new UpdateSpawnPointCommand({
@@ -7185,7 +7741,7 @@ export class EditorUI {
   }
 
   toggleTerrainBrushMode() {
-    const next = !this.el.btnTerrainBrush?.classList.contains('active');
+    const next = !this.viewport._brushConfig?.enabled;
     if (next) {
       this.el.btnFoliageBrush?.classList.remove('active-toggle');
       if (this.el.foliageBrushBar) this.el.foliageBrushBar.style.display = 'none';
@@ -7212,7 +7768,7 @@ export class EditorUI {
       this.showToast('Foliage Instance Groups require an Open World project.', true);
       return;
     }
-    const next = !this.el.btnFoliageBrush?.classList.contains('active-toggle');
+    const next = !this.viewport._foliageBrushConfig?.enabled;
     if (next) {
       this.el.btnTerrainBrush?.classList.remove('active');
       if (this.el.terrainBrushBar) this.el.terrainBrushBar.style.display = 'none';

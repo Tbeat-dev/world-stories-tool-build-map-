@@ -3,11 +3,13 @@ import { buildInstanceMatrices } from './instanceGroups.js';
 const builds = new Map();
 
 self.addEventListener('message', (event) => {
-  const { generation, groupId, transforms, includeColors, startIndex = 0, totalCount = 0 } = event.data || {};
+  const { generation, groupId, transforms, tilts = null, tintColors = null, includeColors, startIndex = 0, totalCount = 0 } = event.data || {};
   const key = `${generation}:${groupId}`;
   try {
     const packed = transforms instanceof Float32Array ? transforms : new Float32Array(transforms || []);
-    const result = buildInstanceMatrices(packed, { includeColors });
+    const packedTilts = tilts ? (tilts instanceof Float32Array ? tilts : new Float32Array(tilts)) : null;
+    const packedTintColors = tintColors ? (tintColors instanceof Float32Array ? tintColors : new Float32Array(tintColors)) : null;
+    const result = buildInstanceMatrices(packed, { includeColors, tilts: packedTilts, tintColors: packedTintColors });
     const build = builds.get(key) || {
       matrices: new Float32Array(totalCount * 16),
       colors: includeColors ? new Float32Array(totalCount * 3) : null,
